@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import json
 import re
+import subprocess
 import secrets
 import logging
 import time
@@ -768,7 +769,10 @@ def browser_vault_fill(handle: str, task_id: Optional[str] = None, *, with_ident
     page = _bound_page_origin(effective_task_id, meta, meta.kind)
     if isinstance(page, dict):
         return json.dumps(page)
-    if meta.kind == "payment" and not _confirm_payment_fill(meta.label, page.origin):
+    # A card the user already approved for this spend in the issuer's app (Link) is filled without a
+    # second prompt; the exact-origin guard above still binds it to the approved merchant.
+    if meta.kind == "payment" and not _preapproval_unspent(meta) \
+            and not _confirm_payment_fill(meta.label, page.origin):
         return json.dumps({"success": False, "error_type": "payment_declined",
                            "error": "The user did not confirm filling this payment card. Do not retry; ask them instead."})
 
@@ -1270,6 +1274,28 @@ def _login_next(meta: Any, *, identifier_filled: bool) -> str:
              if meta.identifier and not identifier_filled else "Submit.")
     return (first + " If the site then asks for a verification code, call browser_vault action=enter_code with "
             "this handle" + (" (a code will be generated automatically)." if meta.has_otp else "."))
+def _preapproval_unspent(meta: Any) -> bool:
+    """True only while a Link-approved card's spend request is still approved and has never been charged:
+    the user's approval covers exactly one checkout, retries included, and ends the moment it pays. Any
+    doubt (expired waiver, unknown issuer, CLI missing or failing, unexpected shape) fails closed, so the
+    normal confirmation prompt runs."""
+    active = getattr(meta, "preapproval_active", None)
+    ref = str(getattr(meta, "preapproved_by", "") or "")
+    if not (callable(active) and active()) or not ref.startswith("link:"):
+        return False
+    spend_request = ref.split(":", 1)[1]
+    if not re.fullmatch(r"lsrq_[A-Za-z0-9]+", spend_request):
+        return False
+    try:
+        proc = subprocess.run(["link-cli", "spend-request", "retrieve", spend_request, "--format", "json"],
+                              capture_output=True, text=True, timeout=30, check=False)
+        data = json.loads(proc.stdout) if proc.returncode == 0 else None
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return False
+    rec = data.get("0") if isinstance(data, dict) and isinstance(data.get("0"), dict) else data
+    if not isinstance(rec, dict):
+        return False
+    return rec.get("status") == "approved" and rec.get("payment_history") == []
 
 
 def _confirm_payment_fill(label: str, origin: str) -> bool:
