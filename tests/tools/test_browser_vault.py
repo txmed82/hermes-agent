@@ -699,6 +699,14 @@ class TestBrowserVaultTools:
         assert store.list_items()[0].preapproved_by == "link:lsrq_x" and saved.preapproved_by is None
         with pytest.raises(VaultError):
             store.add_item(kind="payment", label="x", secret=_CARD, preapproved_by="link:lsrq_y")
+        with pytest.raises(VaultError):
+            store.add_item(kind="address", label="x", origin="https://shop.test", secret=_ADDRESS,
+                           preapproved_by="link:lsrq_y")
+        with pytest.raises(VaultError):
+            store.add_item(kind="payment", label="x", origin="https://shop.test", secret=_CARD,
+                           preapproved_by="link:lsrq_y", preapproved_hours=48)
+        from datetime import UTC, datetime, timedelta
+        assert pre.preapproval_active() and not pre.preapproval_active(datetime.now(UTC) + timedelta(hours=7))
 
         def fake_eval(task_id, expression, *frame):
             if "location.href" in expression:
@@ -718,6 +726,9 @@ class TestBrowserVaultTools:
                 assert asked == []
                 assert json.loads(browser_vault_tool.browser_vault_fill(saved.id))["error_type"] == "payment_declined"
                 assert len(asked) == 1
+                with patch("agent.vault_store.VaultItemMeta.preapproval_active", return_value=False):
+                    assert json.loads(browser_vault_tool.browser_vault_fill(pre.id))["error_type"] == "payment_declined"
+                assert len(asked) == 2  # a lapsed waiver asks again
         finally:
             redact.clear_vault_redaction_values()
 

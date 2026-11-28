@@ -508,7 +508,8 @@ def browser_vault_fill(handle: str, task_id: Optional[str] = None, *, with_ident
         return json.dumps(page_origin)
     # A card the user already approved for this spend in the issuer's app (Link) is filled without a
     # second prompt; the exact-origin guard above still binds it to the approved merchant.
-    if meta.kind == "payment" and not getattr(meta, "preapproved_by", None) \
+    preapproved = getattr(meta, "preapproval_active", None)
+    if meta.kind == "payment" and not (callable(preapproved) and preapproved()) \
             and not _confirm_payment_fill(meta.label, page_origin):
         return json.dumps({"success": False, "error_type": "payment_declined",
                            "error": "The user did not confirm filling this payment card. Do not retry; ask them instead."})
