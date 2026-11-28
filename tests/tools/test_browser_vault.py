@@ -686,6 +686,41 @@ class TestBrowserVaultTools:
         finally:
             redact.clear_vault_redaction_values()
 
+    def test_link_preapproved_card_fills_without_a_second_prompt(self, store):
+        """A one-time card the user approved in Link is filled at its bound merchant without asking again;
+        an ordinary saved card still asks, and a preapproved card stays origin-bound."""
+        from tools import browser_vault_tool
+        from agent import redact
+        from agent.vault_store import VaultError
+
+        pre = store.add_item(kind="payment", label="Link", origin="https://shop.test", secret=_CARD,
+                             preapproved_by="link:lsrq_x")
+        saved = store.add_item(kind="payment", label="Visa", origin="https://shop.test", secret=_CARD)
+        assert store.list_items()[0].preapproved_by == "link:lsrq_x" and saved.preapproved_by is None
+        with pytest.raises(VaultError):
+            store.add_item(kind="payment", label="x", secret=_CARD, preapproved_by="link:lsrq_y")
+
+        def fake_eval(task_id, expression, *frame):
+            if "location.href" in expression:
+                return {"success": True, "result": "https://shop.test/checkout"}
+            return {"success": True, "result": json.dumps([{"autocomplete": "cc-number", "index": 0, "type": "text"}])}
+
+        asked = []
+        try:
+            with patch("agent.vault_store.get_vault_store", return_value=store), \
+                 patch.object(browser_vault_tool, "_eval_js", side_effect=fake_eval), \
+                 patch.object(browser_vault_tool, "_eval_js_secret",
+                              return_value={"success": True, "result": json.dumps({"filled": 1})}), \
+                 patch.object(browser_vault_tool, "_hosted_card_contexts", return_value=[]), \
+                 patch.object(browser_vault_tool, "_confirm_payment_fill",
+                              side_effect=lambda *a: asked.append(a) or False):
+                assert json.loads(browser_vault_tool.browser_vault_fill(pre.id))["success"] is True
+                assert asked == []
+                assert json.loads(browser_vault_tool.browser_vault_fill(saved.id))["error_type"] == "payment_declined"
+                assert len(asked) == 1
+        finally:
+            redact.clear_vault_redaction_values()
+
     def test_hosted_card_frames_are_never_used_for_logins(self, store):
         """Only payment items look for processor frames; a login fill never asks for them."""
         from tools import browser_vault_tool

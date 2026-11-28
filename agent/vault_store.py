@@ -186,6 +186,10 @@ class VaultItemMeta:
     # ``origin`` is the first/primary one). Fill matching stays exact-origin against
     # this list — no wildcard or subdomain inference is ever derived from it.
     allowed_origins: tuple = ()
+    # A one-time card the user already approved for this exact spend (e.g. "link:lsrq_..."): the
+    # approval happened in the issuer's app, so the per-fill confirmation is not asked again.
+    # Only set through add_item by the issuing script; always bound to one origin.
+    preapproved_by: Optional[str] = None
 
     def to_dict(self) -> dict[str, Any]:
         out = {
@@ -202,6 +206,8 @@ class VaultItemMeta:
             out["has_otp"] = True
         if len(self.allowed_origins) > 1:
             out["allowed_origins"] = list(self.allowed_origins)
+        if self.preapproved_by:
+            out["preapproved_by"] = self.preapproved_by
         return out
 
 
@@ -550,6 +556,7 @@ class VaultStore:
         label: str,
         secret: dict[str, Any],
         origin: Optional[str] = None,
+        preapproved_by: Optional[str] = None,
     ) -> VaultItemMeta:
         """Add an item. ``secret`` is the sensitive payload (encrypted at rest).
 
@@ -594,6 +601,9 @@ class VaultStore:
                 raise VaultError(f"{kind} items require {', '.join(missing)}")
             if origin:
                 norm_origin = normalize_origin(origin)
+        preapproved_by = (preapproved_by or "").strip() or None
+        if preapproved_by and (kind != "payment" or not norm_origin):
+            raise VaultError("preapproved_by is only for payment items bound to one origin")
 
         item_id = f"vault_{uuid.uuid4().hex[:12]}"
         record = {
@@ -605,6 +615,7 @@ class VaultStore:
             "identifier_type": identifier_type,
             "identifier": identifier,
             "secret": dict(secret),
+            **({"preapproved_by": preapproved_by} if preapproved_by else {}),
         }
         with self._locked():
             items = self._read_all()
@@ -664,6 +675,7 @@ class VaultStore:
             identifier_type=rec.get("identifier_type") if identifier else None,
             identifier=identifier or None,
             has_otp=bool((rec.get("secret") or {}).get("otp_secret")),
+            preapproved_by=(rec.get("preapproved_by") or None) if rec.get("kind") == "payment" and rec.get("origin") else None,
         )
 
 
