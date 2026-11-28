@@ -596,6 +596,117 @@ class TestBrowserVaultTools:
             redact.clear_vault_redaction_values()
 
 
+    def test_payment_fill_reaches_processor_hosted_card_frame(self, store):
+        """Stripe Elements host the card inputs in a js.stripe.com iframe inside the merchant page: the
+        card goes to that frame (its own origin asserted in-page), the merchant page keeps its own
+        fields, and the result still carries tokens only."""
+        from tools import browser_vault_tool
+        from agent import redact
+
+        meta = store.add_item(kind="payment", label="Visa", origin="https://shop.test", secret=_CARD)
+        page_controls = [{"autocomplete": "postal-code", "index": 0, "type": "text"}]
+        frame_controls = [
+            {"autocomplete": "cc-number", "index": 0, "type": "text"},
+            {"autocomplete": "cc-exp", "index": 1, "type": "text"},
+            {"autocomplete": "cc-csc", "index": 2, "type": "text"},
+        ]
+
+        def fake_eval(task_id, expression, *frame):
+            if "location.href" in expression:
+                return {"success": True, "result": "https://shop.test/checkout"}
+            return {"success": True, "result": json.dumps(frame_controls if frame == ("sess-card",) else page_controls)}
+
+        writes = []
+
+        def fake_eval_secret(task_id, expression, *frame):
+            writes.append((frame, expression))
+            return {"success": True, "result": json.dumps({"filled": 3 if frame else 1})}
+
+        try:
+            with patch("agent.vault_store.get_vault_store", return_value=store), \
+                 patch.object(browser_vault_tool, "_eval_js", side_effect=fake_eval), \
+                 patch.object(browser_vault_tool, "_eval_js_secret", side_effect=fake_eval_secret), \
+                 patch.object(browser_vault_tool, "_hosted_card_contexts",
+                              return_value=[("sess-card", "https://js.stripe.com")]), \
+                 patch("tools.approval_prompt.request_elicitation_consent", return_value="accept"):
+                raw = browser_vault_tool.browser_vault_fill(meta.id)
+            out = json.loads(raw)
+            assert out["success"] is True and out["filled_fields"] == 4 and out["origin"] == "https://shop.test"
+            assert out["fields"] == ["cc-csc", "cc-exp", "cc-number", "postal-code"]
+            assert _CARD["card_number"] not in raw and _CARD["cvc"] not in raw
+            (page_frame, page_js), (card_frame, card_js) = writes
+            assert page_frame == () and _CARD["card_number"] not in page_js and '"https://shop.test"' in page_js
+            assert card_frame == ("sess-card",) and _CARD["card_number"] in card_js and '"https://js.stripe.com"' in card_js
+        finally:
+            redact.clear_vault_redaction_values()
+
+    def test_hosted_card_frame_is_refused_once_the_page_leaves_the_bound_origin(self, store):
+        """The processor frame is trusted only while its embedding page is on the bound origin: a page
+        that reports navigating away skips frame lookup, and a page that moves after its own fill gets no
+        card written into whatever frame is now loaded."""
+        from tools import browser_vault_tool
+        from agent import redact
+
+        meta = store.add_item(kind="payment", label="Visa", origin="https://shop.test", secret=_CARD)
+        controls = [{"autocomplete": "postal-code", "index": 0, "type": "text"}]
+        card = [{"autocomplete": "cc-number", "index": 0, "type": "text"}]
+
+        def run(page_reply, href_after_page_fill):
+            writes, lookups = [], []
+
+            def fake_eval(task_id, expression, *frame):
+                if "location.href" in expression:
+                    return {"success": True, "result": href_after_page_fill if writes else "https://shop.test/checkout"}
+                return {"success": True, "result": json.dumps(card if frame else controls)}
+
+            def fake_secret(task_id, expression, *frame):
+                writes.append(frame)
+                return {"success": True, "result": json.dumps(page_reply if not frame else {"filled": 1})}
+
+            def hosted(task_id):
+                lookups.append(task_id)
+                return [("sess-card", "https://js.stripe.com")]
+
+            with patch("agent.vault_store.get_vault_store", return_value=store), \
+                 patch.object(browser_vault_tool, "_eval_js", side_effect=fake_eval), \
+                 patch.object(browser_vault_tool, "_eval_js_secret", side_effect=fake_secret), \
+                 patch.object(browser_vault_tool, "_hosted_card_contexts", side_effect=hosted), \
+                 patch("tools.approval_prompt.request_elicitation_consent", return_value="accept"):
+                return json.loads(browser_vault_tool.browser_vault_fill(meta.id)), writes, lookups
+
+        try:
+            out, writes, lookups = run({"refused": "origin_changed", "found": "https://evil.test"},
+                                       "https://evil.test/pay")
+            assert out["error_type"] == "origin_changed" and writes == [()] and lookups == []
+
+            # Bound at the guard and filled on the page, then the page moves before the frame write.
+            out, writes, lookups = run({"filled": 1}, "https://evil.test/pay")
+            assert out["error_type"] == "origin_changed" and "evil.test" in out["error"]
+            assert writes == [()] and lookups  # the card frame was found but never written
+        finally:
+            redact.clear_vault_redaction_values()
+
+    def test_hosted_card_frames_are_never_used_for_logins(self, store):
+        """Only payment items look for processor frames; a login fill never asks for them."""
+        from tools import browser_vault_tool
+
+        meta = store.add_item(kind="login", label="Shop", origin="https://shop.test",
+                              secret={"identifier_type": "email", "identifier": "me@x.test", "password": "pw-canary-123"})
+
+        def fake_eval(task_id, expression):
+            if "location.href" in expression:
+                return {"success": True, "result": "https://shop.test/login"}
+            return {"success": True, "result": json.dumps([{"type": "password", "index": 0}])}
+
+        with patch("agent.vault_store.get_vault_store", return_value=store), \
+             patch.object(browser_vault_tool, "_eval_js", side_effect=fake_eval), \
+             patch.object(browser_vault_tool, "_eval_js_secret",
+                          return_value={"success": True, "result": json.dumps({"filled": 1})}), \
+             patch.object(browser_vault_tool, "_hosted_card_contexts", side_effect=AssertionError("asked")):
+            out = json.loads(browser_vault_tool.browser_vault_fill(meta.id))
+        assert out["success"] is True
+
+
 class TestVaultHardening:
     """Read-deny, backup perms-tightening, canonical dir securing.
 
