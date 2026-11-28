@@ -14,6 +14,7 @@ Covers:
 from __future__ import annotations
 
 import json
+import subprocess
 import re
 import os
 import stat
@@ -705,15 +706,23 @@ class TestBrowserVaultTools:
         with pytest.raises(VaultError):
             store.add_item(kind="payment", label="x", origin="https://shop.test", secret=_CARD,
                            preapproved_by="link:lsrq_y", preapproved_hours=48)
+        from dataclasses import replace
         from datetime import UTC, datetime, timedelta
         assert pre.preapproval_active() and not pre.preapproval_active(datetime.now(UTC) + timedelta(hours=7))
+        assert not replace(pre, preapproved_until="2099-01-01T00:00:00").preapproval_active()  # naive stamp
 
         def fake_eval(task_id, expression, *frame):
             if "location.href" in expression:
                 return {"success": True, "result": "https://shop.test/checkout"}
             return {"success": True, "result": json.dumps([{"autocomplete": "cc-number", "index": 0, "type": "text"}])}
 
-        asked = []
+        asked, link_calls = [], []
+        link_state = {"status": "approved", "payment_history": []}
+
+        def link_cli(cmd):
+            link_calls.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(link_state), stderr="")
+
         try:
             with patch("agent.vault_store.get_vault_store", return_value=store), \
                  patch.object(browser_vault_tool, "_eval_js", side_effect=fake_eval), \
@@ -721,9 +730,16 @@ class TestBrowserVaultTools:
                               return_value={"success": True, "result": json.dumps({"filled": 1})}), \
                  patch.object(browser_vault_tool, "_hosted_card_contexts", return_value=[]), \
                  patch.object(browser_vault_tool, "_confirm_payment_fill",
-                              side_effect=lambda *a: asked.append(a) or False):
+                              side_effect=lambda *a: asked.append(a) or False), \
+                 patch.object(browser_vault_tool.subprocess, "run", side_effect=lambda cmd, **k: link_cli(cmd)):
                 assert json.loads(browser_vault_tool.browser_vault_fill(pre.id))["success"] is True
-                assert asked == []
+                assert asked == [] and link_calls == [["link-cli", "spend-request", "retrieve", "lsrq_x", "--format", "json"]]
+                # Once the spend request has paid, the approval is used up: the next fill asks.
+                link_state["payment_history"] = [{"amount": 8900}]
+                assert json.loads(browser_vault_tool.browser_vault_fill(pre.id))["error_type"] == "payment_declined"
+                assert len(asked) == 1
+                asked.clear()
+                link_state["payment_history"] = []
                 assert json.loads(browser_vault_tool.browser_vault_fill(saved.id))["error_type"] == "payment_declined"
                 assert len(asked) == 1
                 with patch("agent.vault_store.VaultItemMeta.preapproval_active", return_value=False):

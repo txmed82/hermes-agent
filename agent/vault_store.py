@@ -204,6 +204,8 @@ class VaultItemMeta:
             until = datetime.fromisoformat(self.preapproved_until)
         except ValueError:
             return False
+        if until.tzinfo is None:  # a hand-edited naive stamp fails closed rather than raising
+            return False
         return (now or datetime.now(UTC)) < until
 
     def to_dict(self) -> dict[str, Any]:
