@@ -572,18 +572,35 @@ def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, eff
     from agent.vault_store import ADDRESS_FIELDS, PAYMENT_FIELDS, scrub_secret_from_text
 
     classify = classify_login_control if meta.kind == "login" else classify_checkout_control
-    contexts: list[tuple[Optional[str], str]] = [(None, page_origin)]
-    if meta.kind == "payment":
-        contexts += _hosted_card_contexts(effective_task_id)
-
     secret: Optional[dict[str, str]] = None
     filled_total, tokens, first_error = 0, [], None
+    page_moved = False  # the merchant page refused its own fill because it navigated away
 
     def fail(err: dict[str, Any]) -> None:
         nonlocal first_error
         first_error = first_error or err
 
-    for session_id, origin in contexts:
+    def page_left_bound_origin() -> Optional[dict[str, Any]]:
+        """Hosted frames are trusted only while the page that embeds them is still on the bound origin."""
+        now = _current_page_origin(effective_task_id)
+        if now == page_origin:
+            return None
+        return {"success": False, "error_type": "origin_changed",
+                "error": (f"Refused: the page navigated away from the bound origin ({page_origin}) before the "
+                          f"card fields could be filled (now on {now or 'unknown'}). Nothing more was written.")}
+
+    def contexts():
+        """The merchant page first; then, for a card, the processor frames it embeds. Frames are looked
+        up only after the page fill, and only if the page did not report navigating away."""
+        yield None, page_origin
+        if meta.kind == "payment" and not page_moved:
+            yield from _hosted_card_contexts(effective_task_id)
+
+    for session_id, origin in contexts():
+        if session_id is not None:
+            moved = page_left_bound_origin()  # re-check the embedding page right before each frame write
+            if moved is not None:
+                return json.dumps(moved)
         # ── Inspect + classify controls (this context) ──────────────────────
         nonce = secrets.token_hex(8)  # binds this fill to THIS inspection's stamps
         frame = (session_id,) if session_id else ()  # page context keeps the two-argument call
@@ -653,6 +670,7 @@ def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, eff
         if isinstance(parsed, str):
             parsed = _parse_json_result(parsed)
         if isinstance(parsed, dict) and parsed.get("refused") == "origin_changed":
+            page_moved = page_moved or session_id is None
             fail({
                 "success": False,
                 "error_type": "origin_changed",
