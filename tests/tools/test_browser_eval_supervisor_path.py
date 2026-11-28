@@ -195,3 +195,52 @@ class TestEvaluateRuntimeDomNodeCrashRetry:
             assert calls == [True]
         finally:
             _stop_supervisor(sup)
+
+
+class TestHostedFrameSessions:
+    """Processor card-field frames (Stripe Elements) qualify only as direct children of the attached page."""
+
+    def test_only_listed_origins_inside_this_page_are_attached(self):
+        sup = _make_supervisor_with_cdp(None)
+        calls = []
+        targets = [
+            {"type": "iframe", "targetId": "card", "parentFrameId": "top", "url": "https://js.stripe.com/v3/elements-inner-card.html#x"},
+            {"type": "iframe", "targetId": "other-tab", "parentFrameId": "elsewhere", "url": "https://js.stripe.com/v3/elements-inner-card.html"},
+            {"type": "iframe", "targetId": "ads", "parentFrameId": "child", "url": "https://ads.example/frame"},
+            {"type": "page", "targetId": "top", "url": "https://shop.test/checkout"},
+        ]
+
+        async def _fake_cdp(method, params=None, *, session_id=None, timeout=10.0):
+            calls.append((method, params, session_id))
+            if method == "Page.getFrameTree":
+                return {"result": {"frameTree": {"frame": {"id": "top"}, "childFrames": [{"frame": {"id": "child"}}]}}}
+            if method == "Target.getTargets":
+                return {"result": {"targetInfos": targets}}
+            if method == "Target.attachToTarget":
+                return {"result": {"sessionId": "sess-" + params["targetId"]}}
+            raise AssertionError(method)
+
+        sup._cdp = _fake_cdp  # type: ignore[method-assign]
+        try:
+            out = sup.hosted_frame_sessions(("https://js.stripe.com",))
+        finally:
+            _stop_supervisor(sup)
+        assert out == {"ok": True, "frames": [{"session_id": "sess-card", "origin": "https://js.stripe.com"}]}
+        assert calls[0] == ("Page.getFrameTree", None, "test-session-id")
+        assert [p["targetId"] for m, p, _ in calls if m == "Target.attachToTarget"] == ["card"]
+
+    def test_evaluate_runtime_targets_the_given_frame_session(self):
+        sup = _make_supervisor_with_cdp(None)
+        seen = []
+
+        async def _fake_cdp(method, params=None, *, session_id=None, timeout=10.0):
+            seen.append(session_id)
+            return {"result": {"result": {"type": "number", "value": 1}}}
+
+        sup._cdp = _fake_cdp  # type: ignore[method-assign]
+        try:
+            sup.evaluate_runtime("1")
+            sup.evaluate_runtime("1", session_id="sess-card")
+        finally:
+            _stop_supervisor(sup)
+        assert seen == ["test-session-id", "sess-card"]

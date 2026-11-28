@@ -88,17 +88,18 @@ def _page_eval(backend: Any, task_id: str, expression: str, *, secret: bool) -> 
     return {"success": True, "result": result}
 
 
-def _eval_js(task_id: str, expression: str) -> dict[str, Any]:
+def _eval_js(task_id: str, expression: str, session_id: Optional[str] = None) -> dict[str, Any]:
     """Evaluate NON-SECRET JS on the current page (inspection, origin reads): on the plugin browser
-    holding the task's page, else over the task's CDP supervisor. Without either the call reports it."""
-    page = _page_backend(task_id)
+    holding the task's page, else over the task's CDP supervisor. Without either the call reports it.
+    ``session_id`` targets a hosted card-field frame (supervisor path only)."""
+    page = _page_backend(task_id) if session_id is None else None
     if page is not None:
         return _page_eval(page, task_id, expression, secret=False)
     supervisor = _ensure_supervisor(task_id)
     if supervisor is None:
         return {"success": False, "error": "no supervised browser session for this task; open the page with "
                                            "browser_exec first"}
-    sup = supervisor.evaluate_runtime(expression)
+    sup = supervisor.evaluate_runtime(expression, **({"session_id": session_id} if session_id else {}))
     if sup.get("ok"):
         return {"success": True, "result": sup.get("result")}
     return {"success": False, "error": str(sup.get("error") or "evaluate failed")}
@@ -128,7 +129,7 @@ def _ensure_supervisor(task_id: str):
         return None
 
 
-def _eval_js_secret(task_id: str, expression: str) -> dict[str, Any]:
+def _eval_js_secret(task_id: str, expression: str, session_id: Optional[str] = None) -> dict[str, Any]:
     """Evaluate a SECRET-BEARING JS expression. Supervisor CDP-WS only.
 
     Fails closed: there is deliberately NO subprocess path, because that would
@@ -138,7 +139,7 @@ def _eval_js_secret(task_id: str, expression: str) -> dict[str, Any]:
     nothing is written. A plugin browser holding the task's page (no CDP endpoint) carries the
     expression over its own transport instead; see ``agent.browser_page_backend``.
     """
-    page = _page_backend(task_id)
+    page = _page_backend(task_id) if session_id is None else None
     supervisor = None
     if page is None:
         try:
@@ -171,7 +172,7 @@ def _eval_js_secret(task_id: str, expression: str) -> dict[str, Any]:
 
     if page is not None:
         return _page_eval(page, task_id, expression, secret=True)
-    sup = supervisor.evaluate_runtime(expression)
+    sup = supervisor.evaluate_runtime(expression, **({"session_id": session_id} if session_id else {}))
     if sup.get("ok"):
         return {"success": True, "result": sup.get("result")}
     return {
@@ -529,10 +530,33 @@ def _identifier_fill(classified: list, password_fill: list[dict[str, Any]], iden
     return [{"index": best.control.index, "token": best.token, "value": identifier}]
 
 
+# Origins of payment processors that host card fields in their own cross-origin iframe on the
+# merchant's page (the bound origin). A payment item bound to the merchant may also fill these
+# frames, but only frames that are direct children of the bound page (see
+# ``CDPSupervisor.hosted_frame_sessions``); each fill re-asserts the frame's own origin in-page.
+HOSTED_CARD_FIELD_ORIGINS = ("https://js.stripe.com",)
+
+
+def _hosted_card_contexts(effective_task_id: str) -> list[tuple[str, str]]:
+    """(session_id, origin) for the processor card-field frames on the bound page. Supervisor
+    path only: a plugin or preview page backend has no child-frame sessions."""
+    if _page_backend(effective_task_id) is not None:
+        return []
+    supervisor = _ensure_supervisor(effective_task_id)
+    if supervisor is None or not hasattr(supervisor, "hosted_frame_sessions"):
+        return []
+    found = supervisor.hosted_frame_sessions(HOSTED_CARD_FIELD_ORIGINS)
+    if not found.get("ok"):
+        logger.debug("vault fill: hosted card frames unavailable (%s)", found.get("error"))
+        return []
+    return [(f["session_id"], f["origin"]) for f in found.get("frames") or []]
+
+
 def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, effective_task_id: str,
                      with_identifier: bool = False) -> str:
     """Inspect the page, resolve the item's secret and write it; runs inside the backend's fill_context
-    after the origin guard passed. ``with_identifier`` also writes the login's (non-secret) identifier."""
+    after the origin guard passed. ``with_identifier`` also writes the login's (non-secret) identifier.
+    A payment item also fills processor-hosted card frames (Stripe Elements) inside the bound page."""
     from agent.redact import register_vault_redaction_value
     from agent.vault_login_classifier import (
         ClassifiedLoginControl,
@@ -547,95 +571,113 @@ def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, eff
     from agent.vault_backends import UnlockRequired
     from agent.vault_store import ADDRESS_FIELDS, PAYMENT_FIELDS, scrub_secret_from_text
 
-    # ── Inspect + classify page controls ────────────────────────────────────
-    nonce = secrets.token_hex(8)  # binds this fill to THIS inspection's stamps
-    inspect = _eval_js(effective_task_id, build_inspection_js(nonce))
-    if not inspect.get("success"):
-        return json.dumps(
-            {"success": False, "error": f"Could not inspect page inputs: {inspect.get('error', 'eval failed')}"}
-        )
-    raw_controls = _parse_json_result(inspect.get("result"))
-    if isinstance(raw_controls, str):
-        raw_controls = _parse_json_result(raw_controls)
-    if not isinstance(raw_controls, list):
-        return json.dumps({"success": False, "error": "Page input inspection returned no usable controls."})
-
     classify = classify_login_control if meta.kind == "login" else classify_checkout_control
-    classified: list[ClassifiedLoginControl] = []
-    for raw in raw_controls:
-        if not isinstance(raw, dict):
+    contexts: list[tuple[Optional[str], str]] = [(None, page_origin)]
+    if meta.kind == "payment":
+        contexts += _hosted_card_contexts(effective_task_id)
+
+    secret: Optional[dict[str, str]] = None
+    filled_total, tokens, first_error = 0, [], None
+
+    def fail(err: dict[str, Any]) -> None:
+        nonlocal first_error
+        first_error = first_error or err
+
+    for session_id, origin in contexts:
+        # ── Inspect + classify controls (this context) ──────────────────────
+        nonce = secrets.token_hex(8)  # binds this fill to THIS inspection's stamps
+        frame = (session_id,) if session_id else ()  # page context keeps the two-argument call
+        inspect = _eval_js(effective_task_id, build_inspection_js(nonce), *frame)
+        if not inspect.get("success"):
+            fail({"success": False, "error": f"Could not inspect page inputs: {inspect.get('error', 'eval failed')}"})
             continue
-        result = classify(LoginControl.from_dict(raw))
-        if result is not None:
-            classified.append(result)
-    if not classified:
-        return json.dumps({"success": False, "error": f"No {meta.kind} form fields were found on the current page."})
+        raw_controls = _parse_json_result(inspect.get("result"))
+        if isinstance(raw_controls, str):
+            raw_controls = _parse_json_result(raw_controls)
+        if not isinstance(raw_controls, list):
+            fail({"success": False, "error": "Page input inspection returned no usable controls."})
+            continue
+        classified: list[ClassifiedLoginControl] = []
+        for raw in raw_controls:
+            if not isinstance(raw, dict):
+                continue
+            result = classify(LoginControl.from_dict(raw))
+            if result is not None:
+                classified.append(result)
+        if not classified:
+            fail({"success": False, "error": f"No {meta.kind} form fields were found on the current page."})
+            continue
 
-    # ── Resolve secret and fill (secret never enters any logged string) ─────
-    try:
-        if meta.kind == "login":
-            secret = {"password": backend.resolve_password(handle)}
-            fills = select_password_fill(classified, secret["password"])
-            if with_identifier:
-                fills += _identifier_fill(classified, fills, str(meta.identifier or ""))
-        else:
-            secret = backend.resolve_secret(handle)
-            fills = select_checkout_fills(classified, secret, PAYMENT_FIELDS if meta.kind == "payment" else ADDRESS_FIELDS)
-    except UnlockRequired:
-        return json.dumps({"success": False, "error_type": "unlock_required",
-                           "error": f"{backend.display_name} locked again; call browser_vault action=unlock."})
-    if not fills:
-        return json.dumps(
-            {"success": False, "error": f"No fillable {meta.kind} field matched the saved item on this page."}
-        )
+        # ── Resolve secret once and fill (secret never enters any logged string) ──
+        try:
+            if meta.kind == "login":
+                secret = secret or {"password": backend.resolve_password(handle)}
+                fills = select_password_fill(classified, secret["password"])
+                if with_identifier:
+                    fills += _identifier_fill(classified, fills, str(meta.identifier or ""))
+            else:
+                secret = secret or backend.resolve_secret(handle)
+                fills = select_checkout_fills(classified, secret, PAYMENT_FIELDS if meta.kind == "payment" else ADDRESS_FIELDS)
+        except UnlockRequired:
+            return json.dumps({"success": False, "error_type": "unlock_required",
+                               "error": f"{backend.display_name} locked again; call browser_vault action=unlock."})
+        if not fills:
+            fail({"success": False, "error": f"No fillable {meta.kind} field matched the saved item on this page."})
+            continue
 
-    # Register the secret bytes with the model-egress redaction boundary
-    # BEFORE they touch the page: any later browser_* result (including
-    # browser_cdp Runtime.evaluate reads) that echoes them is scrubbed.
-    # Address values are not secrets but the card fields are: register every payment value.
-    for value in (secret.values() if meta.kind == "payment" else [secret.get("password", "")]):
-        register_vault_redaction_value(value)
+        # Register the secret bytes with the model-egress redaction boundary
+        # BEFORE they touch the page: any later browser_* result (including
+        # browser_cdp Runtime.evaluate reads) that echoes them is scrubbed.
+        # Address values are not secrets but the card fields are: register every payment value.
+        for value in (secret.values() if meta.kind == "payment" else [secret.get("password", "")]):
+            register_vault_redaction_value(value)
 
-    try:
-        fill_result = _eval_js_secret(
-            effective_task_id, build_fill_js(fills, expected_origin=page_origin, nonce=nonce)
-        )
-    except Exception as exc:  # health: allow BLE001 -- any CDP failure becomes a typed result; its text is scrubbed of the secret
-        return json.dumps(
-            {"success": False, "error": scrub_secret_from_text(str(exc), secret)}
-        )
-    if not fill_result.get("success"):
-        err = scrub_secret_from_text(str(fill_result.get("error") or "fill failed"), secret)
-        out = {"success": False, "error": err}
-        if fill_result.get("error_type"):
-            out["error_type"] = fill_result["error_type"]
-        return json.dumps(out)
+        try:
+            fill_result = _eval_js_secret(
+                effective_task_id, build_fill_js(fills, expected_origin=origin, nonce=nonce), *frame
+            )
+        except Exception as exc:  # health: allow BLE001 -- any CDP failure becomes a typed result; its text is scrubbed of the secret
+            fail({"success": False, "error": scrub_secret_from_text(str(exc), secret)})
+            continue
+        if not fill_result.get("success"):
+            err = scrub_secret_from_text(str(fill_result.get("error") or "fill failed"), secret)
+            out = {"success": False, "error": err}
+            if fill_result.get("error_type"):
+                out["error_type"] = fill_result["error_type"]
+            if fill_result.get("error_type") == "human_has_control":
+                return json.dumps(out)
+            fail(out)
+            continue
 
-    parsed = _parse_json_result(fill_result.get("result"))
-    if isinstance(parsed, str):
-        parsed = _parse_json_result(parsed)
-    if isinstance(parsed, dict) and parsed.get("refused") == "origin_changed":
-        return json.dumps(
-            {
+        parsed = _parse_json_result(fill_result.get("result"))
+        if isinstance(parsed, str):
+            parsed = _parse_json_result(parsed)
+        if isinstance(parsed, dict) and parsed.get("refused") == "origin_changed":
+            fail({
                 "success": False,
                 "error_type": "origin_changed",
                 "error": (
                     "Refused: the page navigated away from the bound origin "
-                    f"({page_origin}) before the fill could run "
+                    f"({origin}) before the fill could run "
                     f"(now on {parsed.get('found') or 'unknown'}). "
                     "Nothing was written."
                 ),
-            }
-        )
-    filled = parsed.get("filled", 0) if isinstance(parsed, dict) else 0
+            })
+            continue
+        filled = parsed.get("filled", 0) if isinstance(parsed, dict) else 0
+        filled_total += int(filled)
+        if filled:
+            tokens += [f["token"] for f in fills]
 
-    out = {"success": bool(filled), "filled_fields": int(filled), "backend": backend.name,
+    if not filled_total and first_error is not None:
+        return json.dumps(first_error)
+    out = {"success": bool(filled_total), "filled_fields": int(filled_total), "backend": backend.name,
            "kind": meta.kind, "origin": page_origin}
     if meta.kind == "login":
         out["next"] = ("Submit. If the site then asks for a verification code, call browser_vault action=enter_code with this handle"
                        + (" (a code will be generated automatically)." if meta.has_otp else "."))
     if meta.kind != "login":
-        out["fields"] = sorted(f["token"] for f in fills)  # which controls were targeted, never the values
+        out["fields"] = sorted(tokens)  # which controls were targeted, never the values
     return json.dumps(out)
 
 
