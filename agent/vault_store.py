@@ -27,7 +27,7 @@ import threading
 import uuid
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
-from datetime import datetime, timezone, UTC
+from datetime import datetime, timezone, UTC, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlsplit
@@ -165,6 +165,10 @@ def normalize_origin(url_or_origin: str) -> str:
     return f"{scheme}://{host}:{port}"
 
 
+# A Link approval covers one checkout; the fill waiver lapses well before the one-time card does.
+PREAPPROVAL_MAX_HOURS = 24.0
+
+
 @dataclass(frozen=True)
 class VaultItemMeta:
     """Metadata-only view of a vault item. Never contains secret values.
@@ -186,6 +190,23 @@ class VaultItemMeta:
     # ``origin`` is the first/primary one). Fill matching stays exact-origin against
     # this list — no wildcard or subdomain inference is ever derived from it.
     allowed_origins: tuple = ()
+    # A one-time card the user already approved for this exact spend (e.g. "link:lsrq_..."): the
+    # approval happened in the issuer's app, so the per-fill confirmation is not asked again.
+    # Only set through add_item by the issuing script; always bound to one origin.
+    preapproved_by: Optional[str] = None
+    preapproved_until: Optional[str] = None  # ISO-8601 UTC; the waiver lapses then (see preapproval_active)
+
+    def preapproval_active(self, now: Optional[datetime] = None) -> bool:
+        """The consent waiver holds only for a payment item, bound to one origin, before its expiry."""
+        if not (self.preapproved_by and self.preapproved_until and self.kind == "payment" and self.origin):
+            return False
+        try:
+            until = datetime.fromisoformat(self.preapproved_until)
+        except ValueError:
+            return False
+        if until.tzinfo is None:  # a hand-edited naive stamp fails closed rather than raising
+            return False
+        return (now or datetime.now(UTC)) < until
 
     def to_dict(self) -> dict[str, Any]:
         out = {
@@ -202,6 +223,9 @@ class VaultItemMeta:
             out["has_otp"] = True
         if len(self.allowed_origins) > 1:
             out["allowed_origins"] = list(self.allowed_origins)
+        if self.preapproved_by:
+            out["preapproved_by"] = self.preapproved_by
+            out["preapproved_until"] = self.preapproved_until
         return out
 
 
@@ -550,6 +574,8 @@ class VaultStore:
         label: str,
         secret: dict[str, Any],
         origin: Optional[str] = None,
+        preapproved_by: Optional[str] = None,
+        preapproved_hours: float = 6.0,
     ) -> VaultItemMeta:
         """Add an item. ``secret`` is the sensitive payload (encrypted at rest).
 
@@ -594,6 +620,12 @@ class VaultStore:
                 raise VaultError(f"{kind} items require {', '.join(missing)}")
             if origin:
                 norm_origin = normalize_origin(origin)
+        preapproved_by = (preapproved_by or "").strip() or None
+        if preapproved_by and (kind != "payment" or not norm_origin):
+            raise VaultError("preapproved_by is only for payment items bound to one origin")
+        if preapproved_by and not 0 < float(preapproved_hours) <= PREAPPROVAL_MAX_HOURS:
+            raise VaultError(f"preapproved_hours must be in (0, {PREAPPROVAL_MAX_HOURS}]")
+        created = datetime.now(UTC)
 
         item_id = f"vault_{uuid.uuid4().hex[:12]}"
         record = {
@@ -601,10 +633,13 @@ class VaultStore:
             "kind": kind,
             "label": label,
             "origin": norm_origin,
-            "created_at": datetime.now(UTC).isoformat(),
+            "created_at": created.isoformat(),
             "identifier_type": identifier_type,
             "identifier": identifier,
             "secret": dict(secret),
+            **({"preapproved_by": preapproved_by,
+                "preapproved_until": (created + timedelta(hours=float(preapproved_hours))).isoformat()}
+               if preapproved_by else {}),
         }
         with self._locked():
             items = self._read_all()
@@ -664,6 +699,8 @@ class VaultStore:
             identifier_type=rec.get("identifier_type") if identifier else None,
             identifier=identifier or None,
             has_otp=bool((rec.get("secret") or {}).get("otp_secret")),
+            preapproved_by=(rec.get("preapproved_by") or None) if rec.get("kind") == "payment" and rec.get("origin") else None,
+            preapproved_until=rec.get("preapproved_until") or None,
         )
 
 
