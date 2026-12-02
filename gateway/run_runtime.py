@@ -341,8 +341,8 @@ def stop_authority_turns(authority, *, in_process=False, reason=None):
     signalled += _stop_spawning_managed(authority, workers, reason)
     if not in_process:
         return signalled
-    from agent.interrupt_compat import request_hard_interrupt
     from gateway.run import _AGENT_PENDING_SENTINEL
+    from gateway.session_runtime_workers import interrupt_for_stop
     running = getattr(authority.runner, '_running_agents', {})
     for sid, live in list(authority.sessions.items()):
         generation = live.event_stream.execution.get('execution_generation')
@@ -354,12 +354,7 @@ def stop_authority_turns(authority, *, in_process=False, reason=None):
         if agent is None or agent is _AGENT_PENDING_SENTINEL:
             authority.pending_stops[sid] = generation
         else:
-            # One turn's agent failing to take the Stop must not abort the drain for the rest:
-            # an exception here unwinds the whole unserve and leaves the profile draining.
-            try:
-                request_hard_interrupt(agent, 'Profile stopping', tool_reason='gateway shutdown')
-            except Exception:
-                logger.warning('Profile stop could not interrupt session %s', sid, exc_info=True)
+            interrupt_for_stop(authority, agent, 'Profile stopping', tool_reason='gateway shutdown')
         signalled += 1
     return signalled
 

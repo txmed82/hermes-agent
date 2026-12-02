@@ -105,3 +105,18 @@ def test_one_failing_side_agent_does_not_abort_stop_authority_work():
     stop_authority_work(authority)
     assert ok_worker.stopped.is_set() and ok_side.stopped.is_set()
     assert cancel.is_set(), 'cron runs must be cancelled even when an interrupt failed'
+
+
+def test_a_persistently_failing_interrupt_is_logged_once_across_retire_passes(caplog):
+    from gateway.session_runtime_workers import stop_authority_work
+
+    class Broken:
+        def hard_interrupt(self, message=None, *, tool_reason=None):
+            raise RuntimeError('boom')
+
+    authority = _authority({})
+    authority._turn_workers = {1: (SimpleNamespace(worker_done=threading.Event()), [Broken()])}
+    with caplog.at_level('WARNING', logger='gateway.session_runtime_workers'):
+        for _ in range(5):          # the retire loop repeats the pass every 50 ms
+            stop_authority_work(authority)
+    assert len([r for r in caplog.records if 'could not interrupt' in r.getMessage()]) == 1
