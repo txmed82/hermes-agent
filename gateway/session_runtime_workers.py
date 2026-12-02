@@ -1,7 +1,29 @@
 """Physical worker liveness and cooperative Stop across every served authority."""
 import asyncio
+import logging
 
 from gateway.session_authorities import all_authorities
+
+logger = logging.getLogger(__name__)
+
+
+def interrupt_for_stop(authority, agent, message, **kwargs):
+    """Hard-interrupt one agent for a profile or runtime stop. An agent that cannot take the
+    interrupt must not abort the drain for the rest (an exception there unwinds the unserve and
+    leaves the profile draining), so the failure is logged and the stop goes on. The retire loop
+    repeats these passes every 50 ms: each failing agent is logged once per authority."""
+    from agent.interrupt_compat import request_hard_interrupt
+    try:
+        return bool(request_hard_interrupt(agent, message, **kwargs))
+    except Exception:  # health: allow BLE001 -- logged; one agent's failure must not abort the profile stop
+        warned = getattr(authority, '_stop_interrupt_warned', None)
+        if warned is None:
+            warned = authority._stop_interrupt_warned = {}
+        if id(agent) not in warned:
+            warned[id(agent)] = agent      # holds the agent, so a recycled id is never mistaken for it
+            logger.warning('Profile %s stop could not interrupt %r', getattr(authority, 'profile_id', '?'),
+                           agent, exc_info=True)
+        return False
 
 
 def executing_sessions(authority):
@@ -48,12 +70,11 @@ def side_agents(authority):
 def interrupt_side_agents(runner, reason):
     """Hard-interrupt every counted side agent's holder across served authorities (the stop
     drain waits for them, so its timed-out interrupt must reach them). Returns how many."""
-    from agent.interrupt_compat import request_hard_interrupt
     count = 0
     for authority in all_authorities(runner):
         for _, holder in side_agents(authority):
             if holder and holder[0] is not None:
-                count += bool(request_hard_interrupt(holder[0], reason))
+                count += interrupt_for_stop(authority, holder[0], reason)
     return count
 
 
@@ -163,11 +184,10 @@ def physical_workers(authority):
 
 def stop_authority_work(authority):
     from gateway.run_runtime import stop_authority_turns
-    from agent.interrupt_compat import request_hard_interrupt
     stop_authority_turns(authority, in_process=True)
     for _, holder in [*physical_workers(authority), *side_agents(authority)]:
         if holder and holder[0] is not None:
-            request_hard_interrupt(holder[0], 'Profile runtime is stopping')
+            interrupt_for_stop(authority, holder[0], 'Profile runtime is stopping')
     for cancel in getattr(authority, '_cron_cancellations', {}).values():
         cancel.set()
 
