@@ -77,3 +77,31 @@ def test_one_failing_agent_does_not_abort_the_profile_stop():
     authority = _authority({'a': Broken(), 'b': ok})
     assert stop_authority_turns(authority, in_process=True) == 2
     assert ok.stopped.is_set(), 'the profile stop must reach every turn after one agent fails'
+
+
+def test_one_failing_side_agent_does_not_abort_stop_authority_work():
+    """The retire loop (``join_authority_work``) calls ``stop_authority_work`` on every pass; a turn
+    worker or side agent whose interrupt raises must not unwind it, and the cron cancellations after
+    it must still be set."""
+    from gateway.session_runtime_workers import stop_authority_work
+
+    class Broken:
+        def hard_interrupt(self, message=None, *, tool_reason=None):
+            raise RuntimeError('boom')
+
+    class Agent:
+        def __init__(self):
+            self.stopped = threading.Event()
+
+        def hard_interrupt(self, message=None, *, tool_reason=None):
+            self.stopped.set()
+
+    ok_worker, ok_side, cancel = Agent(), Agent(), threading.Event()
+    authority = _authority({})
+    live = SimpleNamespace(worker_done=threading.Event())
+    authority._turn_workers = {1: (live, [Broken()]), 2: (live, [ok_worker])}
+    authority._side_agents = {object(): [Broken()], object(): [ok_side]}
+    authority._cron_cancellations = {'job': cancel}
+    stop_authority_work(authority)
+    assert ok_worker.stopped.is_set() and ok_side.stopped.is_set()
+    assert cancel.is_set(), 'cron runs must be cancelled even when an interrupt failed'
