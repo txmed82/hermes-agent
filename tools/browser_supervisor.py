@@ -211,16 +211,20 @@ class CDPSupervisor(DialogSupervisionMixin, FrameTrackingMixin):
         return {"ok": True, "dialog": dialog.to_dict()}
 
     def evaluate_runtime(self, expression: str, *, return_by_value: bool = True,
-                         await_promise: bool = True, timeout: float = 10.0) -> dict[str, Any]:
+                         await_promise: bool = True, timeout: float = 10.0,
+                         session_id: Optional[str] = None) -> dict[str, Any]:
         """Evaluate ``expression`` in the page's Runtime context over the live WS.
         Returns ``{"ok": True, "result", "result_type"}`` or ``{"ok": False, "error"}``.
         ``return_by_value=True`` JSON-serializes the result (DevTools-console
-        semantics); non-serializable objects come back as a description string."""
+        semantics); non-serializable objects come back as a description string.
+        ``session_id`` targets a child frame session from ``hosted_frame_sessions``
+        instead of the page."""
         loop = self._loop
         if loop is None or not loop.is_running():
             return _fail("supervisor loop is not running")
         with self._state_lock:
-            active, session_id = self._active, self._page_session_id
+            active, page_session_id = self._active, self._page_session_id
+        session_id = session_id or page_session_id
         if not active:
             return _fail("supervisor is not active")
         if not session_id:
@@ -264,6 +268,53 @@ class CDPSupervisor(DialogSupervisionMixin, FrameTrackingMixin):
             # Non-serializable (functions, DOM nodes…) — give the model the browser's description.
             value = result_obj.get("description") or result_obj.get("unserializableValue")
         return {"ok": True, "result": value, "result_type": result_type}
+
+    def hosted_frame_sessions(self, origins: tuple[str, ...], *, timeout: float = 5.0) -> dict[str, Any]:
+        """Attach to the cross-origin iframes on ``origins`` that are DIRECT children of the
+        attached page (payment processors host card fields in their own frame, e.g. Stripe
+        Elements on js.stripe.com). A frame counts only when CDP reports its parentFrameId as
+        a frame of THIS page's tree, so an iframe in another tab never qualifies.
+        Returns ``{"ok": True, "frames": [{"session_id", "origin"}]}`` or ``{"ok": False, "error"}``."""
+        loop = self._loop
+        if loop is None or not loop.is_running():
+            return _fail("supervisor loop is not running")
+        with self._state_lock:
+            page_sid = self._page_session_id
+        if not page_sid:
+            return _fail("supervisor has no attached page session")
+
+        async def _find() -> dict[str, Any]:
+            from agent.vault_store import normalize_origin
+            tree = (await self._cdp("Page.getFrameTree", session_id=page_sid, timeout=timeout)).get("result", {})
+            frame_ids: set[str] = set()
+            stack = [tree.get("frameTree") or {}]
+            while stack:
+                node = stack.pop()
+                if node.get("frame", {}).get("id"):
+                    frame_ids.add(node["frame"]["id"])
+                stack.extend(node.get("childFrames") or [])
+            targets = (await self._cdp("Target.getTargets", timeout=timeout)).get("result", {}).get("targetInfos", [])
+            frames = []
+            for t in targets:
+                url = str(t.get("url") or "")
+                if t.get("type") != "iframe" or t.get("parentFrameId") not in frame_ids:
+                    continue
+                try:
+                    origin = normalize_origin(url)
+                except Exception:
+                    continue
+                if origin not in origins:
+                    continue
+                attach = await self._cdp("Target.attachToTarget", {"targetId": t["targetId"], "flatten": True},
+                                         timeout=timeout)
+                frames.append({"session_id": attach["result"]["sessionId"], "origin": origin})
+            return {"ok": True, "frames": frames}
+
+        try:
+            # getFrameTree + getTargets + one attach per frame, each bounded by ``timeout``.
+            return _schedule(_find(), loop, timeout=timeout * 4 + 1)
+        except Exception as exc:
+            return _err(exc)
 
     def focus_page(self, origin: str, *, accept: Optional[str] = None, timeout: float = 10.0) -> dict[str, Any]:
         """Re-attach the supervisor's page session to an open page target on ``origin``
