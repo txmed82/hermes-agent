@@ -275,6 +275,7 @@ _HERMES_GATEWAY_LABEL_RE = re.compile(r"(?i)\bhermes[.\-]?gateway\b")
 # Non-Hermes LaunchAgents Colin authorized agents to re-bootstrap (exact absolute plist paths).
 _ALLOWED_BOOTSTRAP_PLISTS = frozenset({
     "/Users/colin/Library/LaunchAgents/sh.executor.daemon.plist",
+    "/Users/colin/Library/LaunchAgents/com.colin.agy-bridge.plist",
 })
 
 _SHELL_EXECUTABLES = frozenset({"sh", "bash", "dash", "ksh", "zsh"})
