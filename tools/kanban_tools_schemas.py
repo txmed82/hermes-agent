@@ -55,8 +55,8 @@ _DESC_SHOW_BEFORE = (
 KANBAN_SHOW_SCHEMA = _schema(
     "kanban_show",
     (
-        "Read a task's state: title, body, assignee, active owner, dependencies, "
-        "the newest comment by someone other than the assignee "
+        "Read a task's state and recent history. Covers title, body, assignee, active owner, "
+        "dependencies, the newest comment by someone other than the assignee "
         "(``latest_non_assignee_comment``; the author is not verified and may be "
         "an operator or another worker, so weigh it by ``author``), and the most "
         "recent comments, runs (attempts) and events. A comment body longer than "

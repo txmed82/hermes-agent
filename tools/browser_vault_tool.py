@@ -1288,7 +1288,7 @@ def _preapproval_unspent(meta: Any) -> bool:
         return False
     try:
         proc = subprocess.run(["link-cli", "spend-request", "retrieve", spend_request, "--format", "json"],
-                              capture_output=True, text=True, timeout=30, check=False)
+                              stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30, check=False)
         data = json.loads(proc.stdout) if proc.returncode == 0 else None
     except (OSError, subprocess.SubprocessError, ValueError):
         return False
