@@ -284,7 +284,7 @@ def test_app_surface_is_admitted_and_notes_only_terminal_platform_agents():
     """``app`` (a graphical client such as Pantheon) commits like any surface, refuses a smuggled
     transcript, and corrects only the terminal hint: a desktop agent already has its renderer's contract."""
     from gateway.session_surface import APP_SURFACE_NOTE, admit_surface, restore_surface, surface_note
-    from hermes_state_runtime import RuntimeStoreError
+    from persistence.core.errors import AuthorityRefusal as RuntimeStoreError
 
     committed = admit_surface({'surface': 'app'})['surface_v1']
     assert committed == {'surface': 'app'} and restore_surface(committed) == committed
