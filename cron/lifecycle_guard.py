@@ -276,6 +276,7 @@ _HERMES_GATEWAY_LABEL_RE = re.compile(r"(?i)\bhermes[.\-]?gateway\b")
 _ALLOWED_BOOTSTRAP_PLISTS = frozenset({
     "/Users/colin/Library/LaunchAgents/sh.executor.daemon.plist",
     "/Users/colin/Library/LaunchAgents/com.colin.agy-bridge.plist",
+    "/Users/colin/Library/LaunchAgents/com.colin.agy-kanban.plist",
 })
 
 _SHELL_EXECUTABLES = frozenset({"sh", "bash", "dash", "ksh", "zsh"})
