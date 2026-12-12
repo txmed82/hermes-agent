@@ -1,12 +1,92 @@
 """Transport-only cron execution; output/delivery remain with the firing scheduler."""
 import asyncio
+import concurrent.futures
+import contextlib
+import contextvars
 import hashlib
 import json
+import signal
+import threading
 import uuid
 
 
 class CronExecutionUnknown(RuntimeError):
     """The owner may have accepted this fire; never book it as failed or re-fire."""
+
+
+def _run_sync(make_coro):
+    """Run ``make_coro()`` to completion from synchronous code and return its result.
+
+    With no event loop running in this thread this is plain ``asyncio.run``. A caller that already
+    runs a loop here (an agent turn in a kanban worker or ``hermes chat -q`` calling
+    ``cronjob(action='run')``) cannot nest ``asyncio.run``, so the coroutine runs on a fresh loop in
+    a one-worker thread while this thread waits, in the caller's context so the profile ContextVars
+    (home override, cron store) carry over. The coroutine is created only on the loop that runs it,
+    so no unstarted coroutine is left behind and a RuntimeError raised by the coroutine itself is
+    never mistaken for the nesting refusal.
+
+    If the wait is interrupted (Ctrl-C, including the first one under ``asyncio.run``), the worker's
+    task is cancelled, as ``asyncio.run`` cancels its own on SIGINT: an admitted fire is left to
+    receipt reconciliation, and no thread keeps observing a run that the interpreter would then
+    wait on at exit.
+    """
+    try:
+        asyncio.get_running_loop()
+        nested = True
+    except RuntimeError:
+        nested = False
+    if not nested:  # outside the handler, so the coroutine's own errors carry no probe context
+        return asyncio.run(make_coro())
+
+    lock = threading.Lock()
+    state = {'abandoned': False, 'loop': None, 'task': None}
+
+    async def main():
+        with lock:
+            if state['abandoned']:
+                raise asyncio.CancelledError
+            state['loop'], state['task'] = asyncio.get_running_loop(), asyncio.current_task()
+        return await make_coro()
+
+    def abandon():
+        with lock:
+            state['abandoned'] = True
+            loop, task = state['loop'], state['task']
+        if task is not None:
+            with contextlib.suppress(RuntimeError):  # the loop closed meanwhile
+                loop.call_soon_threadsafe(task.cancel)
+
+    # ``asyncio.run``'s own SIGINT handler only queues a cancel for the caller's task on the first
+    # Ctrl-C, which this blocked thread could never run. While the main thread waits, a Ctrl-C
+    # cancels the worker first and then reaches whichever handler was installed before, so the
+    # caller's turn still ends exactly as that handler decides (a cancel, or KeyboardInterrupt).
+    previous = None
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix='cron-sync')
+    future = None
+    try:
+        if threading.current_thread() is threading.main_thread():
+            installed = signal.getsignal(signal.SIGINT)
+            if callable(installed):
+                def on_sigint(signum, frame):
+                    abandon()
+                    installed(signum, frame)
+                with contextlib.suppress(ValueError):  # not the main interpreter: plain wait
+                    signal.signal(signal.SIGINT, on_sigint)
+                    previous = installed
+        # Submission sits inside the guard: an interrupt landing between queueing the worker and
+        # waiting on it still marks it abandoned, so a worker that has not started never runs.
+        future = pool.submit(contextvars.copy_context().run, lambda: asyncio.run(main()))
+        return future.result()
+    except BaseException:
+        if future is None or not future.done():
+            abandon()
+            if future is not None:
+                concurrent.futures.wait([future], timeout=5)
+        raise
+    finally:
+        if previous is not None:
+            signal.signal(signal.SIGINT, previous)
+        pool.shutdown(wait=False)
 
 
 def journal_path(job_id, request_id):
@@ -145,7 +225,7 @@ def run_canonical_job(job, *, extra_prompt=None, cancel_event=None, execution_id
                 raise RuntimeError('cron synchronous execution must run off the owner event loop')
             return asyncio.run_coroutine_threadsafe(
                 observe(lambda op, data: operation(authority, op, data)), loop).result()
-        return asyncio.run(remote())
+        return _run_sync(remote)
     except Exception as exc:
         if attempted:
             raise CronExecutionUnknown(f'Cron execution unverified; reconcile {journal}: {exc}') from exc
@@ -200,7 +280,7 @@ def reconcile_pending(*, allow_connect=True):
                 if owner is not None:
                     state = asyncio.run_coroutine_threadsafe(observe(), owner[1]).result(timeout=20)
                 else:
-                    state = asyncio.run(observe())
+                    state = _run_sync(observe)
             if state['status'] == 'missing':
                 # The owner holds no admission for this fire: a definite non-admission, booked as
                 # the same failed run the in-submit refusal books. Only ``unknown`` pauses.
