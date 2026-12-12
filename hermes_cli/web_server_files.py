@@ -753,10 +753,6 @@ def run_host_fs(
         except concurrent.futures.TimeoutError as exc:
             _mark_probe_stalled(probe, key, effective_timeout, reason="timed out")
             raise HostFsTimeoutError(f"Host filesystem timed out for {key or '<unknown>'}") from exc
-        except BaseException:
-            if not probe.finished:
-                _mark_probe_stalled(probe, key, effective_timeout, reason="aborted")
-            raise
 
 
 async def run_host_fs_async(
@@ -787,6 +783,3 @@ async def run_host_fs_async(
         except asyncio.TimeoutError as exc:
             _mark_probe_stalled(probe, key, effective_timeout, reason="timed out")
             raise HostFsTimeoutError(f"Host filesystem timed out for {key or '<unknown>'}") from exc
-        except asyncio.CancelledError:
-            _mark_probe_stalled(probe, key, effective_timeout, reason="cancelled")
-            raise

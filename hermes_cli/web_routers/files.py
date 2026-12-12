@@ -1103,32 +1103,60 @@ async def stream_upload_to_path(
     browser aborts a large upload mid-stream.
     """
     from hermes_cli.web_server import _MANAGED_FILE_MAX_BYTES, _UPLOAD_CHUNK_BYTES
-    tmp_fd, tmp_name = await asyncio.to_thread(
-        tempfile.mkstemp, prefix=f".{target.name}.", suffix=".upload", dir=str(target.parent),
-    )
-    tmp_path = Path(tmp_name)
+
+    parent_key = target.parent
+    tmp_path: Optional[Path] = None
+    out = None
     total = 0
     renamed = False
+    write_stalled = False
     try:
-        with os.fdopen(tmp_fd, "wb") as out:
-            while True:
-                chunk = await file.read(_UPLOAD_CHUNK_BYTES)
-                if not chunk:
-                    break
-                total += len(chunk)
-                if total > _MANAGED_FILE_MAX_BYTES:
-                    raise HTTPException(status_code=413, detail=too_large)
-                # Only the read stays on the event loop, so an abort still reaches the cleanup below.
-                await asyncio.to_thread(out.write, chunk)
-        await asyncio.to_thread(os.replace, tmp_path, target)
+        tmp_fd, tmp_name = await _run_host_fs_http_async(
+            parent_key,
+            lambda: tempfile.mkstemp(prefix=f".{target.name}.", suffix=".upload", dir=str(target.parent)),
+            timeout=_HOST_FS_IO_TIMEOUT_S,
+        )
+        tmp_path = Path(tmp_name)
+        out = os.fdopen(tmp_fd, "wb")
+        while True:
+            chunk = await file.read(_UPLOAD_CHUNK_BYTES)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > _MANAGED_FILE_MAX_BYTES:
+                raise HTTPException(status_code=413, detail=too_large)
+            # Only the read stays on the event loop, so an abort still reaches the cleanup below.
+            try:
+                await run_host_fs_async(
+                    parent_key,
+                    lambda data=chunk, handle=out: handle.write(data),
+                    timeout=_HOST_FS_IO_TIMEOUT_S,
+                )
+            except HostFsTimeoutError as exc:
+                write_stalled = True
+                raise HTTPException(status_code=504, detail="Host filesystem timed out") from exc
+        handle_to_close = out
+        out = None
+        await _run_host_fs_http_async(parent_key, handle_to_close.close, timeout=_HOST_FS_IO_TIMEOUT_S)
+        await _run_host_fs_http_async(
+            parent_key, lambda: os.replace(tmp_path, target), timeout=_HOST_FS_IO_TIMEOUT_S,
+        )
         renamed = True
     except PermissionError:
         raise HTTPException(status_code=403, detail=not_writable)
     except OSError as exc:
         raise HTTPException(status_code=500, detail=f"{write_failed}: {exc}")
     finally:
-        if not renamed:
-            await asyncio.to_thread(tmp_path.unlink, True)
+        if out is not None and not write_stalled:
+            handle_to_close = out
+            with contextlib.suppress(HostFsTimeoutError, OSError):
+                await run_host_fs_async(parent_key, handle_to_close.close, timeout=_HOST_FS_IO_TIMEOUT_S)
+        if tmp_path is not None and not renamed:
+            path_to_unlink = tmp_path
+            with contextlib.suppress(HostFsTimeoutError, OSError):
+                await run_host_fs_async(
+                    parent_key, lambda: path_to_unlink.unlink(missing_ok=True), timeout=_HOST_FS_IO_TIMEOUT_S,
+                )
         await file.close()
     return total
 

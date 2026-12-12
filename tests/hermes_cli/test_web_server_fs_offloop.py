@@ -326,3 +326,123 @@ def test_get_media_returns_504_when_host_fs_stalls(client, monkeypatch, tmp_path
     finally:
         release.set()
         _wait_for_probes_clear()
+
+
+def test_cancelled_probe_does_not_poison_path_or_stall_cap():
+    """Cancelling an owning run_host_fs_async task must not mark the path stalled,
+    increment _STALLED_FS_PROBE_COUNT, or fail-close a concurrent waiter."""
+    entered = threading.Event()
+    release = threading.Event()
+    second_ran = False
+
+    def _first():
+        entered.set()
+        release.wait(timeout=5.0)
+        return "first"
+
+    def _second():
+        nonlocal second_ran
+        second_ran = True
+        return "second"
+
+    async def _scenario():
+        path = "/tmp/cancel-no-poison-path"
+        t1 = asyncio.create_task(web_server_files.run_host_fs_async(path, _first, timeout=5.0))
+        loop = asyncio.get_running_loop()
+        assert await loop.run_in_executor(None, entered.wait, 5.0)
+
+        t2 = asyncio.create_task(web_server_files.run_host_fs_async(path, _second, timeout=5.0))
+        # Let t2 register as a waiter on t1's in-flight probe.
+        await asyncio.sleep(0.03)
+
+        t1.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await t1
+
+        # Waiter must remain pending (not fail-closed with HostFsTimeoutError) and stall cap must stay 0.
+        await asyncio.sleep(0.05)
+        assert not t2.done(), "waiter should keep waiting until the cancelled owner's worker finishes"
+        with web_server_files._FS_PROBE_LOCK:
+            assert web_server_files._STALLED_FS_PROBE_COUNT == 0
+
+        release.set()
+        result = await asyncio.wait_for(t2, timeout=5.0)
+        assert result == "second"
+        assert second_ran
+
+    try:
+        asyncio.run(_scenario())
+    finally:
+        release.set()
+        _wait_for_probes_clear()
+
+
+def test_upload_stream_bounds_mkstemp_dedupes_same_parent_and_avoids_to_thread(client, monkeypatch, tmp_path):
+    """A wedged mkstemp in stream_upload_to_path returns 504, fails fast on a second upload to
+    the same parent without spawning another probe, and never uses asyncio.to_thread."""
+    import tempfile as _tempfile
+
+    dest_dir = tmp_path / "uploads"
+    dest_dir.mkdir()
+    entered = threading.Event()
+    release = threading.Event()
+    mkstemp_calls = 0
+    real_mkstemp = _tempfile.mkstemp
+
+    def _blocking_mkstemp(*args, **kwargs):
+        nonlocal mkstemp_calls
+        if kwargs.get("dir") == str(dest_dir.resolve()):
+            mkstemp_calls += 1
+            entered.set()
+            release.wait(timeout=5.0)
+        return real_mkstemp(*args, **kwargs)
+
+    to_thread_calls = 0
+
+    async def _forbid_to_thread(*args, **kwargs):
+        nonlocal to_thread_calls
+        to_thread_calls += 1
+        raise AssertionError("stream_upload_to_path must not park host FS I/O on asyncio.to_thread")
+
+    monkeypatch.setattr(_tempfile, "mkstemp", _blocking_mkstemp)
+    monkeypatch.setattr(file_routes.asyncio, "to_thread", _forbid_to_thread)
+    monkeypatch.setattr(file_routes, "_HOST_FS_IO_TIMEOUT_S", 0.12)
+    monkeypatch.setattr(file_routes, "_HOST_FS_PROBE_TIMEOUT_S", 0.12)
+
+    try:
+        r1 = client.post(
+            "/api/files/upload-stream",
+            data={"path": str(dest_dir / "a.bin"), "overwrite": "true"},
+            files={"file": ("a.bin", b"hello", "application/octet-stream")},
+        )
+        assert r1.status_code == 504
+        assert entered.is_set()
+        assert mkstemp_calls == 1
+        assert to_thread_calls == 0
+
+        t0 = time.monotonic()
+        r2 = client.post(
+            "/api/files/upload-stream",
+            data={"path": str(dest_dir / "b.bin"), "overwrite": "true"},
+            files={"file": ("b.bin", b"world", "application/octet-stream")},
+        )
+        elapsed = time.monotonic() - t0
+        assert r2.status_code == 504
+        assert mkstemp_calls == 1
+        assert to_thread_calls == 0
+        assert elapsed < 0.1, f"second upload to stalled parent should fail fast, took {elapsed:.3f}s"
+
+        release.set()
+        _wait_for_probes_clear()
+
+        r3 = client.post(
+            "/api/files/upload-stream",
+            data={"path": str(dest_dir / "b.bin"), "overwrite": "true"},
+            files={"file": ("b.bin", b"world", "application/octet-stream")},
+        )
+        assert r3.status_code == 200
+        assert (dest_dir / "b.bin").read_bytes() == b"world"
+        assert to_thread_calls == 0
+    finally:
+        release.set()
+        _wait_for_probes_clear()
