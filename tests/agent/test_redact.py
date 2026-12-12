@@ -1522,13 +1522,14 @@ class TestTerminalOutputRedaction:
 
     @pytest.mark.parametrize("prefix", [
         "python -E", "python -OO", "python -W ignore", "python -X utf8", "python -Bu",
-        "FOO=1 python", "/usr/bin/env python", "env FOO=1 python", r"C:\Python\python.exe",
+        "FOO=1 python", "/usr/bin/env python", "/usr/bin/env -i python",
+        "/usr/bin/env -u FOO python", "env FOO=1 python", r"C:\Python\python.exe",
     ])
     def test_mapping_direct_script_variants(self, prefix):
         from agent.redact import redact_terminal_output
 
         text = "env={'SYNTH_TOKEN': 'orchard'}"
-        for stderr in ("", " 2>/dev/null"):
+        for stderr in ("", " 2>/dev/null", " 2>NUL"):
             command = f"{prefix} app.py{stderr}"
             assert redact_terminal_output(text, command) == text.replace("orchard", "***")
             for args in ("dump_source.py", "-c 'pass' app.py", "-m module app.py", "app.py | cat"):
