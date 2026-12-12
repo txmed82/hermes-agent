@@ -1453,6 +1453,8 @@ class TestTerminalOutputRedaction:
         for prefix, suffix in (("environ(", ")"), ("env environ(", ")"), ("result: ", ""),
                                ("loaded ", ""), ("env=environ(", ")"), ("os.environ=environ(", ")")):
             assert redact_terminal_output(prefix + text + suffix, force=True) == prefix + expected + suffix
+        for template in ("[{}]", "result: [{}]", "({},)", "[{}, {}]"):
+            assert redact_terminal_output(template.format(text, text), force=True) == template.format(expected, expected)
         assert redact_terminal_output("before\n" + text + "\nafter", "python example.py") == (
             "before\n" + expected + "\nafter"
         )
@@ -1462,11 +1464,14 @@ class TestTerminalOutputRedaction:
 
         text = repr({"SYNTH_TOKEN": "orchard", "SYNTH_PASSWORD": "plumtree"})
         assert "orchard" not in redact_terminal_output("===\n" + text, force=True)
+        wrapped = "CONFIG = [os.environ(" + text + "), " + text + "]"
+        assert redact_terminal_output(wrapped, "cat example.py", force=True) == wrapped
         multiline = text.replace("{", "{\n    ").replace("}", ",\n}")
         for source in ("CONFIG = " + text, "CONFIG = " + multiline, "CONFIG = (\n    " + multiline + "\n)",
                        "os.environ.update(\n    " + multiline + "\n)", "ENV = dict(\n    " + multiline + "\n)",
                        "return " + text, "update(" + text + ")", "os.environ(" + text + ")",
-                       "CONFIG = os.environ(" + text + ")"):
+                       "CONFIG = os.environ(" + text + ")", "CONFIG = [" + text + "]",
+                       "update([" + text + "])", "return [" + text + "]"):
             assert redact_terminal_output(source, "cat example.py", force=True) == source
         monkeypatch.setattr("agent.redact._REDACT_ENABLED", False)
         assert redact_terminal_output(text) == text
@@ -1482,7 +1487,7 @@ class TestTerminalOutputRedaction:
 
         monkeypatch.setattr("tools.results.get_max_bytes", lambda: 256)
         render = json.dumps if as_json else repr
-        data = {"SYNTH_TOKEN": "orchard", "SYNTH_PASSWORD": "plumtree" * 100}
+        data = {"SYNTH_TOKEN": "orchard", "SYNTH_PASSWORD": "plumtree" * 100 + "'}\"}plumtree"}
         if not last:
             data.update(SYNTH_API_KEY="citrus", SYNTH_COLOR="blue")
         text = preamble + render(data)

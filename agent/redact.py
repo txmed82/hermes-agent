@@ -1785,9 +1785,9 @@ _MAPPING_KEY = r"['\"][A-Za-z_][A-Za-z0-9_]*['\"]\s*:"
 _MAPPING_FIELD = re.compile(rf"\s*{_MAPPING_KEY}")
 _MAPPING_CLOSE = re.compile(r"['\"][ \t]*,?\s*\}")
 _TERMINAL_MAPPING_TOKEN = re.compile(
-    r"(?P<start>\benviron\(\{|\{)"
+    r"(?P<start>\benviron\(\{|[{(\[])"
     rf"|(?P<key>['\"][A-Z_][A-Z0-9_]*['\"])\s*:\s*(?P<value>{_MAPPING_STRING})"
-    rf"|{_MAPPING_STRING}|}}"
+    rf"|{_MAPPING_STRING}|[}})\]]"
     r"|(?P<partial>'(?:\\.|[^'\\\r\n])*\\?|\"(?:\\.|[^\"\\\r\n])*\\?)(?=\r?$)"
     # The collector may have cut through a quoted value before redaction.
     # Consume the orphaned tail up to the first complete field on that line.
@@ -1816,20 +1816,23 @@ def _redact_terminal_env_mappings(text: str) -> str:
                     # a qualified call such as os.environ(...) is source.
                     source = prev.endswith(".") and end == token.start()
                 else:
-                    source = bool(re.search(r"(?<!=)=$|[(\\]$|\b(?:return|yield)$", prev))
-            depth += 1
-        elif token[0] == "}":
+                    source = bool(re.search(r"(?<!=)=$|\\$|\b(?:return|yield)$", prev))
+                    if token[0] == "(" and re.search(r"\w$", prev):
+                        source = True  # a call, not a printed tuple
+            depth += 2 if token[0] == "environ({" else 1
+        elif token[0] in ("}", "]", ")"):
             depth = max(0, depth - 1)
         elif token["notice"]:
             # A log preamble can put the opening brace entirely in the gap.
             # Recover only on evidence of a mapping, never on plain prose.
             if not depth and not _MAPPING_FIELD.match(text, token.end()):
                 # A cut through the final value leaves no subsequent key.
-                # Keep the closing delimiters without carrying state into logs.
+                # An apparent closer may itself be escaped inside the value:
+                # discard the entire orphan, not just up to the first quote.
                 closing = _MAPPING_CLOSE.search(text, token.start("tail"), token.end() + 128)
                 if closing and closing.start() < token.end():
                     parts.extend((text[cursor:token.start("tail")], "***"))
-                    cursor = closing.start()
+                    cursor = token.end()
                 continue
             depth = 1 if _MAPPING_FIELD.match(text, token.end()) else 0
             source = False
