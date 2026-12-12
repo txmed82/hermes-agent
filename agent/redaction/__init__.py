@@ -4,6 +4,7 @@
 older flat ``agent/redact_*.py`` siblings stay until touched. New redaction topics live here:
 
 - ``cdp_path``: masks the session token a Chrome DevTools URL carries in its path.
+- ``terminal_mappings``: distinguishes printed mapping diagnostics from Python source listings.
 - ``field_dumps``: masks ``field password = "…"`` style labelled dumps and YAML config fields.
 - ``exact_stream``: masks registered exact secret values (vault, secret sources, the sudo
   password) in output as it streams, before any output cap can cut a value in two.

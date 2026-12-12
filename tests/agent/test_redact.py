@@ -1541,7 +1541,7 @@ class TestTerminalOutputRedaction:
 
         notice = "\n\n... [OUTPUT TRUNCATED - fixture] ...\n\n"
         suffix = "  status=ok ('SYNTH_TOKEN', 'fixture')"
-        items = ",  ('SYNTH_TOKEN','orchard'), ('SYNTH_COLOR', 'blue')])"
+        items = ",  ('SYNTH_TOKEN','orchard'), ('color', 'blue'), ('SYNTH_REGION', 'west')])"
         text = notice + "fragment')" + items + suffix
         expected = notice + "***" + items.replace("orchard", "***") + suffix
         assert redact_terminal_output(text, "python app.py") == expected
