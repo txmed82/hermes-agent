@@ -49,7 +49,7 @@ from hermes_cli.web_server_files import (
     SANDBOX_NOT_FOUND, HostFsTimeoutError, _HOST_FS_IO_TIMEOUT_S, _HOST_FS_PROBE_TIMEOUT_S,
     _MANAGED_FILES_ROOT_ENV, _agent_fs_path, _agent_path_scope, _file_url_path, _fs_path,
     _hosted_fs_read_guard, _is_unmapped_container_path, _managed_file_entry, _managed_response_meta,
-    _resolve_managed_path, _session_workspace, run_host_fs, run_host_fs_async,
+    _resolve_managed_path, _session_workspace, defer_host_fs_cleanup, run_host_fs, run_host_fs_async,
 )
 from hermes_cli.web_models import (
     ChatImageUpload, FileTicketRequest, FsWriteText, ManagedDirectoryCreate, ManagedFileDelete,
@@ -63,6 +63,7 @@ hermes_credential_homes = getattr(_file_safety, "hermes_credential_homes", _file
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
+_BACKGROUND_CLEANUP_TASKS: set[asyncio.Task] = set()
 
 
 def _managed_probe_key(path: Optional[str]) -> str:
@@ -531,6 +532,23 @@ def _remote_fs_backend(path: str, profile: Optional[str]):
     return _fs_backend(profile)
 
 
+_DEFAULT_REMOTE_FS_BACKEND = _remote_fs_backend
+
+
+async def _resolve_remote_fs_backend(
+    path: str, profile: Optional[str], *, cwd: Optional[str] = None,
+):
+    """Bound the host-side ``Path.resolve()`` inside ``_is_host_file`` on ``run_host_fs_async``
+    before dialing any SSH workspace backend on ``asyncio.to_thread``."""
+    if _remote_fs_backend is not _DEFAULT_REMOTE_FS_BACKEND:
+        return await asyncio.to_thread(_remote_fs_backend, path, profile)
+    if await _run_host_fs_http_async(
+        path, lambda: _is_host_file(path, profile), timeout=_HOST_FS_PROBE_TIMEOUT_S, cwd=cwd,
+    ):
+        return None
+    return await asyncio.to_thread(_fs_backend, profile)
+
+
 def _raise_fs_backend_error(exc: Exception) -> None:
     from hermes_cli.ssh_workspace_fs import SshWorkspaceFsError
 
@@ -985,7 +1003,10 @@ async def issue_file_ticket(payload: FileTicketRequest, request: Request):
             )
         else:
             # An SSH profile's clip is captured on its SSH machine; a host-staged file on this host.
-            authority = await _remote_file_authority(payload.path, payload.profile, owner, _remote_stream_target)
+            authority = await _remote_file_authority(
+                payload.path, payload.profile, owner, _remote_stream_target,
+                cwd=(session or {}).get("cwd") or None,
+            )
             path = payload.path
             if authority is None and (payload.session_id is not None or path.lower().startswith("file:")):
                 path = str(await _fs_download_path(path, payload.profile, payload.session_id, session=session))
@@ -1041,7 +1062,7 @@ async def stream_managed_file(
         target, size = await _ticketed_remote_target(authority, _remote_stream_target)
         return remote_media_response(request, authority.workspace, target, size, _fs_mime_type(Path(target)))
     if authority is None:
-        backend = await asyncio.to_thread(_remote_fs_backend, path, profile)
+        backend = await _resolve_remote_fs_backend(path, profile, cwd=(session or {}).get("cwd") or None)
         if backend is not None:
             target, size = await asyncio.to_thread(_remote_stream_target, backend, path)
             return remote_media_response(request, backend, target, size, _fs_mime_type(Path(target)))
@@ -1109,7 +1130,6 @@ async def stream_upload_to_path(
     out = None
     total = 0
     renamed = False
-    write_stalled = False
     try:
         tmp_fd, tmp_name = await _run_host_fs_http_async(
             parent_key,
@@ -1126,15 +1146,11 @@ async def stream_upload_to_path(
             if total > _MANAGED_FILE_MAX_BYTES:
                 raise HTTPException(status_code=413, detail=too_large)
             # Only the read stays on the event loop, so an abort still reaches the cleanup below.
-            try:
-                await run_host_fs_async(
-                    parent_key,
-                    lambda data=chunk, handle=out: handle.write(data),
-                    timeout=_HOST_FS_IO_TIMEOUT_S,
-                )
-            except HostFsTimeoutError as exc:
-                write_stalled = True
-                raise HTTPException(status_code=504, detail="Host filesystem timed out") from exc
+            await _run_host_fs_http_async(
+                parent_key,
+                lambda data=chunk, handle=out: handle.write(data),
+                timeout=_HOST_FS_IO_TIMEOUT_S,
+            )
         handle_to_close = out
         out = None
         await _run_host_fs_http_async(parent_key, handle_to_close.close, timeout=_HOST_FS_IO_TIMEOUT_S)
@@ -1147,17 +1163,43 @@ async def stream_upload_to_path(
     except OSError as exc:
         raise HTTPException(status_code=500, detail=f"{write_failed}: {exc}")
     finally:
-        if out is not None and not write_stalled:
-            handle_to_close = out
-            with contextlib.suppress(HostFsTimeoutError, OSError):
-                await run_host_fs_async(parent_key, handle_to_close.close, timeout=_HOST_FS_IO_TIMEOUT_S)
-        if tmp_path is not None and not renamed:
-            path_to_unlink = tmp_path
-            with contextlib.suppress(HostFsTimeoutError, OSError):
-                await run_host_fs_async(
-                    parent_key, lambda: path_to_unlink.unlink(missing_ok=True), timeout=_HOST_FS_IO_TIMEOUT_S,
-                )
-        await file.close()
+        handle_to_close = out
+        path_to_unlink = tmp_path if (tmp_path is not None and not renamed) else None
+
+        def _cleanup_temp() -> None:
+            if handle_to_close is not None:
+                with contextlib.suppress(OSError):
+                    handle_to_close.close()
+            if path_to_unlink is not None:
+                with contextlib.suppress(OSError):
+                    path_to_unlink.unlink(missing_ok=True)
+
+        if handle_to_close is not None or path_to_unlink is not None:
+            # If the parent probe is still active/stalled (e.g. a write timed out or was cancelled
+            # mid-syscall), attach cleanup directly to that worker so it runs as soon as the kernel
+            # call returns without blocking the event loop or racing with an in-flight write.
+            if not defer_host_fs_cleanup(parent_key, _cleanup_temp):
+                async def _bg_cleanup() -> None:
+                    try:
+                        await run_host_fs_async(parent_key, _cleanup_temp, timeout=_HOST_FS_IO_TIMEOUT_S)
+                    except HostFsTimeoutError:
+                        defer_host_fs_cleanup(parent_key, _cleanup_temp)
+
+                cleanup_task = asyncio.create_task(_bg_cleanup())
+                _BACKGROUND_CLEANUP_TASKS.add(cleanup_task)
+                cleanup_task.add_done_callback(_BACKGROUND_CLEANUP_TASKS.discard)
+                try:
+                    await asyncio.shield(cleanup_task)
+                except asyncio.CancelledError:
+                    pass
+
+        close_upload_task = asyncio.create_task(file.close())
+        _BACKGROUND_CLEANUP_TASKS.add(close_upload_task)
+        close_upload_task.add_done_callback(_BACKGROUND_CLEANUP_TASKS.discard)
+        try:
+            await asyncio.shield(close_upload_task)
+        except asyncio.CancelledError:
+            pass
     return total
 
 
@@ -1291,7 +1333,7 @@ async def fs_read_text(
 ):
     session = await _fs_owned_session(session_id, profile)
     # A staged paste or pick previews from this host, as read-data-url reads it back to send.
-    backend = await asyncio.to_thread(_remote_fs_backend, path, profile)
+    backend = await _resolve_remote_fs_backend(path, profile, cwd=(session or {}).get("cwd") or None)
     if backend is not None:
         try:
             data, size, target = await asyncio.to_thread(
@@ -1365,7 +1407,7 @@ async def fs_write_text(payload: FsWriteText, profile: Optional[str] = None):
         raise HTTPException(status_code=403, detail="Access to sensitive files is not allowed")
     session = await _fs_owned_session(payload.session_id, profile)
     # Save where read-text read: a staged paste or pick on this host, all else on the SSH machine.
-    backend = await asyncio.to_thread(_remote_fs_backend, payload.path, profile)
+    backend = await _resolve_remote_fs_backend(payload.path, profile, cwd=(session or {}).get("cwd") or None)
     if backend is not None:
         # The SSH write replaces the lexical path (mv onto a link swaps the link), so judge that
         # path exactly as the adapter writes it: stripped, ``~`` and cwd expanded, ``..`` folded.
@@ -1561,7 +1603,7 @@ async def fs_read_data_url(
 ):
     from hermes_cli.web_server import _FS_DATA_URL_MAX_BYTES
     session = await _fs_owned_session(session_id, profile)
-    backend = await asyncio.to_thread(_remote_fs_backend, path, profile)
+    backend = await _resolve_remote_fs_backend(path, profile, cwd=(session or {}).get("cwd") or None)
     if backend is not None:
         try:
             data, _size, target = await asyncio.to_thread(
@@ -1643,11 +1685,11 @@ def _remote_stream_target(backend, path: str) -> tuple[str, int]:
 
 
 async def _remote_file_authority(
-    path: str, profile: Optional[str], owner: Path, inspect,
+    path: str, profile: Optional[str], owner: Path, inspect, *, cwd: Optional[str] = None,
 ) -> Optional[file_tickets.FileAuthority]:
     """A ticket's authority for *path* on the profile's SSH workspace, checked by *inspect*
     (download's or the stream's rules), or None when this host owns the path."""
-    backend = await asyncio.to_thread(_remote_fs_backend, path, profile)
+    backend = await _resolve_remote_fs_backend(path, profile, cwd=cwd)
     if backend is None:
         return None
     target, _size = await asyncio.to_thread(inspect, backend, path)
@@ -1687,7 +1729,9 @@ async def _fs_download_authority(
     profile's SSH workspace when it has one, else on this host under the same read rules."""
     from hermes_constants import named_profile_home
 
-    remote = await _remote_file_authority(path, profile, owner, _remote_download_target)
+    remote = await _remote_file_authority(
+        path, profile, owner, _remote_download_target, cwd=(session or {}).get("cwd") or None,
+    )
     if remote is not None:
         return remote
     local = await _fs_download_path(path, profile, session_id, session=session)
@@ -1743,7 +1787,7 @@ async def fs_download(
     authority = getattr(getattr(request, "state", None), "file_ticket_authority", None)
     if authority is not None:
         return await _ticketed_fs_download(request, authority, profile)
-    backend = await asyncio.to_thread(_remote_fs_backend, path, profile)
+    backend = await _resolve_remote_fs_backend(path, profile, cwd=(session or {}).get("cwd") or None)
     if backend is not None:
         target, size = await asyncio.to_thread(_remote_download_target, backend, path)
         return _remote_download_response(request, backend, target, size)

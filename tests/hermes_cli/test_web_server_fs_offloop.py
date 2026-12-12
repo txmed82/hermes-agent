@@ -53,11 +53,16 @@ def _wait_for_probes_clear(timeout: float = 5.0) -> None:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         with web_server_files._FS_PROBE_LOCK:
-            if not web_server_files._INFLIGHT_FS_PROBES and web_server_files._STALLED_FS_PROBE_COUNT == 0:
+            if (
+                not web_server_files._INFLIGHT_FS_PROBES
+                and web_server_files._ACTIVE_FS_PROBE_COUNT == 0
+                and web_server_files._STALLED_FS_PROBE_COUNT == 0
+            ):
                 return
         time.sleep(0.01)
     with web_server_files._FS_PROBE_LOCK:
         assert not web_server_files._INFLIGHT_FS_PROBES
+        assert web_server_files._ACTIVE_FS_PROBE_COUNT == 0
         assert web_server_files._STALLED_FS_PROBE_COUNT == 0
 
 
@@ -445,4 +450,202 @@ def test_upload_stream_bounds_mkstemp_dedupes_same_parent_and_avoids_to_thread(c
         assert to_thread_calls == 0
     finally:
         release.set()
+        _wait_for_probes_clear()
+
+
+def test_first_wave_concurrent_distinct_paths_bounded_by_cap(monkeypatch):
+    """A burst of distinct hung paths before any timeout elapses must still be bounded by
+    _MAX_STALLED_FS_PROBES so the first wave cannot spawn unbounded daemon threads."""
+    entered = [threading.Event(), threading.Event()]
+    release = threading.Event()
+    started_keys: list[str] = []
+    started_lock = threading.Lock()
+
+    def _make_worker(idx: int, key: str):
+        def _run():
+            with started_lock:
+                started_keys.append(key)
+            if idx < len(entered):
+                entered[idx].set()
+            release.wait(timeout=5.0)
+            return key
+        return _run
+
+    monkeypatch.setattr(web_server_files, "_MAX_STALLED_FS_PROBES", 2)
+
+    async def _scenario():
+        t0 = asyncio.create_task(
+            web_server_files.run_host_fs_async("/tmp/wave-a", _make_worker(0, "a"), timeout=5.0),
+        )
+        t1 = asyncio.create_task(
+            web_server_files.run_host_fs_async("/tmp/wave-b", _make_worker(1, "b"), timeout=5.0),
+        )
+        loop = asyncio.get_running_loop()
+        assert await loop.run_in_executor(None, entered[0].wait, 5.0)
+        assert await loop.run_in_executor(None, entered[1].wait, 5.0)
+
+        # Before t0/t1 time out, a 3rd distinct key must fail fast without starting fn.
+        with pytest.raises(web_server_files.HostFsTimeoutError):
+            await web_server_files.run_host_fs_async("/tmp/wave-c", _make_worker(2, "c"), timeout=5.0)
+        assert sorted(started_keys) == ["a", "b"]
+
+        release.set()
+        assert await asyncio.gather(t0, t1) == ["a", "b"]
+
+    try:
+        asyncio.run(_scenario())
+    finally:
+        release.set()
+        _wait_for_probes_clear()
+
+
+def test_stream_upload_cancel_mid_write_and_stalled_replace_clean_temp_file(monkeypatch, tmp_path):
+    """Cancelling stream_upload_to_path mid-write (or timing out on os.replace) must still
+    clean up the sibling temp file off the event loop and close the UploadFile."""
+    dest_dir = tmp_path / "cancel-uploads"
+    dest_dir.mkdir()
+    target = dest_dir / "payload.bin"
+
+    # Case 1: cancel mid-write while chunk write is in flight.
+    write_entered = threading.Event()
+    write_release = threading.Event()
+    real_fdopen = os.fdopen
+
+    class _SlowWriter:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def write(self, data):
+            write_entered.set()
+            write_release.wait(timeout=5.0)
+            return self._inner.write(data)
+
+        def close(self):
+            return self._inner.close()
+
+    class _FakeUpload:
+        def __init__(self, chunks):
+            self._chunks = list(chunks)
+            self.closed = False
+
+        async def read(self, _size=-1):
+            return self._chunks.pop(0) if self._chunks else b""
+
+        async def close(self):
+            self.closed = True
+
+    monkeypatch.setattr(os, "fdopen", lambda fd, mode: _SlowWriter(real_fdopen(fd, mode)))
+
+    async def _cancel_scenario():
+        upload = _FakeUpload([b"part1", b"part2"])
+        task = asyncio.create_task(
+            file_routes.stream_upload_to_path(
+                upload, target, too_large="big", not_writable="ro", write_failed="fail",
+            ),
+        )
+        loop = asyncio.get_running_loop()
+        assert await loop.run_in_executor(None, write_entered.wait, 5.0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert upload.closed
+        # Releasing the in-flight write drains the deferred cleanup on that worker thread.
+        write_release.set()
+
+    try:
+        asyncio.run(_cancel_scenario())
+        _wait_for_probes_clear()
+        assert list(dest_dir.iterdir()) == [], "temp upload file was leaked after mid-write cancel"
+    finally:
+        write_release.set()
+        monkeypatch.setattr(os, "fdopen", real_fdopen)
+        _wait_for_probes_clear()
+
+    # Case 2: os.replace stalls past timeout -> deferred cleanup removes temp file once replace returns.
+    replace_entered = threading.Event()
+    replace_release = threading.Event()
+
+    def _stalled_replace(src, dst):
+        replace_entered.set()
+        replace_release.wait(timeout=5.0)
+        raise OSError("simulated stalled mount failure")
+
+    monkeypatch.setattr(os, "replace", _stalled_replace)
+    monkeypatch.setattr(file_routes, "_HOST_FS_IO_TIMEOUT_S", 0.12)
+
+    async def _stall_replace_scenario():
+        upload = _FakeUpload([b"hello"])
+        with pytest.raises(file_routes.HTTPException) as exc_info:
+            await file_routes.stream_upload_to_path(
+                upload, target, too_large="big", not_writable="ro", write_failed="fail",
+            )
+        assert exc_info.value.status_code == 504
+        assert replace_entered.is_set()
+        assert upload.closed
+        replace_release.set()
+
+    try:
+        asyncio.run(_stall_replace_scenario())
+        _wait_for_probes_clear()
+        assert list(dest_dir.iterdir()) == [], "temp upload file was leaked after stalled os.replace"
+    finally:
+        replace_release.set()
+        _wait_for_probes_clear()
+
+
+def test_is_host_file_resolve_stall_keeps_health_responsive_and_dedupes(monkeypatch, tmp_path):
+    """Blocking Path.resolve() inside _is_host_file (before _fs_backend) must not block the
+    event loop or occupy asyncio.to_thread, and retries must fail fast with 504."""
+    target = tmp_path / "blocked.txt"
+    target.write_text("data")
+
+    entered = threading.Event()
+    release = threading.Event()
+    resolve_calls = 0
+    real_resolve = Path.resolve
+
+    def _blocking_resolve(self, *args, **kwargs):
+        nonlocal resolve_calls
+        if str(self) == str(target):
+            resolve_calls += 1
+            entered.set()
+            release.wait(timeout=5.0)
+        return real_resolve(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", _blocking_resolve)
+    monkeypatch.setattr(file_routes, "_HOST_FS_PROBE_TIMEOUT_S", 0.15)
+    monkeypatch.setattr(file_routes, "_HOST_FS_IO_TIMEOUT_S", 0.15)
+    previous_auth = getattr(web_server.app.state, "auth_required", None)
+    web_server.app.state.auth_required = False
+
+    async def _scenario():
+        transport = httpx.ASGITransport(app=web_server.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as ac:
+            ac.headers[web_server._SESSION_HEADER_NAME] = web_server._SESSION_TOKEN
+            t1 = asyncio.create_task(ac.get("/api/fs/read-text", params={"path": str(target)}))
+            loop = asyncio.get_running_loop()
+            assert await loop.run_in_executor(None, entered.wait, 5.0)
+            health = await asyncio.wait_for(ac.get("/api/health"), timeout=2.0)
+            assert health.status_code == 200
+            r1 = await asyncio.wait_for(t1, timeout=5.0)
+            assert r1.status_code == 504
+            assert resolve_calls == 1
+
+            t0 = time.monotonic()
+            r2 = await asyncio.wait_for(
+                ac.get("/api/fs/read-text", params={"path": str(target)}), timeout=2.0,
+            )
+            elapsed = time.monotonic() - t0
+            assert r2.status_code == 504
+            assert resolve_calls == 1
+            assert elapsed < 0.12
+
+    try:
+        asyncio.run(_scenario())
+    finally:
+        release.set()
+        if previous_auth is None:
+            web_server.app.state.__dict__.pop("auth_required", None)
+        else:
+            web_server.app.state.auth_required = previous_auth
         _wait_for_probes_clear()

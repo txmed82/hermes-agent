@@ -14,7 +14,7 @@ import threading
 import time
 import urllib.request
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from fastapi import HTTPException, Request
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, Optional, TypeVar
@@ -585,10 +585,12 @@ class _FsProbe:
     done_fut: concurrent.futures.Future
     finished: bool = False
     stalled: bool = False
+    deferred_cleanups: list[Callable[[], Any]] = field(default_factory=list)
 
 
 _FS_PROBE_LOCK = threading.Lock()
 _INFLIGHT_FS_PROBES: dict[str, _FsProbe] = {}
+_ACTIVE_FS_PROBE_COUNT = 0
 _STALLED_FS_PROBE_COUNT = 0
 _ACTIVE_FS_THREADS = threading.local()
 
@@ -633,23 +635,25 @@ def _acquire_or_spawn_probe(
     """Either fail fast on a stalled path/cap, return an in-flight probe to wait on,
     or spawn a dedicated daemon thread for *fn* so stalled kernel syscalls (e.g. a wedged
     macOS sandboxd or hung mount) neither block the event loop nor exhaust shared pools."""
+    global _ACTIVE_FS_PROBE_COUNT
     with _FS_PROBE_LOCK:
         if _find_stalled_probe_locked(key) is not None:
             raise HostFsTimeoutError(f"Host filesystem path is unresponsive: {key}")
         existing = _INFLIGHT_FS_PROBES.get(key) if key else None
         if existing is not None:
             return ("wait", existing, None)
-        if _STALLED_FS_PROBE_COUNT >= _MAX_STALLED_FS_PROBES:
-            raise HostFsTimeoutError("Host filesystem probe workers are exhausted by stalled paths")
+        if _ACTIVE_FS_PROBE_COUNT >= _MAX_STALLED_FS_PROBES:
+            raise HostFsTimeoutError("Host filesystem probe workers are exhausted by active/stalled paths")
         probe = _FsProbe(done_fut=concurrent.futures.Future())
         result_fut: concurrent.futures.Future = concurrent.futures.Future()
+        _ACTIVE_FS_PROBE_COUNT += 1
         if key:
             _INFLIGHT_FS_PROBES[key] = probe
 
     ctx = contextvars.copy_context()
 
     def _worker() -> None:
-        global _STALLED_FS_PROBE_COUNT
+        global _ACTIVE_FS_PROBE_COUNT, _STALLED_FS_PROBE_COUNT
         prev_depth = getattr(_ACTIVE_FS_THREADS, "depth", 0)
         _ACTIVE_FS_THREADS.depth = prev_depth + 1
         try:
@@ -663,19 +667,44 @@ def _acquire_or_spawn_probe(
                 with contextlib.suppress(concurrent.futures.InvalidStateError):
                     result_fut.set_result(value)
         finally:
-            _ACTIVE_FS_THREADS.depth = prev_depth
-            with _FS_PROBE_LOCK:
-                probe.finished = True
-                if probe.stalled:
-                    _STALLED_FS_PROBE_COUNT = max(0, _STALLED_FS_PROBE_COUNT - 1)
-                if key and _INFLIGHT_FS_PROBES.get(key) is probe:
-                    _INFLIGHT_FS_PROBES.pop(key, None)
+            try:
+                while True:
+                    with _FS_PROBE_LOCK:
+                        if not probe.deferred_cleanups:
+                            probe.finished = True
+                            if probe.stalled:
+                                _STALLED_FS_PROBE_COUNT = max(0, _STALLED_FS_PROBE_COUNT - 1)
+                            _ACTIVE_FS_PROBE_COUNT = max(0, _ACTIVE_FS_PROBE_COUNT - 1)
+                            if key and _INFLIGHT_FS_PROBES.get(key) is probe:
+                                _INFLIGHT_FS_PROBES.pop(key, None)
+                            break
+                        pending_cleanups = list(probe.deferred_cleanups)
+                        probe.deferred_cleanups.clear()
+                    for cleanup_fn in pending_cleanups:
+                        with contextlib.suppress(Exception):
+                            cleanup_fn()
+            finally:
+                _ACTIVE_FS_THREADS.depth = prev_depth
             if not probe.done_fut.done():
                 with contextlib.suppress(concurrent.futures.InvalidStateError):
                     probe.done_fut.set_result(None)
 
     threading.Thread(target=_worker, name="hermes-host-fs", daemon=True).start()
     return ("run", probe, result_fut)
+
+
+def defer_host_fs_cleanup(path: str | Path | None, fn: Callable[[], Any]) -> bool:
+    """Attach *fn* to an active/stalled probe covering *path* so it runs on that worker
+    thread as soon as the blocked syscall returns. Returns False when no probe is active."""
+    key = _fs_probe_key(path)
+    with _FS_PROBE_LOCK:
+        probe = _find_stalled_probe_locked(key)
+        if probe is None and key:
+            probe = _INFLIGHT_FS_PROBES.get(key)
+        if probe is None or probe.finished:
+            return False
+        probe.deferred_cleanups.append(fn)
+        return True
 
 
 def _mark_probe_stalled(probe: _FsProbe, key: str, timeout: float, *, reason: str) -> None:
