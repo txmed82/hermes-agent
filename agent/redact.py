@@ -1778,35 +1778,61 @@ def redact_for_egress(text: str, *, urls: bool = False, keep_phone_numbers: bool
     return text
 
 
-# A printed environment is a flat mapping of strings. Start only at an output
-# line, not inside source like CONFIG = {...}. Consume whole quoted atoms so a
-# comma or escaped quote in one field cannot change the next field's boundary.
-_TERMINAL_MAPPING_START = re.compile(r"(?m)^[ \t]*(?:environ\()?\{")
+# Scan complete quoted atoms, so braces or commas in values cannot change
+# the nesting level. Other JSON/Python scalars need no special treatment.
 _MAPPING_STRING = r"'(?:\\.|[^'\\\r\n])*'|\"(?:\\.|[^\"\\\r\n])*\""
-_TERMINAL_MAPPING_PAIR = re.compile(
-    rf"\s*(?P<key>{_MAPPING_STRING})\s*:\s*(?P<value>{_MAPPING_STRING})\s*(?P<comma>,?)"
+_MAPPING_KEY = r"['\"][A-Za-z_][A-Za-z0-9_]*['\"]\s*:"
+_TERMINAL_MAPPING_TOKEN = re.compile(
+    r"(?P<start>^[ \t]*(?:environ\()?\{)"
+    rf"|(?P<key>['\"][A-Z_][A-Z0-9_]*['\"])\s*:\s*(?P<value>{_MAPPING_STRING})"
+    rf"|{_MAPPING_STRING}|[{{}}]"
+    r"|(?P<partial>'(?:\\.|[^'\\\r\n])*\\?|\"(?:\\.|[^\"\\\r\n])*\\?)(?=\r?$)"
+    # The collector may have cut through a quoted value before redaction.
+    # Consume the orphaned tail up to the first complete field on that line.
+    r"|(?P<notice>\n\n\.\.\. \[OUTPUT TRUNCATED - [^\n]+\] \.\.\.\n\n)"
+    rf"(?P<tail>[^\n]*?)(?={_MAPPING_KEY}|$)",
+    re.MULTILINE,
 )
 
 
 def _redact_terminal_env_mappings(text: str) -> str:
     """Mask uppercase environment fields without enabling source assignment rewriting."""
     parts = []
-    cursor = 0
-    for start in _TERMINAL_MAPPING_START.finditer(text):
-        pos = start.end()
-        while pair := _TERMINAL_MAPPING_PAIR.match(text, pos):
-            key = pair["key"][1:-1]
-            value = pair["value"][1:-1]
-            if (key.isupper() and key.isidentifier() and value
-                    and not _ENV_LOOKUP_VALUE_RE.match(value)
-                    and (_is_python_repr_secret_key(key)
-                         or (key.endswith(("_KEY", "_PASS", "_PW", "_AUTH"))
-                             and _should_redact_assignment(key, value, check_keyword=True)))):
-                parts.extend((text[cursor:pair.start("value") + 1], "***"))
-                cursor = pair.end("value") - 1
-            if not pair["comma"]:
-                break
-            pos = pair.end()
+    cursor = depth = 0
+    for token in _TERMINAL_MAPPING_TOKEN.finditer(text):
+        if not depth:
+            if token["start"]:
+                # Preserve source continuations such as CONFIG = ( followed by a dict.
+                end = token.start()
+                while end and text[end - 1].isspace():
+                    end -= 1
+                prev = text[text.rfind("\n", 0, end) + 1:end]
+                if not re.search(r"(?<!=)=[ \t]*[(\\]?$", prev):
+                    depth = 1
+            continue
+        if token["start"] or token[0] == "{":
+            depth += 1
+        elif token[0] == "}":
+            depth -= 1
+        elif token["partial"]:
+            if text.startswith("\n\n... [OUTPUT TRUNCATED - ", token.end()):
+                parts.extend((text[cursor:token.start() + 1], "***"))
+                cursor = token.end()
+        elif token["notice"]:
+            # Neither fragment at the cut has a trustworthy key or quote.
+            # Keep complete fields on both sides and the truncation notice.
+            parts.extend((text[cursor:token.start()], token["notice"], "***" if token["tail"] else ""))
+            cursor = token.end()
+        elif token["key"]:
+            key, value = token["key"][1:-1], token["value"][1:-1]
+            if not value or _ENV_LOOKUP_VALUE_RE.match(value):
+                continue
+            if _is_python_repr_secret_key(key) or (
+                key.endswith(("_KEY", "_PASS", "_PW", "_AUTH"))
+                and _should_redact_assignment(key, value, check_keyword=True)
+            ):
+                parts.extend((text[cursor:token.start("value") + 1], "***"))
+                cursor = token.end("value") - 1
     return "".join(parts) + text[cursor:] if parts else text
 
 
