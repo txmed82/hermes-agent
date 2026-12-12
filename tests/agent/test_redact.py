@@ -1319,7 +1319,8 @@ class TestTerminalOutputRedaction:
             quoted = render(value)
             expected = expected.replace(quoted, quoted[0] + "***" + quoted[-1])
         assert redact_terminal_output(text, force=True) == expected
-        for prefix, suffix in (("environ(", ")"), ("env environ(", ")"), ("result: ", ""), ("loaded ", "")):
+        for prefix, suffix in (("environ(", ")"), ("env environ(", ")"), ("result: ", ""),
+                               ("loaded ", ""), ("env=environ(", ")"), ("os.environ=environ(", ")")):
             assert redact_terminal_output(prefix + text + suffix, force=True) == prefix + expected + suffix
         assert redact_terminal_output("before\n" + text + "\nafter", "python example.py") == (
             "before\n" + expected + "\nafter"
@@ -1333,34 +1334,39 @@ class TestTerminalOutputRedaction:
         multiline = text.replace("{", "{\n    ").replace("}", ",\n}")
         for source in ("CONFIG = " + text, "CONFIG = " + multiline, "CONFIG = (\n    " + multiline + "\n)",
                        "os.environ.update(\n    " + multiline + "\n)", "ENV = dict(\n    " + multiline + "\n)",
-                       "return " + text, "update(" + text + ")"):
+                       "return " + text, "update(" + text + ")", "os.environ(" + text + ")",
+                       "CONFIG = os.environ(" + text + ")"):
             assert redact_terminal_output(source, "cat example.py", force=True) == source
         monkeypatch.setattr("agent.redact._REDACT_ENABLED", False)
         assert redact_terminal_output(text) == text
         assert "plumtree" not in redact_terminal_output(text, force=True)
 
     @pytest.mark.parametrize("as_json", [False, True])
-    @pytest.mark.parametrize("preamble", ["", "loading\n" * 100])
-    def test_terminal_env_mapping_across_output_cap(self, as_json, preamble, monkeypatch):
+    @pytest.mark.parametrize("preamble", ["", "loading\n" * 100], ids=["head", "gap"])
+    @pytest.mark.parametrize("last", [False, True])
+    def test_terminal_env_mapping_across_output_cap(self, as_json, preamble, last, monkeypatch):
         import json
 
         from tools.terminal_tool_result import finalize_foreground_result
 
         monkeypatch.setattr("tools.tool_output_limits.get_max_bytes", lambda: 256)
         render = json.dumps if as_json else repr
-        text = preamble + render({"SYNTH_TOKEN": "orchard", "SYNTH_PASSWORD": "plumtree" * 100,
-                       "SYNTH_API_KEY": "citrus", "SYNTH_COLOR": "blue"})
+        data = {"SYNTH_TOKEN": "orchard", "SYNTH_PASSWORD": "plumtree" * 100}
+        if not last:
+            data.update(SYNTH_API_KEY="citrus", SYNTH_COLOR="blue")
+        text = preamble + render(data)
         result = finalize_foreground_result(
             command="python example.py", result={"output": text, "returncode": 0},
             env=None, env_type="local", effective_task_id="fixture", task_id=None,
             session_id=None, session_key="fixture", workdir=None, command_cwd=None, approval_note=None,
         )
         output = json.loads(result)["output"]
-        assert "TRUNCATED" in output and "SYNTH_API_KEY" in output
+        assert "TRUNCATED" in output
         assert ("SYNTH_TOKEN" in output) == (not preamble)
-        assert "blue" in output
         assert all(fragment not in output for fragment in ("orchard", "plum", "tree", "citrus"))
-        assert render("SYNTH_API_KEY") + ": " + render("***") in output
+        if not last:
+            assert "blue" in output
+            assert render("SYNTH_API_KEY") + ": " + render("***") in output
 
     def test_source_dump_preserves_python_repr_fixture(self):
         from agent.redact import redact_terminal_output
