@@ -1168,10 +1168,11 @@ def redact_for_egress(text: str) -> str:
 # the nesting level. Other JSON/Python scalars need no special treatment.
 _MAPPING_STRING = r"'(?:\\.|[^'\\\r\n])*'|\"(?:\\.|[^\"\\\r\n])*\""
 _MAPPING_KEY = r"['\"][A-Za-z_][A-Za-z0-9_]*['\"]\s*:"
+_MAPPING_FIELD = re.compile(rf"\s*{_MAPPING_KEY}")
 _TERMINAL_MAPPING_TOKEN = re.compile(
-    r"(?P<start>^[ \t]*(?:environ\()?\{)"
+    r"(?P<start>\benviron\(\{|\{)"
     rf"|(?P<key>['\"][A-Z_][A-Z0-9_]*['\"])\s*:\s*(?P<value>{_MAPPING_STRING})"
-    rf"|{_MAPPING_STRING}|[{{}}]"
+    rf"|{_MAPPING_STRING}|}}"
     r"|(?P<partial>'(?:\\.|[^'\\\r\n])*\\?|\"(?:\\.|[^\"\\\r\n])*\\?)(?=\r?$)"
     # The collector may have cut through a quoted value before redaction.
     # Consume the orphaned tail up to the first complete field on that line.
@@ -1185,30 +1186,35 @@ def _redact_terminal_env_mappings(text: str) -> str:
     """Mask uppercase environment fields without enabling source assignment rewriting."""
     parts = []
     cursor = depth = 0
+    source = False
     for token in _TERMINAL_MAPPING_TOKEN.finditer(text):
-        if not depth:
-            if token["start"]:
-                # Preserve source continuations such as CONFIG = ( followed by a dict.
+        if token["start"]:
+            if not depth:
+                # Look back only at the immediately preceding expression, even
+                # across whitespace in CONFIG = ( or update( continuations.
                 end = token.start()
                 while end and text[end - 1].isspace():
                     end -= 1
-                prev = text[text.rfind("\n", 0, end) + 1:end]
-                if not re.search(r"(?<!=)=[ \t]*[(\\]?$", prev):
-                    depth = 1
-            continue
-        if token["start"] or token[0] == "{":
+                prev = text[max(0, end - 16):end]
+                source = bool(re.search(r"(?<!=)=$|[(\\]$|\b(?:return|yield)$", prev))
             depth += 1
         elif token[0] == "}":
-            depth -= 1
+            depth = max(0, depth - 1)
+        elif token["notice"]:
+            # A log preamble can put the opening brace entirely in the gap.
+            # Recover only on evidence of a mapping, never on plain prose.
+            if not depth and not _MAPPING_FIELD.match(text, token.end()):
+                continue
+            depth = max(1, depth)
+            source = False
+            parts.extend((text[cursor:token.start()], token["notice"], "***" if token["tail"] else ""))
+            cursor = token.end()
+        elif not depth or source:
+            continue
         elif token["partial"]:
             if text.startswith("\n\n... [OUTPUT TRUNCATED - ", token.end()):
                 parts.extend((text[cursor:token.start() + 1], "***"))
                 cursor = token.end()
-        elif token["notice"]:
-            # Neither fragment at the cut has a trustworthy key or quote.
-            # Keep complete fields on both sides and the truncation notice.
-            parts.extend((text[cursor:token.start()], token["notice"], "***" if token["tail"] else ""))
-            cursor = token.end()
         elif token["key"]:
             key, value = token["key"][1:-1], token["value"][1:-1]
             if not value or _ENV_LOOKUP_VALUE_RE.match(value):
@@ -1229,7 +1235,7 @@ def redact_terminal_output(output: str, command: str | None = None, *, force: bo
     source/config dumps."""
     if not output:
         return output
-    if "{" in output and ":" in output and (force or _redact_enabled()):
+    if ("{" in output or "[OUTPUT TRUNCATED - " in output) and ":" in output and (force or _redact_enabled()):
         output = _redact_terminal_env_mappings(output)
     code_file = not (is_env_dump_command(command) or _command_reads_secret_file(command))
     redacted = redact_sensitive_text(output, force=force, code_file=code_file)
