@@ -1183,7 +1183,9 @@ async def stream_upload_to_path(
                     try:
                         await run_host_fs_async(parent_key, _cleanup_temp, timeout=_HOST_FS_IO_TIMEOUT_S)
                     except HostFsTimeoutError:
-                        defer_host_fs_cleanup(parent_key, _cleanup_temp)
+                        if not defer_host_fs_cleanup(parent_key, _cleanup_temp):
+                            with contextlib.suppress(HostFsTimeoutError):
+                                await run_host_fs_async(parent_key, _cleanup_temp, timeout=_HOST_FS_IO_TIMEOUT_S)
 
                 cleanup_task = asyncio.create_task(_bg_cleanup())
                 _BACKGROUND_CLEANUP_TASKS.add(cleanup_task)

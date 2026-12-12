@@ -649,3 +649,88 @@ def test_is_host_file_resolve_stall_keeps_health_responsive_and_dedupes(monkeypa
         else:
             web_server.app.state.auth_required = previous_auth
         _wait_for_probes_clear()
+
+
+def test_defer_cleanup_binds_exact_child_probe_over_stalled_ancestor(monkeypatch, tmp_path):
+    """When an ancestor path is stalled while a child upload write is active, cancelling the
+    child upload attaches cleanup to the child worker so the temp file is removed as soon as
+    the child syscall finishes without waiting for the stalled ancestor."""
+    ancestor_dir = tmp_path / "root"
+    child_dir = ancestor_dir / "child"
+    child_dir.mkdir(parents=True)
+    target = child_dir / "payload.bin"
+
+    ancestor_entered = threading.Event()
+    ancestor_release = threading.Event()
+    write_entered = threading.Event()
+    write_release = threading.Event()
+    real_fdopen = os.fdopen
+
+    class _SlowWriter:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def write(self, data):
+            write_entered.set()
+            write_release.wait(timeout=5.0)
+            return self._inner.write(data)
+
+        def close(self):
+            return self._inner.close()
+
+    class _FakeUpload:
+        def __init__(self, chunks):
+            self._chunks = list(chunks)
+            self.closed = False
+
+        async def read(self, _size=-1):
+            return self._chunks.pop(0) if self._chunks else b""
+
+        async def close(self):
+            self.closed = True
+
+    monkeypatch.setattr(os, "fdopen", lambda fd, mode: _SlowWriter(real_fdopen(fd, mode)))
+
+    async def _scenario():
+        # Start child upload first so its write is actively in flight on child_dir.
+        upload = _FakeUpload([b"chunk"])
+        upload_task = asyncio.create_task(
+            file_routes.stream_upload_to_path(
+                upload, target, too_large="big", not_writable="ro", write_failed="fail",
+            ),
+        )
+        loop = asyncio.get_running_loop()
+        assert await loop.run_in_executor(None, write_entered.wait, 5.0)
+
+        # Now stall the ancestor directory while the child write is still active.
+        def _stall_ancestor():
+            ancestor_entered.set()
+            ancestor_release.wait(timeout=5.0)
+            return None
+
+        with pytest.raises(web_server_files.HostFsTimeoutError):
+            await web_server_files.run_host_fs_async(ancestor_dir, _stall_ancestor, timeout=0.08)
+        assert ancestor_entered.is_set()
+
+        # Cancel child upload; cleanup must attach to child_dir's active probe, NOT ancestor_dir.
+        upload_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await upload_task
+        assert upload.closed
+
+        # Release only the child write while ancestor_dir stays stalled.
+        write_release.set()
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and list(child_dir.iterdir()):
+            await asyncio.sleep(0.01)
+        assert list(child_dir.iterdir()) == [], (
+            "child temp file was not removed when child write finished while ancestor stayed stalled"
+        )
+
+    try:
+        asyncio.run(_scenario())
+    finally:
+        write_release.set()
+        ancestor_release.set()
+        monkeypatch.setattr(os, "fdopen", real_fdopen)
+        _wait_for_probes_clear()

@@ -695,12 +695,14 @@ def _acquire_or_spawn_probe(
 
 def defer_host_fs_cleanup(path: str | Path | None, fn: Callable[[], Any]) -> bool:
     """Attach *fn* to an active/stalled probe covering *path* so it runs on that worker
-    thread as soon as the blocked syscall returns. Returns False when no probe is active."""
+    thread as soon as the blocked syscall returns. Prefers an exact in-flight probe for
+    *path* over a stalled ancestor so cleanup runs on the exact worker without waiting on
+    an unrelated ancestor. Returns False when no probe is active."""
     key = _fs_probe_key(path)
     with _FS_PROBE_LOCK:
-        probe = _find_stalled_probe_locked(key)
-        if probe is None and key:
-            probe = _INFLIGHT_FS_PROBES.get(key)
+        probe = _INFLIGHT_FS_PROBES.get(key) if key else None
+        if probe is None or probe.finished:
+            probe = _find_stalled_probe_locked(key)
         if probe is None or probe.finished:
             return False
         probe.deferred_cleanups.append(fn)
