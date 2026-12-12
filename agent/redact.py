@@ -1783,6 +1783,7 @@ def redact_for_egress(text: str, *, urls: bool = False, keep_phone_numbers: bool
 _MAPPING_STRING = r"'(?:\\.|[^'\\\r\n])*'|\"(?:\\.|[^\"\\\r\n])*\""
 _MAPPING_KEY = r"['\"][A-Za-z_][A-Za-z0-9_]*['\"]\s*:"
 _MAPPING_FIELD = re.compile(rf"\s*{_MAPPING_KEY}")
+_MAPPING_CLOSE = re.compile(r"['\"][ \t]*,?\s*\}")
 _TERMINAL_MAPPING_TOKEN = re.compile(
     r"(?P<start>\benviron\(\{|\{)"
     rf"|(?P<key>['\"][A-Z_][A-Z0-9_]*['\"])\s*:\s*(?P<value>{_MAPPING_STRING})"
@@ -1810,7 +1811,12 @@ def _redact_terminal_env_mappings(text: str) -> str:
                 while end and text[end - 1].isspace():
                     end -= 1
                 prev = text[max(0, end - 16):end]
-                source = bool(re.search(r"(?<!=)=$|[(\\]$|\b(?:return|yield)$", prev))
+                if token["start"] == "environ({":
+                    # A runtime repr can follow a debug label (env=environ(...));
+                    # a qualified call such as os.environ(...) is source.
+                    source = prev.endswith(".") and end == token.start()
+                else:
+                    source = bool(re.search(r"(?<!=)=$|[(\\]$|\b(?:return|yield)$", prev))
             depth += 1
         elif token[0] == "}":
             depth = max(0, depth - 1)
@@ -1818,8 +1824,14 @@ def _redact_terminal_env_mappings(text: str) -> str:
             # A log preamble can put the opening brace entirely in the gap.
             # Recover only on evidence of a mapping, never on plain prose.
             if not depth and not _MAPPING_FIELD.match(text, token.end()):
+                # A cut through the final value leaves no subsequent key.
+                # Keep the closing delimiters without carrying state into logs.
+                closing = _MAPPING_CLOSE.search(text, token.start("tail"), token.end() + 128)
+                if closing and closing.start() < token.end():
+                    parts.extend((text[cursor:token.start("tail")], "***"))
+                    cursor = closing.start()
                 continue
-            depth = max(1, depth)
+            depth = 1 if _MAPPING_FIELD.match(text, token.end()) else 0
             source = False
             parts.extend((text[cursor:token.start()], token["notice"], "***" if token["tail"] else ""))
             cursor = token.end()
@@ -1849,7 +1861,9 @@ def redact_terminal_output(output: str, command: str | None = None, *, force: bo
     code_file=True avoids false positives on source/config dumps."""
     if not output:
         return output
-    if ("{" in output or "[OUTPUT TRUNCATED - " in output) and ":" in output and (force or _redact_enabled()):
+    if (force or _redact_enabled()) and (
+        ("{" in output and ":" in output) or "[OUTPUT TRUNCATED - " in output
+    ):
         output = _redact_terminal_env_mappings(output)
     secret_file = _command_reads_secret_file(command)
     code_file = not (secret_file or is_env_dump_command(command))
