@@ -1389,6 +1389,32 @@ class TestTerminalOutputRedaction:
         if not last:
             assert "('SYNTH_API_KEY', '***')" in output and "('SYNTH_COLOR', 'blue')" in output
 
+    @pytest.mark.parametrize("prefix", [
+        "python -E", "python -OO", "python -W ignore", "python -X utf8", "python -Bu",
+        "FOO=1 python", "/usr/bin/env python", "env FOO=1 python", r"C:\Python\python.exe",
+    ])
+    def test_mapping_direct_script_variants(self, prefix):
+        from agent.redact import redact_terminal_output
+
+        text = "env={'SYNTH_TOKEN': 'orchard'}"
+        for stderr in ("", " 2>/dev/null"):
+            command = f"{prefix} app.py{stderr}"
+            assert redact_terminal_output(text, command) == text.replace("orchard", "***")
+            for args in ("dump_source.py", "-c 'pass' app.py", "-m module app.py", "app.py | cat"):
+                # Bare env already selects the stricter command policy, even for source.
+                expected = text.replace("orchard", "***") if prefix.startswith("env ") else text
+                assert redact_terminal_output(text, f"{prefix} {args}{stderr}") == expected
+
+    def test_terminal_ordered_tail_preserves_spacing_and_following_text(self):
+        from agent.redact import redact_terminal_output
+
+        notice = "\n\n... [OUTPUT TRUNCATED - fixture] ...\n\n"
+        suffix = "  status=ok ('SYNTH_TOKEN', 'fixture')"
+        items = ",  ('SYNTH_TOKEN','orchard'), ('SYNTH_COLOR', 'blue')])"
+        text = notice + "fragment')" + items + suffix
+        expected = notice + "***" + items.replace("orchard", "***") + suffix
+        assert redact_terminal_output(text, "python app.py") == expected
+
     def test_terminal_env_mapping_preserves_source_and_policy(self, monkeypatch):
         from agent.redact import redact_terminal_output
 

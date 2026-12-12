@@ -2,7 +2,7 @@
 
 import re
 import shlex
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 
 
 # The same bytes are valid Python statements. Only relax source detection for
@@ -12,21 +12,39 @@ _SOURCE_WORD = re.compile(r"(?:^|[._-])(?:cat|source|src|code|file|files)(?:[._-
 
 
 def _script_output(command: str | None) -> bool:
-    if not isinstance(command, str) or re.search(r"[|;&<>`\r\n]", command):
+    if not isinstance(command, str):
+        return False
+    command = re.sub(r"[ \t]+2>[ \t]*/dev/null[ \t]*\Z", "", command)
+    if re.search(r"[|;&<>`\r\n]", command):
         return False
     try:
-        args = shlex.split(command)
+        args = iter(shlex.split(command.replace("\\", "/")))
     except ValueError:
         return False
-    if not args or not _PYTHON.fullmatch(args[0].rsplit("/", 1)[-1]):
+    program = next(args, "")
+    if program.rsplit("/", 1)[-1] == "env":
+        program = next(args, "")
+    while re.match(r"[A-Za-z_][A-Za-z0-9_]*=", program):
+        program = next(args, "")
+    if not _PYTHON.fullmatch(program.rsplit("/", 1)[-1]):
         return False
-    argv = iter(args[1:])
-    script = next((arg for arg in argv if arg not in {"-u", "-B", "-I", "-O", "-S"}), "")
+    script = _script_arg(args)
     return (
-        not script.startswith("-") and script.endswith(".py")
-        and not _SOURCE_WORD.search(script.rsplit("/", 1)[-1])
-        and not any(arg.endswith(".py") or _SOURCE_WORD.search(arg) for arg in argv)
+        script.endswith(".py") and not _SOURCE_WORD.search(script.rsplit("/", 1)[-1])
+        and not any(arg.endswith(".py") or _SOURCE_WORD.search(arg) for arg in args)
     )
+
+
+def _script_arg(args: Iterator[str]) -> str:
+    for arg in args:
+        if arg == "--":
+            return next(args, "")
+        if arg in ("-W", "-X", "--check-hash-based-pycs"):
+            next(args, None)
+        elif not re.fullmatch(r"-[bBdEiIOPqRsSuvx]+|-[WX].+", arg):
+            # In particular, never mistake a -c/-m argument for a script path.
+            return "" if arg.startswith("-") else arg
+    return ""
 
 
 # Bound the lookback even on a single very long output line. A label is not
@@ -81,18 +99,35 @@ _ORDERED_CLOSE = re.compile(r"['\"]\)\]\)")
 _ORDERED_OPEN = re.compile(r"(?<![.\w])OrderedDict\(\[\Z")
 
 
+_SEPARATOR = re.compile(r",[ \t]*\Z")
+
+
+def _ordered_tail(tail: str, sensitive: Callable) -> str | None:
+    # Prefer the last closer: the clipped string may itself contain a closer.
+    close = next(reversed(list(_ORDERED_CLOSE.finditer(tail))), None)
+    if not close:
+        return None
+    # Keep only a contiguous suffix of complete items, with the original
+    # separators, and never treat unrelated tuples after the close as fields.
+    end = close.end() - 2
+    parts = [tail[end:]]
+    for item in reversed(list(_ORDERED_ITEM.finditer(tail, 0, end))):
+        gap = tail[item.end():end]
+        if gap and not _SEPARATOR.fullmatch(gap):
+            break
+        value = item["value"]
+        if sensitive(item["key"][1:-1], value[1:-1]):
+            value = value[0] + "***" + value[-1]
+        parts.append(tail[item.start():item.start("value")] + value + tail[item.end("value"):end])
+        end = item.start()
+    sep = _SEPARATOR.search(tail, 0, end)
+    return ("***" if end else "") + (sep[0] if sep else "") + "".join(reversed(parts))
+
+
 def _clipped_tail(text: str, token: re.Match, depth: int, ordered: bool, sensitive: Callable) -> tuple[int, str]:
     tail = token["tail"]
-    if ordered and _ORDERED_CLOSE.search(tail):
-        # The collector can omit the entire opener. Only keep complete items
-        # from the remaining list, never an orphaned string fragment.
-        items = []
-        for item in _ORDERED_ITEM.finditer(tail):
-            if sensitive(item["key"][1:-1], item["value"][1:-1]):
-                items.append(f"({item['key']}, {item['value'][0]}***{item['value'][-1]})")
-            else:
-                items.append(item[0])
-        return 0, ", ".join(["***", *items]) + "])"
+    if ordered and (items := _ordered_tail(tail, sensitive)):
+        return int(bool(_MAPPING_FIELD.match(text, token.end()))), items
     if _MAPPING_FIELD.match(text, token.end()):
         return 1, "***" if tail else ""
     if not depth:
