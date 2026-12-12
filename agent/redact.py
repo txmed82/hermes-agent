@@ -1164,6 +1164,85 @@ def redact_for_egress(text: str) -> str:
     return text
 
 
+# Scan complete quoted atoms, so braces or commas in values cannot change
+# the nesting level. Other JSON/Python scalars need no special treatment.
+_MAPPING_STRING = r"'(?:\\.|[^'\\\r\n])*'|\"(?:\\.|[^\"\\\r\n])*\""
+_MAPPING_KEY = r"['\"][A-Za-z_][A-Za-z0-9_]*['\"]\s*:"
+_MAPPING_FIELD = re.compile(rf"\s*{_MAPPING_KEY}")
+_MAPPING_CLOSE = re.compile(r"['\"][ \t]*,?\s*\}")
+_TERMINAL_MAPPING_TOKEN = re.compile(
+    r"(?P<start>\benviron\(\{|[{(\[])"
+    rf"|(?P<key>['\"][A-Z_][A-Z0-9_]*['\"])\s*:\s*(?P<value>{_MAPPING_STRING})"
+    rf"|{_MAPPING_STRING}|[}})\]]"
+    r"|(?P<partial>'(?:\\.|[^'\\\r\n])*\\?|\"(?:\\.|[^\"\\\r\n])*\\?)(?=\r?$)"
+    # The collector may have cut through a quoted value before redaction.
+    # Consume the orphaned tail up to the first complete field on that line.
+    r"|(?P<notice>\n\n\.\.\. \[OUTPUT TRUNCATED - [^\n]+\] \.\.\.\n\n)"
+    rf"(?P<tail>[^\n]*?)(?={_MAPPING_KEY}|$)",
+    re.MULTILINE,
+)
+
+
+def _redact_terminal_env_mappings(text: str) -> str:
+    """Mask uppercase environment fields without enabling source assignment rewriting."""
+    parts = []
+    cursor = depth = 0
+    source = False
+    for token in _TERMINAL_MAPPING_TOKEN.finditer(text):
+        if token["start"]:
+            if not depth:
+                # Look back only at the immediately preceding expression, even
+                # across whitespace in CONFIG = ( or update( continuations.
+                end = token.start()
+                while end and text[end - 1].isspace():
+                    end -= 1
+                prev = text[max(0, end - 16):end]
+                if token["start"] == "environ({":
+                    # A runtime repr can follow a debug label (env=environ(...));
+                    # a qualified call such as os.environ(...) is source.
+                    source = prev.endswith(".") and end == token.start()
+                else:
+                    source = bool(re.search(r"(?<!=)=$|\\$|\b(?:return|yield)$", prev))
+                    if token[0] == "(" and re.search(r"\w$", prev):
+                        source = True  # a call, not a printed tuple
+            depth += 2 if token[0] == "environ({" else 1
+        elif token[0] in ("}", "]", ")"):
+            depth = max(0, depth - 1)
+        elif token["notice"]:
+            # A log preamble can put the opening brace entirely in the gap.
+            # Recover only on evidence of a mapping, never on plain prose.
+            if not depth and not _MAPPING_FIELD.match(text, token.end()):
+                # A cut through the final value leaves no subsequent key.
+                # An apparent closer may itself be escaped inside the value:
+                # discard the entire orphan, not just up to the first quote.
+                closing = _MAPPING_CLOSE.search(text, token.start("tail"), token.end() + 128)
+                if closing and closing.start() < token.end():
+                    parts.extend((text[cursor:token.start("tail")], "***"))
+                    cursor = token.end()
+                continue
+            depth = 1 if _MAPPING_FIELD.match(text, token.end()) else 0
+            source = False
+            parts.extend((text[cursor:token.start()], token["notice"], "***" if token["tail"] else ""))
+            cursor = token.end()
+        elif not depth or source:
+            continue
+        elif token["partial"]:
+            if text.startswith("\n\n... [OUTPUT TRUNCATED - ", token.end()):
+                parts.extend((text[cursor:token.start() + 1], "***"))
+                cursor = token.end()
+        elif token["key"]:
+            key, value = token["key"][1:-1], token["value"][1:-1]
+            if not value or _ENV_LOOKUP_VALUE_RE.match(value):
+                continue
+            if _is_python_repr_secret_key(key) or (
+                key.endswith(("_KEY", "_PASS", "_PW", "_AUTH"))
+                and _should_redact_assignment(key, value, check_keyword=True)
+            ):
+                parts.extend((text[cursor:token.start("value") + 1], "***"))
+                cursor = token.end("value") - 1
+    return "".join(parts) + text[cursor:] if parts else text
+
+
 def redact_terminal_output(output: str, command: str | None = None, *, force: bool = False) -> str:
     """Single redaction policy for ALL terminal-output surfaces: the ENV/YAML-assignment
     pass runs only when ``command`` is an env dump or reads a secret-bearing file (``.env``,
@@ -1171,6 +1250,10 @@ def redact_terminal_output(output: str, command: str | None = None, *, force: bo
     source/config dumps."""
     if not output:
         return output
+    if (force or _redact_enabled()) and (
+        ("{" in output and ":" in output) or "[OUTPUT TRUNCATED - " in output
+    ):
+        output = _redact_terminal_env_mappings(output)
     code_file = not (is_env_dump_command(command) or _command_reads_secret_file(command))
     redacted = redact_sensitive_text(output, force=force, code_file=code_file)
     # Source-preserving output still gets the Python-repr pass on high-confidence

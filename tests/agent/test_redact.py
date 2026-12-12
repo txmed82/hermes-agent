@@ -1294,6 +1294,85 @@ class TestTerminalOutputRedaction:
         assert secret not in red
         assert "'API_KEY': '***'" in red
 
+    @pytest.mark.parametrize("as_json", [False, True])
+    @pytest.mark.parametrize("split", [False, True])
+    def test_terminal_env_mapping(self, as_json, split):
+        import json
+
+        from agent.redact import redact_terminal_output
+
+        public = {"HOME": "/Users/x", "TIMEZONE": "UTC", "TERMINAL_TIMEOUT": "43170",
+                  "SYNTH_COLOR": "blue", "TOKEN_COUNT": "40", "PASSWORD_POLICY": "long",
+                  "SECRET_NAME": "example", "KEYBOARD": "ordinary", "AUTH_METHOD": "local",
+                  "SYNTH_KEY": "local", "SYNTH_REF_TOKEN": "os.getenv('EXAMPLE')"}
+        private = {"SYNTH_API_KEY": "apple pie", "SYNTH_PASSWORD": "plumtree",
+                   "SYNTH_SECRET_KEY": "citrus", "SYNTH_DB_PASSWORD": "pear's seed",
+                   "SYNTH_TOKEN": "both ' and \" plus \\ and , }", "SYNTH_API_TOKEN": "orchard",
+                   "SYNTH_TRANSCRIBE_KEY": "fuchsia-violet-orchard", "SYNTH_AUTH": "pear"}
+        render = json.dumps if as_json else repr
+        metadata = {"PORT": 8080, "DEBUG": False, "EMPTY": None, "OPTIONS": [{"sep": "},"}]}
+        text = render({**public, "SYNTH_API_KEY": private["SYNTH_API_KEY"], **metadata, **private})
+        if split:
+            text = text.replace(": ", ":\n  ")
+        expected = text
+        for value in private.values():
+            quoted = render(value)
+            expected = expected.replace(quoted, quoted[0] + "***" + quoted[-1])
+        assert redact_terminal_output(text, force=True) == expected
+        for prefix, suffix in (("environ(", ")"), ("env environ(", ")"), ("result: ", ""),
+                               ("loaded ", ""), ("env=environ(", ")"), ("os.environ=environ(", ")")):
+            assert redact_terminal_output(prefix + text + suffix, force=True) == prefix + expected + suffix
+        for template in ("[{}]", "result: [{}]", "({},)", "[{}, {}]"):
+            assert redact_terminal_output(template.format(text, text), force=True) == template.format(expected, expected)
+        assert redact_terminal_output("before\n" + text + "\nafter", "python example.py") == (
+            "before\n" + expected + "\nafter"
+        )
+
+    def test_terminal_env_mapping_preserves_source_and_policy(self, monkeypatch):
+        from agent.redact import redact_terminal_output
+
+        text = repr({"SYNTH_TOKEN": "orchard", "SYNTH_PASSWORD": "plumtree"})
+        assert "orchard" not in redact_terminal_output("===\n" + text, force=True)
+        wrapped = "CONFIG = [os.environ(" + text + "), " + text + "]"
+        assert redact_terminal_output(wrapped, "cat example.py", force=True) == wrapped
+        multiline = text.replace("{", "{\n    ").replace("}", ",\n}")
+        for source in ("CONFIG = " + text, "CONFIG = " + multiline, "CONFIG = (\n    " + multiline + "\n)",
+                       "os.environ.update(\n    " + multiline + "\n)", "ENV = dict(\n    " + multiline + "\n)",
+                       "return " + text, "update(" + text + ")", "os.environ(" + text + ")",
+                       "CONFIG = os.environ(" + text + ")", "CONFIG = [" + text + "]",
+                       "update([" + text + "])", "return [" + text + "]"):
+            assert redact_terminal_output(source, "cat example.py", force=True) == source
+        monkeypatch.setattr("agent.redact._REDACT_ENABLED", False)
+        assert redact_terminal_output(text) == text
+        assert "plumtree" not in redact_terminal_output(text, force=True)
+
+    @pytest.mark.parametrize("as_json", [False, True])
+    @pytest.mark.parametrize("preamble", ["", "loading\n" * 100], ids=["head", "gap"])
+    @pytest.mark.parametrize("last", [False, True])
+    def test_terminal_env_mapping_across_output_cap(self, as_json, preamble, last, monkeypatch):
+        import json
+
+        from tools.terminal_tool_result import finalize_foreground_result
+
+        monkeypatch.setattr("tools.tool_output_limits.get_max_bytes", lambda: 256)
+        render = json.dumps if as_json else repr
+        data = {"SYNTH_TOKEN": "orchard", "SYNTH_PASSWORD": "plumtree" * 100 + "'}\"}plumtree"}
+        if not last:
+            data.update(SYNTH_API_KEY="citrus", SYNTH_COLOR="blue")
+        text = preamble + render(data)
+        result = finalize_foreground_result(
+            command="python example.py", result={"output": text, "returncode": 0},
+            env=None, env_type="local", effective_task_id="fixture", task_id=None,
+            session_id=None, session_key="fixture", workdir=None, command_cwd=None, approval_note=None,
+        )
+        output = json.loads(result)["output"]
+        assert "TRUNCATED" in output
+        assert ("SYNTH_TOKEN" in output) == (not preamble)
+        assert all(fragment not in output for fragment in ("orchard", "plum", "tree", "citrus"))
+        if not last:
+            assert "blue" in output
+            assert render("SYNTH_API_KEY") + ": " + render("***") in output
+
     def test_source_dump_preserves_python_repr_fixture(self):
         from agent.redact import redact_terminal_output
 
