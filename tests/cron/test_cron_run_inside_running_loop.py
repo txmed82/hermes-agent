@@ -101,3 +101,59 @@ def test_reconcile_pending_inside_a_running_loop_observes_the_receipt(tmp_path, 
         assert [method for method, _, _ in seen] == ['cron.recover']
         assert (executions.get_execution(fire) or {}).get('status') == 'failed'
         assert not journal.exists()
+
+
+def test_interrupting_the_wait_cancels_the_worker_instead_of_leaving_it_running():
+    """Ctrl-C while the caller waits must stop the worker's loop (any admitted fire is left to
+    receipt reconciliation, exactly like the in-thread ``asyncio.run`` it replaces), not leave a
+    non-daemon thread observing the run that the interpreter then waits on at exit."""
+    import signal
+    started, cancelled = threading.Event(), threading.Event()
+
+    async def observe_forever():
+        started.set()
+        try:
+            await asyncio.sleep(60)
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    def interrupt_once_started():
+        started.wait(10)
+        # A real signal at the main thread wakes its blocked wait (interrupt_main() does not).
+        signal.pthread_kill(threading.main_thread().ident, signal.SIGINT)
+
+    async def agent_turn():
+        threading.Thread(target=interrupt_once_started, daemon=True).start()
+        scheduler_authority._run_sync(observe_forever)
+
+    # A bare loop (no asyncio.run SIGINT handler) so the interrupt lands in the caller's wait.
+    assert threading.current_thread() is threading.main_thread()
+    assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
+    loop = asyncio.new_event_loop()
+    try:
+        try:
+            loop.run_until_complete(agent_turn())
+        except KeyboardInterrupt:
+            pass
+        else:
+            raise AssertionError('the interrupt never reached the waiting caller')
+    finally:
+        loop.close()
+    assert cancelled.wait(5), 'the worker kept observing after the caller was interrupted'
+    for worker in [t for t in threading.enumerate() if t.name.startswith('cron-sync')]:
+        worker.join(5)
+        assert not worker.is_alive(), 'the worker thread outlived the interrupted wait'
+
+
+def test_sync_caller_failure_is_not_chained_to_the_loop_probe():
+    """With no running loop the coroutine's own error surfaces without the probe's RuntimeError."""
+    async def boom():
+        raise ValueError('transport failed')
+
+    try:
+        scheduler_authority._run_sync(boom)
+    except ValueError as exc:
+        assert exc.__context__ is None
+    else:
+        raise AssertionError('expected the coroutine error')
