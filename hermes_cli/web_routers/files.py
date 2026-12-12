@@ -21,6 +21,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import urllib.parse
 from datetime import datetime
 from pathlib import Path, PurePath, PurePosixPath
@@ -46,9 +47,10 @@ from hermes_cli.web_server_remote_media import remote_media_response
 from hermes_cli.web_upload_limit import CHAT_IMAGE_MAX_BYTES
 from hermes_cli.web_server_surface import route_on
 from hermes_cli.web_server_files import (
-    SANDBOX_NOT_FOUND, _agent_fs_path, _agent_path_scope, _file_url_path, _fs_path, _hosted_fs_read_guard,
-    _is_unmapped_container_path, _managed_file_entry, _managed_response_meta, _resolve_managed_path,
-    _session_workspace,
+    SANDBOX_NOT_FOUND, HostFsTimeoutError, _HOST_FS_IO_TIMEOUT_S, _HOST_FS_PROBE_TIMEOUT_S,
+    _MANAGED_FILES_ROOT_ENV, _agent_fs_path, _agent_path_scope, _file_url_path, _fs_path,
+    _hosted_fs_read_guard, _is_unmapped_container_path, _managed_file_entry, _managed_response_meta,
+    _resolve_managed_path, _session_workspace, defer_host_fs_cleanup, run_host_fs, run_host_fs_async,
 )
 from hermes_cli.web_models import (
     ChatImageUpload, FileTicketRequest, FsWriteText, ManagedDirectoryCreate, ManagedFileDelete,
@@ -62,6 +64,29 @@ hermes_credential_homes = getattr(_file_safety, "hermes_credential_homes", _file
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
+_BACKGROUND_CLEANUP_TASKS: set[asyncio.Task] = set()
+
+
+def _managed_probe_key(path: Optional[str]) -> str:
+    return path or os.environ.get(_MANAGED_FILES_ROOT_ENV, "").strip() or str(Path.home())
+
+
+def _run_host_fs_http(
+    path: str | Path | None, fn, *, timeout: Optional[float] = None, cwd: Optional[str] = None,
+):
+    try:
+        return run_host_fs(path, fn, timeout=timeout, cwd=cwd)
+    except HostFsTimeoutError as exc:
+        raise HTTPException(status_code=504, detail="Host filesystem timed out") from exc
+
+
+async def _run_host_fs_http_async(
+    path: str | Path | None, fn, *, timeout: Optional[float] = None, cwd: Optional[str] = None,
+):
+    try:
+        return await run_host_fs_async(path, fn, timeout=timeout, cwd=cwd)
+    except HostFsTimeoutError as exc:
+        raise HTTPException(status_code=504, detail="Host filesystem timed out") from exc
 
 # Late-bound so a test's monkeypatch on the owning module wins at call time.
 _profile_scope = late("_profile_scope", "hermes_cli.web_server_profiles")
@@ -508,6 +533,23 @@ def _remote_fs_backend(path: str, profile: Optional[str]):
     return _fs_backend(profile)
 
 
+_DEFAULT_REMOTE_FS_BACKEND = _remote_fs_backend
+
+
+async def _resolve_remote_fs_backend(
+    path: str, profile: Optional[str], *, cwd: Optional[str] = None,
+):
+    """Bound the host-side ``Path.resolve()`` inside ``_is_host_file`` on ``run_host_fs_async``
+    before dialing any SSH workspace backend on ``asyncio.to_thread``."""
+    if _remote_fs_backend is not _DEFAULT_REMOTE_FS_BACKEND:
+        return await asyncio.to_thread(_remote_fs_backend, path, profile)
+    if await _run_host_fs_http_async(
+        path, lambda: _is_host_file(path, profile), timeout=_HOST_FS_PROBE_TIMEOUT_S, cwd=cwd,
+    ):
+        return None
+    return await asyncio.to_thread(_fs_backend, profile)
+
+
 def _raise_fs_backend_error(exc: Exception) -> None:
     from hermes_cli.ssh_workspace_fs import SshWorkspaceFsError
 
@@ -561,23 +603,26 @@ async def get_media(path: str):
     """Return a gateway-local image as a base64 data URL for remote clients
     that can't read this machine's disk. Auth-gated; restricted to the image
     allowlist, a size cap AND the resolved (symlink-safe) media roots."""
-    try:
-        target = Path(path).expanduser().resolve()
-    except (OSError, RuntimeError):
-        raise HTTPException(status_code=400, detail="Invalid path")
+    def _load() -> dict[str, str]:
+        try:
+            target = Path(path).expanduser().resolve()
+        except (OSError, RuntimeError):
+            raise HTTPException(status_code=400, detail="Invalid path")
 
-    if target.suffix.lower() not in _MEDIA_CONTENT_TYPES:
-        raise HTTPException(status_code=415, detail="Unsupported media type")
-    roots = _media_serve_roots()
-    if not any(target == root or root in target.parents for root in roots):
-        raise HTTPException(status_code=403, detail="Path outside media roots")
-    if not target.is_file():
-        raise HTTPException(status_code=404, detail="File not found")
-    if target.stat().st_size > _MEDIA_MAX_BYTES:
-        raise HTTPException(status_code=413, detail="File too large")
+        if target.suffix.lower() not in _MEDIA_CONTENT_TYPES:
+            raise HTTPException(status_code=415, detail="Unsupported media type")
+        roots = _media_serve_roots()
+        if not any(target == root or root in target.parents for root in roots):
+            raise HTTPException(status_code=403, detail="Path outside media roots")
+        if not target.is_file():
+            raise HTTPException(status_code=404, detail="File not found")
+        if target.stat().st_size > _MEDIA_MAX_BYTES:
+            raise HTTPException(status_code=413, detail="File too large")
 
-    encoded = await asyncio.to_thread(_read_base64_file, target)
-    return {"data_url": f"data:{_MEDIA_CONTENT_TYPES[target.suffix.lower()]};base64,{encoded}"}
+        encoded = _read_base64_file(target)
+        return {"data_url": f"data:{_MEDIA_CONTENT_TYPES[target.suffix.lower()]};base64,{encoded}"}
+
+    return await _run_host_fs_http_async(path, _load, timeout=_HOST_FS_IO_TIMEOUT_S)
 
 
 # Remote image URLs an authenticated proxy may fetch for a client that cannot
@@ -769,29 +814,32 @@ async def upload_chat_image(payload: ChatImageUpload, profile: Optional[str] = N
 
 @router.get("/api/files")
 def list_managed_files(request: Request, path: Optional[str] = None):
-    policy, target, display_path = _resolve_managed_path(path, request)
-    if not target.exists():
-        raise HTTPException(status_code=404, detail="Path not found")
-    if not target.is_dir():
-        raise HTTPException(status_code=400, detail="Path is not a directory")
+    def _list() -> dict[str, Any]:
+        policy, target, display_path = _resolve_managed_path(path, request)
+        if not target.exists():
+            raise HTTPException(status_code=404, detail="Path not found")
+        if not target.is_dir():
+            raise HTTPException(status_code=400, detail="Path is not a directory")
 
-    stores, base = _local_stores(), os.path.realpath(target)
-    with _io_errors("Directory is not readable", "Could not read directory"), os.scandir(target) as scan:
-        entries = []
-        for entry in scan:
-            entry_path = Path(entry.path)
-            if _is_local_sensitive_path(entry_path, stores, _scan_entry_realpath(base, entry)):
-                continue
-            metadata = _managed_file_entry(policy, entry_path, skip_missing=True)
-            if metadata is not None:
-                entries.append(metadata)
+        stores, base = _local_stores(), os.path.realpath(target)
+        with _io_errors("Directory is not readable", "Could not read directory"), os.scandir(target) as scan:
+            entries = []
+            for entry in scan:
+                entry_path = Path(entry.path)
+                if _is_local_sensitive_path(entry_path, stores, _scan_entry_realpath(base, entry)):
+                    continue
+                metadata = _managed_file_entry(policy, entry_path, skip_missing=True)
+                if metadata is not None:
+                    entries.append(metadata)
 
-    entries.sort(key=lambda item: (not item["is_directory"], str(item["name"]).lower()))
-    locked_root = policy.locked_root
-    parent = None
-    if target.parent != target and (locked_root is None or target != locked_root):
-        parent = str(target.parent)
-    return {"path": display_path, "parent": parent, "entries": entries, **_managed_response_meta(policy)}
+        entries.sort(key=lambda item: (not item["is_directory"], str(item["name"]).lower()))
+        locked_root = policy.locked_root
+        parent = None
+        if target.parent != target and (locked_root is None or target != locked_root):
+            parent = str(target.parent)
+        return {"path": display_path, "parent": parent, "entries": entries, **_managed_response_meta(policy)}
+
+    return _run_host_fs_http(_managed_probe_key(path), _list, timeout=_HOST_FS_IO_TIMEOUT_S)
 
 
 def _managed_readable_file(
@@ -827,19 +875,22 @@ def _managed_file_size(target: Path, max_bytes: int) -> int:
 
 @router.get("/api/files/read")
 def read_managed_file(request: Request, path: str):
-    policy, target, display_path, max_bytes, mime_type = _managed_readable_file(request, path)
-    size = _managed_file_size(target, max_bytes)
-    with _io_errors("File is not readable", "Could not read file"):
-        encoded = _read_base64_file(target)
-    # Rendered here, on the worker: returned as a dict, the multi-MB data URL would be serialized on the event loop.
-    return JSONResponse({
-        "name": target.name,
-        "path": display_path,
-        "size": size,
-        "mime_type": mime_type,
-        "data_url": f"data:{mime_type};base64,{encoded}",
-        **_managed_response_meta(policy),
-    })
+    def _read() -> JSONResponse:
+        policy, target, display_path, max_bytes, mime_type = _managed_readable_file(request, path)
+        size = _managed_file_size(target, max_bytes)
+        with _io_errors("File is not readable", "Could not read file"):
+            encoded = _read_base64_file(target)
+        # Rendered here, on the worker: returned as a dict, the multi-MB data URL would be serialized on the event loop.
+        return JSONResponse({
+            "name": target.name,
+            "path": display_path,
+            "size": size,
+            "mime_type": mime_type,
+            "data_url": f"data:{mime_type};base64,{encoded}",
+            **_managed_response_meta(policy),
+        })
+
+    return _run_host_fs_http(path, _read, timeout=_HOST_FS_IO_TIMEOUT_S)
 
 
 async def _managed_file_response(
@@ -864,12 +915,16 @@ async def _managed_file_response(
             content_disposition_type=content_disposition_type,
             headers={"X-Content-Type-Options": "nosniff"} if media_only else None,
         )
-    _policy, target, _display_path, max_bytes, mime_type = await asyncio.to_thread(_managed_readable_file, request, path)
-    if media_only and target.suffix.lower() not in _STREAMABLE_MEDIA_EXTENSIONS:
-        raise HTTPException(status_code=415, detail="Unsupported media type")
-    if not media_only:
-        _managed_file_size(target, max_bytes)
-    await asyncio.to_thread(_refuse_live_database, target)
+    def _prepare() -> tuple[Path, str]:
+        _policy, target, _display_path, max_bytes, mime_type = _managed_readable_file(request, path)
+        if media_only and target.suffix.lower() not in _STREAMABLE_MEDIA_EXTENSIONS:
+            raise HTTPException(status_code=415, detail="Unsupported media type")
+        if not media_only:
+            _managed_file_size(target, max_bytes)
+        _refuse_live_database(target)
+        return target, mime_type
+
+    target, mime_type = await _run_host_fs_http_async(path, _prepare, timeout=_HOST_FS_PROBE_TIMEOUT_S)
     return FileResponse(
         path=str(target),
         media_type=mime_type,
@@ -949,12 +1004,15 @@ async def issue_file_ticket(payload: FileTicketRequest, request: Request):
             )
         else:
             # An SSH profile's clip is captured on its SSH machine; a host-staged file on this host.
-            authority = await _remote_file_authority(payload.path, payload.profile, owner, _remote_stream_target)
+            authority = await _remote_file_authority(
+                payload.path, payload.profile, owner, _remote_stream_target,
+                cwd=(session or {}).get("cwd") or None,
+            )
             path = payload.path
             if authority is None and (payload.session_id is not None or path.lower().startswith("file:")):
                 path = str(await _fs_download_path(path, payload.profile, payload.session_id, session=session))
             if authority is None:
-                authority = await asyncio.to_thread(capture)
+                authority = await _run_host_fs_http_async(path, capture, timeout=_HOST_FS_PROBE_TIMEOUT_S)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail="File ticket profile is unavailable") from exc
     query = {"path": payload.path, "profile": payload.profile, "session_id": payload.session_id}
@@ -1005,7 +1063,7 @@ async def stream_managed_file(
         target, size = await _ticketed_remote_target(authority, _remote_stream_target)
         return remote_media_response(request, authority.workspace, target, size, _fs_mime_type(Path(target)))
     if authority is None:
-        backend = await asyncio.to_thread(_remote_fs_backend, path, profile)
+        backend = await _resolve_remote_fs_backend(path, profile, cwd=(session or {}).get("cwd") or None)
         if backend is not None:
             target, size = await asyncio.to_thread(_remote_stream_target, backend, path)
             return remote_media_response(request, backend, target, size, _fs_mime_type(Path(target)))
@@ -1035,16 +1093,19 @@ def _managed_write_result(policy, target: Path, display_path: str) -> dict:
 
 @router.post("/api/files/upload")
 def upload_managed_file(payload: ManagedFileUpload, request: Request):
-    policy, target, display_path = _managed_write_target(payload.path, request, payload.overwrite)
-    data, _mime_type = _decode_data_url(payload.data_url)
-    with _io_errors("File is not writable", "Could not write file"):
-        target.parent.mkdir(parents=True, exist_ok=True)
-        owner = target.stat() if os.name == "posix" and target.exists() else None
-        atomic_write_bytes(target, data)
-        if owner is not None:  # os.replace swaps in our uid; keep an overwritten file's owner/group
-            with contextlib.suppress(OSError):
-                os.chown(target, owner.st_uid, owner.st_gid, follow_symlinks=False)  # a swapped-in link: never chown its target
-    return _managed_write_result(policy, target, display_path)
+    def _upload() -> dict:
+        policy, target, display_path = _managed_write_target(payload.path, request, payload.overwrite)
+        data, _mime_type = _decode_data_url(payload.data_url)
+        with _io_errors("File is not writable", "Could not write file"):
+            target.parent.mkdir(parents=True, exist_ok=True)
+            owner = target.stat() if os.name == "posix" and target.exists() else None
+            atomic_write_bytes(target, data)
+            if owner is not None:  # os.replace swaps in our uid; keep an overwritten file's owner/group
+                with contextlib.suppress(OSError):
+                    os.chown(target, owner.st_uid, owner.st_gid, follow_symlinks=False)  # a swapped-in link: never chown its target
+        return _managed_write_result(policy, target, display_path)
+
+    return _run_host_fs_http(payload.path, _upload, timeout=_HOST_FS_IO_TIMEOUT_S)
 
 
 async def stream_upload_to_path(
@@ -1064,31 +1125,111 @@ async def stream_upload_to_path(
     browser aborts a large upload mid-stream.
     """
     from hermes_cli.web_server import _MANAGED_FILE_MAX_BYTES, _UPLOAD_CHUNK_BYTES
-    tmp_fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".upload", dir=str(target.parent))
-    tmp_path = Path(tmp_name)
+
+    parent_key = target.parent
+    tmp_path: Optional[Path] = None
+    out = None
     total = 0
     renamed = False
+    mkstemp_lock = threading.Lock()
+    mkstemp_holder: dict[str, Any] = {"fd": None, "path": None, "abandoned": False}
+
+    def _create_temp() -> tuple[int, str]:
+        fd, name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".upload", dir=str(target.parent))
+        with mkstemp_lock:
+            if mkstemp_holder["abandoned"]:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+                with contextlib.suppress(OSError):
+                    Path(name).unlink(missing_ok=True)
+                return fd, name
+            mkstemp_holder["fd"] = fd
+            mkstemp_holder["path"] = Path(name)
+        return fd, name
+
     try:
-        with os.fdopen(tmp_fd, "wb") as out:
-            while True:
-                chunk = await file.read(_UPLOAD_CHUNK_BYTES)
-                if not chunk:
-                    break
-                total += len(chunk)
-                if total > _MANAGED_FILE_MAX_BYTES:
-                    raise HTTPException(status_code=413, detail=too_large)
-                # Only the read stays on the event loop, so an abort still reaches the cleanup below.
-                await asyncio.to_thread(out.write, chunk)
-        await asyncio.to_thread(os.replace, tmp_path, target)
+        tmp_fd, tmp_name = await _run_host_fs_http_async(
+            parent_key, _create_temp, timeout=_HOST_FS_IO_TIMEOUT_S,
+        )
+        with mkstemp_lock:
+            mkstemp_holder["fd"] = None
+            mkstemp_holder["path"] = None
+        tmp_path = Path(tmp_name)
+        out = os.fdopen(tmp_fd, "wb")
+        while True:
+            chunk = await file.read(_UPLOAD_CHUNK_BYTES)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > _MANAGED_FILE_MAX_BYTES:
+                raise HTTPException(status_code=413, detail=too_large)
+            # Only the read stays on the event loop, so an abort still reaches the cleanup below.
+            await _run_host_fs_http_async(
+                parent_key,
+                lambda data=chunk, handle=out: handle.write(data),
+                timeout=_HOST_FS_IO_TIMEOUT_S,
+            )
+        handle_to_close = out
+        out = None
+        await _run_host_fs_http_async(parent_key, handle_to_close.close, timeout=_HOST_FS_IO_TIMEOUT_S)
+        await _run_host_fs_http_async(
+            parent_key, lambda: os.replace(tmp_path, target), timeout=_HOST_FS_IO_TIMEOUT_S,
+        )
         renamed = True
     except PermissionError:
         raise HTTPException(status_code=403, detail=not_writable)
     except OSError as exc:
         raise HTTPException(status_code=500, detail=f"{write_failed}: {exc}")
     finally:
-        if not renamed:
-            tmp_path.unlink(missing_ok=True)
-        await file.close()
+        with mkstemp_lock:
+            mkstemp_holder["abandoned"] = True
+            orphan_fd: Optional[int] = mkstemp_holder["fd"]
+            orphan_path: Optional[Path] = mkstemp_holder["path"]
+            mkstemp_holder["fd"] = None
+            mkstemp_holder["path"] = None
+
+        handle_to_close = out
+        path_to_unlink = (tmp_path if (tmp_path is not None and not renamed) else None) or orphan_path
+
+        def _cleanup_temp() -> None:
+            if orphan_fd is not None:
+                with contextlib.suppress(OSError):
+                    os.close(orphan_fd)
+            if handle_to_close is not None:
+                with contextlib.suppress(OSError):
+                    handle_to_close.close()
+            if path_to_unlink is not None:
+                with contextlib.suppress(OSError):
+                    path_to_unlink.unlink(missing_ok=True)
+
+        if orphan_fd is not None or handle_to_close is not None or path_to_unlink is not None:
+            # If the parent probe is still active/stalled (e.g. a write timed out or was cancelled
+            # mid-syscall), attach cleanup directly to that worker so it runs as soon as the kernel
+            # call returns without blocking the event loop or racing with an in-flight write.
+            if not defer_host_fs_cleanup(parent_key, _cleanup_temp):
+                async def _bg_cleanup() -> None:
+                    try:
+                        await run_host_fs_async(parent_key, _cleanup_temp, timeout=_HOST_FS_IO_TIMEOUT_S)
+                    except HostFsTimeoutError:
+                        if not defer_host_fs_cleanup(parent_key, _cleanup_temp):
+                            with contextlib.suppress(HostFsTimeoutError):
+                                await run_host_fs_async(parent_key, _cleanup_temp, timeout=_HOST_FS_IO_TIMEOUT_S)
+
+                cleanup_task = asyncio.create_task(_bg_cleanup())
+                _BACKGROUND_CLEANUP_TASKS.add(cleanup_task)
+                cleanup_task.add_done_callback(_BACKGROUND_CLEANUP_TASKS.discard)
+                try:
+                    await asyncio.shield(cleanup_task)
+                except asyncio.CancelledError:
+                    pass
+
+        close_upload_task = asyncio.create_task(file.close())
+        _BACKGROUND_CLEANUP_TASKS.add(close_upload_task)
+        close_upload_task.add_done_callback(_BACKGROUND_CLEANUP_TASKS.discard)
+        try:
+            await asyncio.shield(close_upload_task)
+        except asyncio.CancelledError:
+            pass
     return total
 
 
@@ -1101,58 +1242,73 @@ async def upload_managed_file_stream(
 ):
     """Chunked multipart upload: constant memory and no base64 inflation, unlike
     the JSON data-URL endpoint that trips proxy body-size limits on large archives."""
-    policy, target, display_path = await asyncio.to_thread(_managed_write_target, path, request, overwrite)
-    with _io_errors("File is not writable", "Could not create parent directory"):
-        target.parent.mkdir(parents=True, exist_ok=True)
+    def _prepare():
+        policy, target, display_path = _managed_write_target(path, request, overwrite)
+        with _io_errors("File is not writable", "Could not create parent directory"):
+            target.parent.mkdir(parents=True, exist_ok=True)
+        return policy, target, display_path
+
+    policy, target, display_path = await _run_host_fs_http_async(
+        path, _prepare, timeout=_HOST_FS_PROBE_TIMEOUT_S,
+    )
     await stream_upload_to_path(
         file, target,
         too_large="File is too large",
         not_writable="File is not writable",
         write_failed="Could not write file",
     )
-    return _managed_write_result(policy, target, display_path)
+    return await _run_host_fs_http_async(
+        target, lambda: _managed_write_result(policy, target, display_path), timeout=_HOST_FS_PROBE_TIMEOUT_S,
+    )
 
 
 @router.post("/api/files/mkdir")
 def create_managed_directory(payload: ManagedDirectoryCreate, request: Request):
-    policy, target, display_path = _resolve_managed_path(payload.path, request, for_write=True)
-    _refuse_sensitive_write(target, payload.path, policy.locked_root)
-    if target.exists() and not target.is_dir():
-        raise HTTPException(status_code=409, detail="A file already exists at that path")
-    with _io_errors("Directory is not writable", "Could not create directory"):
-        target.mkdir(parents=True, exist_ok=True)
-    return _managed_write_result(policy, target, display_path)
+    def _mkdir() -> dict:
+        policy, target, display_path = _resolve_managed_path(payload.path, request, for_write=True)
+        _refuse_sensitive_write(target, payload.path, policy.locked_root)
+        if target.exists() and not target.is_dir():
+            raise HTTPException(status_code=409, detail="A file already exists at that path")
+        with _io_errors("Directory is not writable", "Could not create directory"):
+            target.mkdir(parents=True, exist_ok=True)
+        return _managed_write_result(policy, target, display_path)
+
+    return _run_host_fs_http(payload.path, _mkdir, timeout=_HOST_FS_PROBE_TIMEOUT_S)
 
 
 @router.delete("/api/files")
 def delete_managed_file(payload: ManagedFileDelete, request: Request):
-    policy, target, display_path = _resolve_managed_path(payload.path, request)
-    _refuse_sensitive_write(target, payload.path, policy.locked_root)
-    if policy.locked_root is not None and target == policy.locked_root:
-        raise HTTPException(status_code=400, detail="Cannot delete the managed files root")
-    if target.parent == target:
-        raise HTTPException(status_code=400, detail="Cannot delete the filesystem root")
-    if not target.exists():
-        raise HTTPException(status_code=404, detail="Path not found")
+    def _delete() -> dict:
+        policy, target, display_path = _resolve_managed_path(payload.path, request)
+        _refuse_sensitive_write(target, payload.path, policy.locked_root)
+        if policy.locked_root is not None and target == policy.locked_root:
+            raise HTTPException(status_code=400, detail="Cannot delete the managed files root")
+        if target.parent == target:
+            raise HTTPException(status_code=400, detail="Cannot delete the filesystem root")
+        if not target.exists():
+            raise HTTPException(status_code=404, detail="Path not found")
 
-    try:
-        if target.is_dir():
-            if payload.recursive:
-                shutil.rmtree(target)
+        try:
+            if target.is_dir():
+                if payload.recursive:
+                    shutil.rmtree(target)
+                else:
+                    target.rmdir()
             else:
-                target.rmdir()
-        else:
-            target.unlink()
-    except OSError as exc:
-        status_code = 409 if target.is_dir() and not payload.recursive else 500
-        raise HTTPException(status_code=status_code, detail=f"Could not delete path: {exc}")
-    return {"ok": True, "path": display_path, **_managed_response_meta(policy)}
+                target.unlink()
+        except OSError as exc:
+            status_code = 409 if target.is_dir() and not payload.recursive else 500
+            raise HTTPException(status_code=status_code, detail=f"Could not delete path: {exc}")
+        return {"ok": True, "path": display_path, **_managed_response_meta(policy)}
+
+    return _run_host_fs_http(payload.path, _delete, timeout=_HOST_FS_IO_TIMEOUT_S)
 
 
 _FS_LIST_ERRNO = (
     (FileNotFoundError, "ENOENT"),
     (NotADirectoryError, "ENOTDIR"),
     (PermissionError, "EACCES"),
+    (TimeoutError, "ETIMEDOUT"),
 )
 
 
@@ -1183,11 +1339,17 @@ async def fs_list(path: str, request: Request, profile: Optional[str] = None):
         # Entry paths are the SSH host's own: hide its credential stores as the local scan does.
         listing["entries"] = [e for e in listing["entries"] if not _is_sensitive_path(PurePosixPath(e["path"]))]
         return listing
-    target = _agent_fs_path(path, profile_home=_fs_profile_home(profile))
-    await asyncio.to_thread(_hosted_fs_read_guard, target, request)
+    def _list_local() -> dict[str, Any]:
+        # Resolve + access-check + scan off the event loop: a hung mount or wedged
+        # macOS sandboxd blocks os.access() / os.scandir() in the kernel.
+        target = _agent_fs_path(path, profile_home=_fs_profile_home(profile))
+        _hosted_fs_read_guard(target, request)
+        return {"entries": _fs_list_entries(target)}
+
     try:
-        # The scan stats every entry (a network share answers in seconds): off the event loop.
-        return {"entries": await asyncio.to_thread(_fs_list_entries, target)}
+        return await run_host_fs_async(path, _list_local, timeout=_HOST_FS_IO_TIMEOUT_S)
+    except HostFsTimeoutError:
+        return {"entries": [], "error": "ETIMEDOUT"}
     except OSError as exc:
         for exc_type, code in _FS_LIST_ERRNO:
             if isinstance(exc, exc_type):
@@ -1201,7 +1363,7 @@ async def fs_read_text(
 ):
     session = await _fs_owned_session(session_id, profile)
     # A staged paste or pick previews from this host, as read-data-url reads it back to send.
-    backend = await asyncio.to_thread(_remote_fs_backend, path, profile)
+    backend = await _resolve_remote_fs_backend(path, profile, cwd=(session or {}).get("cwd") or None)
     if backend is not None:
         try:
             data, size, target = await asyncio.to_thread(
@@ -1226,16 +1388,19 @@ async def fs_read_text(
     profile_home = _fs_profile_home(profile)
     # A session's /workspace is its own sandbox, resolved as download resolves it.
     target = await _fs_download_path(path, profile, session_id, session=session)
-    # The same staged-file exception read-data-url makes under a locked files root.
-    if not await asyncio.to_thread(_is_host_file, str(target), profile):
-        await asyncio.to_thread(_hosted_fs_read_guard, target, request)
-    # Off the loop: the credential-store check resolves every guard home's stores.
-    target, st = await asyncio.to_thread(_fs_regular_file, target, profile_home)
-    if st.st_size > _FS_TEXT_SOURCE_MAX_BYTES:
-        raise HTTPException(status_code=413, detail="File too large")
-    data = await asyncio.to_thread(
-        _fs_read_bytes, target, min(st.st_size, _FS_TEXT_PREVIEW_MAX_BYTES),
-    )
+
+    def _read_local() -> tuple[Path, os.stat_result, bytes]:
+        # The same staged-file exception read-data-url makes under a locked files root.
+        if not _is_host_file(str(target), profile):
+            _hosted_fs_read_guard(target, request)
+        # Off the loop: the credential-store check resolves every guard home's stores.
+        resolved_target, st = _fs_regular_file(target, profile_home)
+        if st.st_size > _FS_TEXT_SOURCE_MAX_BYTES:
+            raise HTTPException(status_code=413, detail="File too large")
+        data = _fs_read_bytes(resolved_target, min(st.st_size, _FS_TEXT_PREVIEW_MAX_BYTES))
+        return resolved_target, st, data
+
+    target, st, data = await _run_host_fs_http_async(target, _read_local, timeout=_HOST_FS_IO_TIMEOUT_S)
     type_path = _fs_preview_type_path(path, target)
     return {
         "binary": _fs_looks_binary(data[:4096]),
@@ -1272,7 +1437,7 @@ async def fs_write_text(payload: FsWriteText, profile: Optional[str] = None):
         raise HTTPException(status_code=403, detail="Access to sensitive files is not allowed")
     session = await _fs_owned_session(payload.session_id, profile)
     # Save where read-text read: a staged paste or pick on this host, all else on the SSH machine.
-    backend = await asyncio.to_thread(_remote_fs_backend, payload.path, profile)
+    backend = await _resolve_remote_fs_backend(payload.path, profile, cwd=(session or {}).get("cwd") or None)
     if backend is not None:
         # The SSH write replaces the lexical path (mv onto a link swaps the link), so judge that
         # path exactly as the adapter writes it: stripped, ``~`` and cwd expanded, ``..`` folded.
@@ -1300,38 +1465,42 @@ async def fs_write_text(payload: FsWriteText, profile: Optional[str] = None):
     )
     # A relative path resolved against the session's cwd (else the process's), so walk its chain from there.
     cwd = (session or {}).get("cwd") or "" if payload.session_id is not None else os.getcwd()
-    await asyncio.to_thread(_refuse_sensitive_write, target, payload.path, Path(cwd))
-    # The agent's own write denylist (SSH keys, cloud credential dirs, the runtime's venv) applies here too,
-    # under the requested profile's scope so its own state.db / sessions/ count as protected. A save has
-    # no approval channel, so a path the file tools gate on approval (~/.ssh/config) fails closed.
-    with _config_profile_scope(profile):
-        denied = get_write_denied_error(str(target)) or is_write_approval_required(str(target))
-    if denied:
-        raise HTTPException(status_code=403, detail="Access to sensitive files is not allowed")
-    if not await asyncio.to_thread(_is_host_file, str(target), profile):
-        await asyncio.to_thread(_hosted_fs_read_guard, target)
-    if len(text.encode("utf-8")) > _FS_TEXT_WRITE_MAX_BYTES:
-        raise HTTPException(status_code=413, detail="Content too large")
 
-    try:
-        st: Optional[os.stat_result] = target.stat()
-    except FileNotFoundError:
-        st = None
-    except PermissionError:
-        raise HTTPException(status_code=403, detail="File is not writable")
-    except OSError as exc:
-        raise HTTPException(status_code=400, detail=str(exc) or "Invalid path")
+    def _write_local() -> dict[str, Any]:
+        _refuse_sensitive_write(target, payload.path, Path(cwd))
+        # The agent's own write denylist (SSH keys, cloud credential dirs, the runtime's venv) applies here too,
+        # under the requested profile's scope so its own state.db / sessions/ count as protected. A save has
+        # no approval channel, so a path the file tools gate on approval (~/.ssh/config) fails closed.
+        with _config_profile_scope(profile):
+            denied = get_write_denied_error(str(target)) or is_write_approval_required(str(target))
+        if denied:
+            raise HTTPException(status_code=403, detail="Access to sensitive files is not allowed")
+        if not _is_host_file(str(target), profile):
+            _hosted_fs_read_guard(target)
+        if len(text.encode("utf-8")) > _FS_TEXT_WRITE_MAX_BYTES:
+            raise HTTPException(status_code=413, detail="Content too large")
 
-    if st is not None and stat.S_ISDIR(st.st_mode):
-        raise HTTPException(status_code=400, detail="Path points to a directory")
-    if st is not None and not stat.S_ISREG(st.st_mode):
-        raise HTTPException(status_code=400, detail="Only regular files can be written")
-    if not target.parent.is_dir():
-        raise HTTPException(status_code=400, detail="Parent directory does not exist")
+        try:
+            st: Optional[os.stat_result] = target.stat()
+        except FileNotFoundError:
+            st = None
+        except PermissionError:
+            raise HTTPException(status_code=403, detail="File is not writable")
+        except OSError as exc:
+            raise HTTPException(status_code=400, detail=str(exc) or "Invalid path")
 
-    with _io_errors("File is not writable", "Could not write file"):
-        atomic_write_text(target, text, preserve_mode=True)
-    return {"ok": True, "path": str(target), "byteSize": len(text.encode("utf-8"))}
+        if st is not None and stat.S_ISDIR(st.st_mode):
+            raise HTTPException(status_code=400, detail="Path points to a directory")
+        if st is not None and not stat.S_ISREG(st.st_mode):
+            raise HTTPException(status_code=400, detail="Only regular files can be written")
+        if not target.parent.is_dir():
+            raise HTTPException(status_code=400, detail="Parent directory does not exist")
+
+        with _io_errors("File is not writable", "Could not write file"):
+            atomic_write_text(target, text, preserve_mode=True)
+        return {"ok": True, "path": str(target), "byteSize": len(text.encode("utf-8"))}
+
+    return await _run_host_fs_http_async(target, _write_local, timeout=_HOST_FS_IO_TIMEOUT_S)
 
 
 async def _fs_download_path(
@@ -1345,19 +1514,25 @@ async def _fs_download_path(
     # *session* is the row the route's _fs_owned_session already returned for *session_id*;
     # a caller that passes none gets the same lookup here.
     profile_home = _fs_profile_home(profile)
+    cwd: Optional[str] = None
     if session_id is not None:
         if session is None:
             session = await _fs_owned_session(session_id, profile)
         # Validate ownership even for absolute paths; never trust a client cwd.
         cwd = (session or {}).get("cwd") or ""
-        # The profile's scope qualifies the key its turns registered the session's workspace under.
-        with _agent_path_scope(profile_home):
-            workspace_key, workspace_cwd = _session_workspace(session_id, cwd)
-        return _agent_fs_path(
-            path, cwd=cwd, profile_home=profile_home, workspace_key=workspace_key,
-            workspace_cwd=workspace_cwd, decode_fallback=decode_fallback, own_sandbox_only=own_sandbox_only,
-        )
-    return _agent_fs_path(path, profile_home=profile_home, decode_fallback=decode_fallback)
+
+    def _resolve() -> Path:
+        if session_id is not None:
+            # The profile's scope qualifies the key its turns registered the session's workspace under.
+            with _agent_path_scope(profile_home):
+                workspace_key, workspace_cwd = _session_workspace(session_id, cwd)
+            return _agent_fs_path(
+                path, cwd=cwd, profile_home=profile_home, workspace_key=workspace_key,
+                workspace_cwd=workspace_cwd, decode_fallback=decode_fallback, own_sandbox_only=own_sandbox_only,
+            )
+        return _agent_fs_path(path, profile_home=profile_home, decode_fallback=decode_fallback)
+
+    return await _run_host_fs_http_async(path, _resolve, timeout=_HOST_FS_PROBE_TIMEOUT_S, cwd=cwd)
 
 
 async def _fs_owned_session(session_id: Optional[str], profile: Optional[str]) -> Optional[dict]:
@@ -1458,7 +1633,7 @@ async def fs_read_data_url(
 ):
     from hermes_cli.web_server import _FS_DATA_URL_MAX_BYTES
     session = await _fs_owned_session(session_id, profile)
-    backend = await asyncio.to_thread(_remote_fs_backend, path, profile)
+    backend = await _resolve_remote_fs_backend(path, profile, cwd=(session or {}).get("cwd") or None)
     if backend is not None:
         try:
             data, _size, target = await asyncio.to_thread(
@@ -1469,11 +1644,15 @@ async def fs_read_data_url(
         encoded = base64.b64encode(data).decode("ascii")
         return {"dataUrl": f"data:{_fs_mime_type(_fs_preview_type_path(path, target))};base64,{encoded}"}
     target = await _fs_download_path(path, profile, session_id, session=session)
-    # A browser paste or pick reads back to be sent wherever a locked files root sits: the server
-    # wrote it into the profile's own image cache or staged uploads, outside the managed tree.
-    if not await asyncio.to_thread(_is_host_file, str(target), profile):
-        await asyncio.to_thread(_hosted_fs_read_guard, target, request)
-    target, st = await asyncio.to_thread(_fs_regular_file, target, _fs_profile_home(profile))
+
+    def _inspect_local() -> tuple[Path, os.stat_result]:
+        # A browser paste or pick reads back to be sent wherever a locked files root sits: the server
+        # wrote it into the profile's own image cache or staged uploads, outside the managed tree.
+        if not _is_host_file(str(target), profile):
+            _hosted_fs_read_guard(target, request)
+        return _fs_regular_file(target, _fs_profile_home(profile))
+
+    target, st = await _run_host_fs_http_async(target, _inspect_local, timeout=_HOST_FS_PROBE_TIMEOUT_S)
     if st.st_size > _FS_DATA_URL_MAX_BYTES:
         raise HTTPException(status_code=413, detail="File too large")
     # A transcript image is read again on every remount. The browser keeps the body in its own
@@ -1489,7 +1668,7 @@ async def fs_read_data_url(
         return JSONResponse({"dataUrl": f"data:{mime_type};base64,{encoded}"}, headers=validators)
 
     # Read, encode and render off the event loop: up to 16 MB inline stalls every other request (and /api/ws).
-    return await asyncio.to_thread(_render)
+    return await _run_host_fs_http_async(target, _render, timeout=_HOST_FS_IO_TIMEOUT_S)
 
 
 def _fs_etag(target: Path, st: os.stat_result) -> str:
@@ -1536,11 +1715,11 @@ def _remote_stream_target(backend, path: str) -> tuple[str, int]:
 
 
 async def _remote_file_authority(
-    path: str, profile: Optional[str], owner: Path, inspect,
+    path: str, profile: Optional[str], owner: Path, inspect, *, cwd: Optional[str] = None,
 ) -> Optional[file_tickets.FileAuthority]:
     """A ticket's authority for *path* on the profile's SSH workspace, checked by *inspect*
     (download's or the stream's rules), or None when this host owns the path."""
-    backend = await asyncio.to_thread(_remote_fs_backend, path, profile)
+    backend = await _resolve_remote_fs_backend(path, profile, cwd=cwd)
     if backend is None:
         return None
     target, _size = await asyncio.to_thread(inspect, backend, path)
@@ -1580,7 +1759,9 @@ async def _fs_download_authority(
     profile's SSH workspace when it has one, else on this host under the same read rules."""
     from hermes_constants import named_profile_home
 
-    remote = await _remote_file_authority(path, profile, owner, _remote_download_target)
+    remote = await _remote_file_authority(
+        path, profile, owner, _remote_download_target, cwd=(session or {}).get("cwd") or None,
+    )
     if remote is not None:
         return remote
     local = await _fs_download_path(path, profile, session_id, session=session)
@@ -1596,7 +1777,7 @@ async def _fs_download_authority(
         authority.check_live()
         return authority
 
-    return await asyncio.to_thread(capture)
+    return await _run_host_fs_http_async(local, capture, timeout=_HOST_FS_PROBE_TIMEOUT_S)
 
 
 async def _ticketed_fs_download(
@@ -1636,14 +1817,19 @@ async def fs_download(
     authority = getattr(getattr(request, "state", None), "file_ticket_authority", None)
     if authority is not None:
         return await _ticketed_fs_download(request, authority, profile)
-    backend = await asyncio.to_thread(_remote_fs_backend, path, profile)
+    backend = await _resolve_remote_fs_backend(path, profile, cwd=(session or {}).get("cwd") or None)
     if backend is not None:
         target, size = await asyncio.to_thread(_remote_download_target, backend, path)
         return _remote_download_response(request, backend, target, size)
     target = await _fs_download_path(path, profile, session_id, session=session)
-    await asyncio.to_thread(_hosted_fs_read_guard, target, request)
-    target, _st = await asyncio.to_thread(_fs_regular_file, target, _fs_profile_home(profile))
-    await asyncio.to_thread(_refuse_live_database, target)
+
+    def _prepare_download() -> Path:
+        _hosted_fs_read_guard(target, request)
+        resolved_target, _st = _fs_regular_file(target, _fs_profile_home(profile))
+        _refuse_live_database(resolved_target)
+        return resolved_target
+
+    target = await _run_host_fs_http_async(target, _prepare_download, timeout=_HOST_FS_PROBE_TIMEOUT_S)
     return FileResponse(
         path=str(target),
         media_type=_fs_mime_type(target),
@@ -1660,13 +1846,17 @@ async def fs_git_root(path: str, profile: Optional[str] = None):
             return {"root": await asyncio.to_thread(backend.git_root, path)}
         except Exception as exc:
             _raise_fs_backend_error(exc)
-    target = _fs_path(path)
-    try:
-        st = target.stat()
-        start = target if stat.S_ISDIR(st.st_mode) else target.parent
-    except OSError:
-        start = target
-    return {"root": _fs_find_git_root(start)}
+
+    def _find_local() -> dict[str, Optional[str]]:
+        target = _fs_path(path)
+        try:
+            st = target.stat()
+            start = target if stat.S_ISDIR(st.st_mode) else target.parent
+        except OSError:
+            start = target
+        return {"root": _fs_find_git_root(start)}
+
+    return await _run_host_fs_http_async(path, _find_local, timeout=_HOST_FS_PROBE_TIMEOUT_S)
 
 
 @router.get("/api/fs/default-cwd")
