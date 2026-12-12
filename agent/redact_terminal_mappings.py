@@ -91,7 +91,7 @@ _TERMINAL_MAPPING_TOKEN = re.compile(
 # Only a direct item of OrderedDict([...]) is a key/value pair. Never treat
 # arbitrary two-tuples (e.g. argument lists) as mappings.
 _ORDERED_ITEM = re.compile(
-    rf"\(\s*(?P<key>['\"][A-Z_][A-Z0-9_]*['\"])\s*,\s*(?P<value>{_MAPPING_STRING})\s*\)"
+    rf"\(\s*(?P<key>{_MAPPING_STRING})\s*,\s*(?P<value>{_MAPPING_STRING})\s*\)"
 )
 
 
