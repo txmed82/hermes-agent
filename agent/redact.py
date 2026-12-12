@@ -1778,6 +1778,38 @@ def redact_for_egress(text: str, *, urls: bool = False, keep_phone_numbers: bool
     return text
 
 
+# A printed environment is a flat mapping of strings. Start only at an output
+# line, not inside source like CONFIG = {...}. Consume whole quoted atoms so a
+# comma or escaped quote in one field cannot change the next field's boundary.
+_TERMINAL_MAPPING_START = re.compile(r"(?m)^[ \t]*(?:environ\()?\{")
+_MAPPING_STRING = r"'(?:\\.|[^'\\\r\n])*'|\"(?:\\.|[^\"\\\r\n])*\""
+_TERMINAL_MAPPING_PAIR = re.compile(
+    rf"\s*(?P<key>{_MAPPING_STRING})\s*:\s*(?P<value>{_MAPPING_STRING})\s*(?P<comma>,?)"
+)
+
+
+def _redact_terminal_env_mappings(text: str) -> str:
+    """Mask uppercase environment fields without enabling source assignment rewriting."""
+    parts = []
+    cursor = 0
+    for start in _TERMINAL_MAPPING_START.finditer(text):
+        pos = start.end()
+        while pair := _TERMINAL_MAPPING_PAIR.match(text, pos):
+            key = pair["key"][1:-1]
+            value = pair["value"][1:-1]
+            if (key.isupper() and key.isidentifier() and value
+                    and not _ENV_LOOKUP_VALUE_RE.match(value)
+                    and (_is_python_repr_secret_key(key)
+                         or (key.endswith(("_KEY", "_PASS", "_PW", "_AUTH"))
+                             and _should_redact_assignment(key, value, check_keyword=True)))):
+                parts.extend((text[cursor:pair.start("value") + 1], "***"))
+                cursor = pair.end("value") - 1
+            if not pair["comma"]:
+                break
+            pos = pair.end()
+    return "".join(parts) + text[cursor:] if parts else text
+
+
 def redact_terminal_output(output: str, command: str | None = None, *, force: bool = False) -> str:
     """Single redaction policy for ALL terminal-output surfaces: the ENV/YAML-assignment
     pass runs only when ``command`` is an env dump or reads a secret-bearing file (``.env``,
@@ -1785,6 +1817,8 @@ def redact_terminal_output(output: str, command: str | None = None, *, force: bo
     code_file=True avoids false positives on source/config dumps."""
     if not output:
         return output
+    if "{" in output and ":" in output and (force or _redact_enabled()):
+        output = _redact_terminal_env_mappings(output)
     secret_file = _command_reads_secret_file(command)
     code_file = not (secret_file or is_env_dump_command(command))
     redacted = redact_sensitive_text(output, force=force, code_file=code_file, secret_file=secret_file)

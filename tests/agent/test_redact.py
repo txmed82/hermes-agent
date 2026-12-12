@@ -1425,6 +1425,45 @@ class TestTerminalOutputRedaction:
         assert secret not in red
         assert "'API_KEY': '***'" in red
 
+    @pytest.mark.parametrize("as_json", [False, True])
+    @pytest.mark.parametrize("split", [False, True])
+    def test_terminal_env_mapping(self, as_json, split):
+        import json
+
+        from agent.redact import redact_terminal_output
+
+        public = {"HOME": "/Users/x", "TIMEZONE": "UTC", "TERMINAL_TIMEOUT": "43170",
+                  "SYNTH_COLOR": "blue", "TOKEN_COUNT": "40", "PASSWORD_POLICY": "long",
+                  "SECRET_NAME": "example", "KEYBOARD": "ordinary", "AUTH_METHOD": "local",
+                  "SYNTH_KEY": "local", "SYNTH_REF_TOKEN": "os.getenv('EXAMPLE')"}
+        private = {"SYNTH_API_KEY": "apple pie", "SYNTH_PASSWORD": "plumtree",
+                   "SYNTH_SECRET_KEY": "citrus", "SYNTH_DB_PASSWORD": "pear's seed",
+                   "SYNTH_TOKEN": "both ' and \" plus \\ and , }", "SYNTH_API_TOKEN": "orchard",
+                   "SYNTH_TRANSCRIBE_KEY": "fuchsia-violet-orchard", "SYNTH_AUTH": "pear"}
+        render = json.dumps if as_json else repr
+        text = render({**public, **private})
+        if split:
+            text = text.replace(": ", ":\n  ")
+        expected = text
+        for value in private.values():
+            quoted = render(value)
+            expected = expected.replace(quoted, quoted[0] + "***" + quoted[-1])
+        assert redact_terminal_output(text, force=True) == expected
+        assert redact_terminal_output(f"environ({text})", force=True) == f"environ({expected})"
+        assert redact_terminal_output("before\n" + text + "\nafter", "python example.py") == (
+            "before\n" + expected + "\nafter"
+        )
+
+    def test_terminal_env_mapping_preserves_source_and_policy(self, monkeypatch):
+        from agent.redact import redact_terminal_output
+
+        text = repr({"SYNTH_TOKEN": "orchard", "SYNTH_PASSWORD": "plumtree"})
+        source = "CONFIG = " + text
+        assert redact_terminal_output(source, "cat example.py", force=True) == source
+        monkeypatch.setattr("agent.redact._REDACT_ENABLED", False)
+        assert redact_terminal_output(text) == text
+        assert "plumtree" not in redact_terminal_output(text, force=True)
+
     def test_source_dump_preserves_python_repr_fixture(self):
         from agent.redact import redact_terminal_output
 
