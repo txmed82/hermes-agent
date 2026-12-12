@@ -1,5 +1,7 @@
 """Transport-only cron execution; output/delivery remain with the firing scheduler."""
 import asyncio
+import concurrent.futures
+import contextvars
 import hashlib
 import json
 import uuid
@@ -7,6 +9,29 @@ import uuid
 
 class CronExecutionUnknown(RuntimeError):
     """The owner may have accepted this fire; never book it as failed or re-fire."""
+
+
+def _run_sync(make_coro):
+    """Run ``make_coro()`` to completion from synchronous code and return its result.
+
+    With no event loop running in this thread this is plain ``asyncio.run``. A caller that already
+    runs a loop here (an agent turn in a kanban worker or ``hermes chat -q`` calling
+    ``cronjob(action='run')``) cannot nest ``asyncio.run``, so the coroutine runs on a fresh loop in
+    a one-worker thread while this thread waits, in the caller's context so the profile ContextVars
+    (home override, cron store) carry over. The coroutine is created only on the loop that runs it,
+    so no unstarted coroutine is left behind and a RuntimeError raised by the coroutine itself is
+    never mistaken for the nesting refusal.
+    """
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(make_coro())
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix='cron-sync')
+    try:
+        context = contextvars.copy_context()
+        return pool.submit(context.run, lambda: asyncio.run(make_coro())).result()
+    finally:
+        pool.shutdown(wait=False)
 
 
 def journal_path(job_id, request_id):
@@ -145,7 +170,7 @@ def run_canonical_job(job, *, extra_prompt=None, cancel_event=None, execution_id
                 raise RuntimeError('cron synchronous execution must run off the owner event loop')
             return asyncio.run_coroutine_threadsafe(
                 observe(lambda op, data: operation(authority, op, data)), loop).result()
-        return asyncio.run(remote())
+        return _run_sync(remote)
     except Exception as exc:
         if attempted:
             raise CronExecutionUnknown(f'Cron execution unverified; reconcile {journal}: {exc}') from exc
@@ -200,7 +225,7 @@ def reconcile_pending(*, allow_connect=True):
                 if owner is not None:
                     state = asyncio.run_coroutine_threadsafe(observe(), owner[1]).result(timeout=20)
                 else:
-                    state = asyncio.run(observe())
+                    state = _run_sync(observe)
             if state['status'] == 'missing':
                 # The owner holds no admission for this fire: a definite non-admission, booked as
                 # the same failed run the in-submit refusal books. Only ``unknown`` pauses.
