@@ -47,20 +47,23 @@ def _run_sync(make_coro):
         return await make_coro()
 
     pool = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix='cron-sync')
+    future = None
     try:
+        # Submission sits inside the guard: an interrupt landing between queueing the worker and
+        # waiting on it still marks it abandoned, so a worker that has not started never runs.
         future = pool.submit(contextvars.copy_context().run, lambda: asyncio.run(main()))
-        try:
-            return future.result()
-        except BaseException:
-            if not future.done():
-                with lock:
-                    state['abandoned'] = True
-                    loop, task = state['loop'], state['task']
-                if task is not None:
-                    with contextlib.suppress(RuntimeError):  # the loop closed meanwhile
-                        loop.call_soon_threadsafe(task.cancel)
+        return future.result()
+    except BaseException:
+        if future is None or not future.done():
+            with lock:
+                state['abandoned'] = True
+                loop, task = state['loop'], state['task']
+            if task is not None:
+                with contextlib.suppress(RuntimeError):  # the loop closed meanwhile
+                    loop.call_soon_threadsafe(task.cancel)
+            if future is not None:
                 concurrent.futures.wait([future], timeout=5)
-            raise
+        raise
     finally:
         pool.shutdown(wait=False)
 

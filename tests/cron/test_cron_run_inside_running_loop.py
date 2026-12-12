@@ -9,7 +9,10 @@ import asyncio
 from contextlib import asynccontextmanager
 import contextvars
 import json
+import signal
 import threading
+
+import pytest
 
 from cron import executions, jobs, scheduler, scheduler_authority
 from hermes_cli import gateway_client
@@ -103,11 +106,11 @@ def test_reconcile_pending_inside_a_running_loop_observes_the_receipt(tmp_path, 
         assert not journal.exists()
 
 
+@pytest.mark.skipif(not hasattr(signal, 'pthread_kill'), reason='needs POSIX per-thread signals')
 def test_interrupting_the_wait_cancels_the_worker_instead_of_leaving_it_running():
     """Ctrl-C while the caller waits must stop the worker's loop (any admitted fire is left to
     receipt reconciliation, exactly like the in-thread ``asyncio.run`` it replaces), not leave a
     non-daemon thread observing the run that the interpreter then waits on at exit."""
-    import signal
     started, cancelled = threading.Event(), threading.Event()
 
     async def observe_forever():
@@ -119,7 +122,8 @@ def test_interrupting_the_wait_cancels_the_worker_instead_of_leaving_it_running(
             raise
 
     def interrupt_once_started():
-        started.wait(10)
+        if not started.wait(10):
+            return  # never interrupt a later test; the caller's own assertion reports the stall
         # A real signal at the main thread wakes its blocked wait (interrupt_main() does not).
         signal.pthread_kill(threading.main_thread().ident, signal.SIGINT)
 
@@ -157,3 +161,38 @@ def test_sync_caller_failure_is_not_chained_to_the_loop_probe():
         assert exc.__context__ is None
     else:
         raise AssertionError('expected the coroutine error')
+
+
+def test_interrupt_right_after_queueing_the_worker_keeps_it_from_running(monkeypatch):
+    """An interrupt between queueing the worker and waiting on it must still abandon the worker."""
+    import concurrent.futures
+    ran, queued = threading.Event(), []
+    release = threading.Event()
+    real_pool = concurrent.futures.ThreadPoolExecutor
+
+    class InterruptedAfterSubmit(real_pool):
+        def submit(self, fn, *args, **kwargs):
+            def held():
+                release.wait(5)  # the worker starts only after the interrupt has been handled
+                return fn(*args, **kwargs)
+            queued.append(super().submit(held))
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(concurrent.futures, 'ThreadPoolExecutor', InterruptedAfterSubmit)
+
+    async def coroutine():
+        ran.set()
+
+    async def agent_turn():
+        scheduler_authority._run_sync(coroutine)
+
+    try:
+        asyncio.run(agent_turn())
+    except KeyboardInterrupt:
+        pass
+    else:
+        raise AssertionError('expected the interrupt')
+    release.set()
+    assert len(queued) == 1
+    concurrent.futures.wait(queued, timeout=5)
+    assert queued[0].done() and not ran.is_set()
