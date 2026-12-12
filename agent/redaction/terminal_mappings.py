@@ -14,18 +14,14 @@ _SOURCE_WORD = re.compile(r"(?:^|[._-])(?:cat|source|src|code|file|files)(?:[._-
 def _script_output(command: str | None) -> bool:
     if not isinstance(command, str):
         return False
-    command = re.sub(r"[ \t]+2>[ \t]*/dev/null[ \t]*\Z", "", command)
+    command = re.sub(r"[ \t]+2>[ \t]*(?:/dev/null|(?i:NUL))[ \t]*\Z", "", command)
     if re.search(r"[|;&<>`\r\n]", command):
         return False
     try:
         args = iter(shlex.split(command.replace("\\", "/")))
     except ValueError:
         return False
-    program = next(args, "")
-    if program.rsplit("/", 1)[-1] == "env":
-        program = next(args, "")
-    while re.match(r"[A-Za-z_][A-Za-z0-9_]*=", program):
-        program = next(args, "")
+    program = _program(args)
     if not _PYTHON.fullmatch(program.rsplit("/", 1)[-1]):
         return False
     script = _script_arg(args)
@@ -33,6 +29,21 @@ def _script_output(command: str | None) -> bool:
         script.endswith(".py") and not _SOURCE_WORD.search(script.rsplit("/", 1)[-1])
         and not any(arg.endswith(".py") or _SOURCE_WORD.search(arg) for arg in args)
     )
+
+
+def _program(args: Iterator[str]) -> str:
+    assignments = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+    program = next((arg for arg in args if not assignments.match(arg)), "")
+    if program.rsplit("/", 1)[-1] != "env":
+        return program
+    for arg in args:
+        if arg in ("-u", "--unset", "-C", "--chdir"):
+            next(args, None)
+        elif arg in ("-", "-i", "--ignore-environment", "--") or assignments.match(arg):
+            continue
+        elif not arg.startswith(("--unset=", "--chdir=")):
+            return arg
+    return ""
 
 
 def _script_arg(args: Iterator[str]) -> str:
