@@ -5,6 +5,7 @@ import contextlib
 import contextvars
 import hashlib
 import json
+import signal
 import threading
 import uuid
 
@@ -24,9 +25,10 @@ def _run_sync(make_coro):
     so no unstarted coroutine is left behind and a RuntimeError raised by the coroutine itself is
     never mistaken for the nesting refusal.
 
-    If the wait is interrupted (Ctrl-C), the worker's task is cancelled, as ``asyncio.run`` cancels
-    its own on SIGINT: an admitted fire is left to receipt reconciliation, and no thread keeps
-    observing a run that the interpreter would then wait on at exit.
+    If the wait is interrupted (Ctrl-C, including the first one under ``asyncio.run``), the worker's
+    task is cancelled, as ``asyncio.run`` cancels its own on SIGINT: an admitted fire is left to
+    receipt reconciliation, and no thread keeps observing a run that the interpreter would then
+    wait on at exit.
     """
     try:
         asyncio.get_running_loop()
@@ -46,25 +48,44 @@ def _run_sync(make_coro):
             state['loop'], state['task'] = asyncio.get_running_loop(), asyncio.current_task()
         return await make_coro()
 
+    def abandon():
+        with lock:
+            state['abandoned'] = True
+            loop, task = state['loop'], state['task']
+        if task is not None:
+            with contextlib.suppress(RuntimeError):  # the loop closed meanwhile
+                loop.call_soon_threadsafe(task.cancel)
+
+    # ``asyncio.run``'s own SIGINT handler only queues a cancel for the caller's task on the first
+    # Ctrl-C, which this blocked thread could never run. While the main thread waits, a Ctrl-C
+    # cancels the worker first and then reaches whichever handler was installed before, so the
+    # caller's turn still ends exactly as that handler decides (a cancel, or KeyboardInterrupt).
+    previous = None
     pool = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix='cron-sync')
     future = None
     try:
+        if threading.current_thread() is threading.main_thread():
+            installed = signal.getsignal(signal.SIGINT)
+            if callable(installed):
+                def on_sigint(signum, frame):
+                    abandon()
+                    installed(signum, frame)
+                with contextlib.suppress(ValueError):  # not the main interpreter: plain wait
+                    signal.signal(signal.SIGINT, on_sigint)
+                    previous = installed
         # Submission sits inside the guard: an interrupt landing between queueing the worker and
         # waiting on it still marks it abandoned, so a worker that has not started never runs.
         future = pool.submit(contextvars.copy_context().run, lambda: asyncio.run(main()))
         return future.result()
     except BaseException:
         if future is None or not future.done():
-            with lock:
-                state['abandoned'] = True
-                loop, task = state['loop'], state['task']
-            if task is not None:
-                with contextlib.suppress(RuntimeError):  # the loop closed meanwhile
-                    loop.call_soon_threadsafe(task.cancel)
+            abandon()
             if future is not None:
                 concurrent.futures.wait([future], timeout=5)
         raise
     finally:
+        if previous is not None:
+            signal.signal(signal.SIGINT, previous)
         pool.shutdown(wait=False)
 
 

@@ -106,7 +106,7 @@ def test_reconcile_pending_inside_a_running_loop_observes_the_receipt(tmp_path, 
         assert not journal.exists()
 
 
-@pytest.mark.skipif(not hasattr(signal, 'pthread_kill'), reason='needs POSIX per-thread signals')
+@pytest.mark.platforms("posix")
 def test_interrupting_the_wait_cancels_the_worker_instead_of_leaving_it_running():
     """Ctrl-C while the caller waits must stop the worker's loop (any admitted fire is left to
     receipt reconciliation, exactly like the in-thread ``asyncio.run`` it replaces), not leave a
@@ -148,6 +148,44 @@ def test_interrupting_the_wait_cancels_the_worker_instead_of_leaving_it_running(
     for worker in [t for t in threading.enumerate() if t.name.startswith('cron-sync')]:
         worker.join(5)
         assert not worker.is_alive(), 'the worker thread outlived the interrupted wait'
+
+
+@pytest.mark.platforms("posix")
+def test_one_ctrl_c_under_asyncio_run_cancels_the_worker():
+    """``hermes chat -q`` runs its turn under ``asyncio.run``, whose SIGINT handler only queues a
+    cancel on the first Ctrl-C; the caller blocked in the wait could never run it. One Ctrl-C must
+    still cancel the worker, then reach asyncio's own handler (the turn ends as a normal cancel)."""
+    started, cancelled = threading.Event(), threading.Event()
+
+    async def observe_forever():
+        started.set()
+        try:
+            await asyncio.sleep(60)
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    def interrupt_once_started():
+        if started.wait(10):
+            signal.pthread_kill(threading.main_thread().ident, signal.SIGINT)
+
+    async def agent_turn():
+        threading.Thread(target=interrupt_once_started, daemon=True).start()
+        scheduler_authority._run_sync(observe_forever)
+
+    assert threading.current_thread() is threading.main_thread()
+    before = signal.getsignal(signal.SIGINT)
+    try:
+        asyncio.run(agent_turn())
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        pass
+    else:
+        raise AssertionError('the run-now wait ignored the interrupt')
+    assert cancelled.wait(5), 'one Ctrl-C under asyncio.run left the worker observing'
+    for worker in [t for t in threading.enumerate() if t.name.startswith('cron-sync')]:
+        worker.join(5)
+        assert not worker.is_alive(), 'the worker thread outlived the interrupted wait'
+    assert signal.getsignal(signal.SIGINT) is before
 
 
 def test_sync_caller_failure_is_not_chained_to_the_loop_probe():
