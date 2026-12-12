@@ -1,17 +1,23 @@
 """Managed-files policy for the dashboard file browser: root resolution, path containment, entry metadata.
 """
 
+import asyncio
+import concurrent.futures
+import contextlib
+import contextvars
 import logging
 import mimetypes
 import os
 import re
 import stat
+import threading
+import time
 import urllib.request
 from contextlib import contextmanager
 from dataclasses import dataclass
 from fastapi import HTTPException, Request
 from pathlib import Path
-from typing import Any, Dict, Iterator, Optional
+from typing import Any, Callable, Dict, Iterator, Optional, TypeVar
 
 logger = logging.getLogger(__name__)
 
@@ -560,3 +566,227 @@ def _managed_file_entry(
         "mtime": st.st_mtime,
         "mime_type": mime_type,
     }
+
+
+_T = TypeVar("_T")
+
+
+class HostFsTimeoutError(TimeoutError):
+    """Raised when a host filesystem call stalls past its deadline."""
+
+
+_HOST_FS_PROBE_TIMEOUT_S = 5.0
+_HOST_FS_IO_TIMEOUT_S = 15.0
+_MAX_STALLED_FS_PROBES = 16
+
+
+@dataclass
+class _FsProbe:
+    done_fut: concurrent.futures.Future
+    finished: bool = False
+    stalled: bool = False
+
+
+_FS_PROBE_LOCK = threading.Lock()
+_INFLIGHT_FS_PROBES: dict[str, _FsProbe] = {}
+_STALLED_FS_PROBE_COUNT = 0
+_ACTIVE_FS_THREADS = threading.local()
+
+
+def _fs_probe_key(path: str | Path | None, *, cwd: str | None = None) -> str:
+    """Pure lexical key for stall deduplication (never performs filesystem syscalls)."""
+    raw = str(path or "").strip()
+    if not raw:
+        return ""
+    if raw.lower().startswith("file:"):
+        with contextlib.suppress(ValueError):
+            raw = _file_url_path(raw)
+    try:
+        expanded = os.path.expanduser(raw)
+        if cwd and not os.path.isabs(expanded):
+            expanded = os.path.join(os.path.expanduser(cwd), expanded)
+        return os.path.normpath(expanded)
+    except (OSError, ValueError):
+        return raw
+
+
+def _find_stalled_probe_locked(key: str) -> _FsProbe | None:
+    if not key:
+        return None
+    for stalled_key, probe in _INFLIGHT_FS_PROBES.items():
+        if not probe.stalled or not stalled_key:
+            continue
+        if key == stalled_key:
+            return probe
+        # Never treat a filesystem root ("/" or "C:\\") as a stalled prefix for unrelated paths.
+        if os.path.dirname(stalled_key) == stalled_key:
+            continue
+        prefix = stalled_key.rstrip(os.sep) + os.sep
+        if key.startswith(prefix):
+            return probe
+    return None
+
+
+def _acquire_or_spawn_probe(
+    key: str, fn: Callable[[], _T],
+) -> tuple[str, _FsProbe, Optional[concurrent.futures.Future]]:
+    """Either fail fast on a stalled path/cap, return an in-flight probe to wait on,
+    or spawn a dedicated daemon thread for *fn* so stalled kernel syscalls (e.g. a wedged
+    macOS sandboxd or hung mount) neither block the event loop nor exhaust shared pools."""
+    with _FS_PROBE_LOCK:
+        if _find_stalled_probe_locked(key) is not None:
+            raise HostFsTimeoutError(f"Host filesystem path is unresponsive: {key}")
+        existing = _INFLIGHT_FS_PROBES.get(key) if key else None
+        if existing is not None:
+            return ("wait", existing, None)
+        if _STALLED_FS_PROBE_COUNT >= _MAX_STALLED_FS_PROBES:
+            raise HostFsTimeoutError("Host filesystem probe workers are exhausted by stalled paths")
+        probe = _FsProbe(done_fut=concurrent.futures.Future())
+        result_fut: concurrent.futures.Future = concurrent.futures.Future()
+        if key:
+            _INFLIGHT_FS_PROBES[key] = probe
+
+    ctx = contextvars.copy_context()
+
+    def _worker() -> None:
+        global _STALLED_FS_PROBE_COUNT
+        prev_depth = getattr(_ACTIVE_FS_THREADS, "depth", 0)
+        _ACTIVE_FS_THREADS.depth = prev_depth + 1
+        try:
+            value = ctx.run(fn)
+        except BaseException as exc:
+            if not result_fut.done():
+                with contextlib.suppress(concurrent.futures.InvalidStateError):
+                    result_fut.set_exception(exc)
+        else:
+            if not result_fut.done():
+                with contextlib.suppress(concurrent.futures.InvalidStateError):
+                    result_fut.set_result(value)
+        finally:
+            _ACTIVE_FS_THREADS.depth = prev_depth
+            with _FS_PROBE_LOCK:
+                probe.finished = True
+                if probe.stalled:
+                    _STALLED_FS_PROBE_COUNT = max(0, _STALLED_FS_PROBE_COUNT - 1)
+                if key and _INFLIGHT_FS_PROBES.get(key) is probe:
+                    _INFLIGHT_FS_PROBES.pop(key, None)
+            if not probe.done_fut.done():
+                with contextlib.suppress(concurrent.futures.InvalidStateError):
+                    probe.done_fut.set_result(None)
+
+    threading.Thread(target=_worker, name="hermes-host-fs", daemon=True).start()
+    return ("run", probe, result_fut)
+
+
+def _mark_probe_stalled(probe: _FsProbe, key: str, timeout: float, *, reason: str) -> None:
+    global _STALLED_FS_PROBE_COUNT
+    marked = False
+    stalled_total = 0
+    with _FS_PROBE_LOCK:
+        if not probe.finished and not probe.stalled:
+            probe.stalled = True
+            _STALLED_FS_PROBE_COUNT += 1
+            stalled_total = _STALLED_FS_PROBE_COUNT
+            marked = True
+    if marked:
+        if not probe.done_fut.done():
+            with contextlib.suppress(concurrent.futures.InvalidStateError):
+                probe.done_fut.set_result(None)
+        logger.warning(
+            "Host filesystem call %s after %.1fs for %s (stalled=%d)",
+            reason, timeout, key or "<unknown>", stalled_total,
+        )
+
+
+async def _await_concurrent_future(cfut: concurrent.futures.Future, timeout: float) -> Any:
+    """Await a concurrent.futures.Future without cancelling *cfut* on caller timeout/cancel."""
+    loop = asyncio.get_running_loop()
+    afut = loop.create_future()
+
+    def _on_done(done: concurrent.futures.Future) -> None:
+        if afut.done():
+            return
+        if done.cancelled():
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(lambda: None if afut.done() else afut.cancel())
+            return
+        exc = done.exception()
+        if exc is not None:
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(lambda e=exc: None if afut.done() else afut.set_exception(e))
+            return
+        val = done.result()
+        with contextlib.suppress(RuntimeError):
+            loop.call_soon_threadsafe(lambda v=val: None if afut.done() else afut.set_result(v))
+
+    cfut.add_done_callback(_on_done)
+    return await asyncio.wait_for(afut, timeout=timeout)
+
+
+def run_host_fs(
+    path: str | Path | None,
+    fn: Callable[[], _T],
+    *,
+    timeout: float | None = None,
+    cwd: str | None = None,
+) -> _T:
+    """Run *fn* on a bounded daemon thread with per-path stall deduplication (sync callers)."""
+    if getattr(_ACTIVE_FS_THREADS, "depth", 0) > 0:
+        return fn()
+    effective_timeout = _HOST_FS_IO_TIMEOUT_S if timeout is None else timeout
+    key = _fs_probe_key(path, cwd=cwd)
+    deadline = time.monotonic() + effective_timeout
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise HostFsTimeoutError(f"Host filesystem timed out for {key or '<unknown>'}")
+        action, probe, result_fut = _acquire_or_spawn_probe(key, fn)
+        if action == "wait":
+            try:
+                probe.done_fut.result(timeout=remaining)
+            except concurrent.futures.TimeoutError as exc:
+                raise HostFsTimeoutError(f"Host filesystem timed out for {key or '<unknown>'}") from exc
+            continue
+        assert result_fut is not None
+        try:
+            return result_fut.result(timeout=remaining)
+        except concurrent.futures.TimeoutError as exc:
+            _mark_probe_stalled(probe, key, effective_timeout, reason="timed out")
+            raise HostFsTimeoutError(f"Host filesystem timed out for {key or '<unknown>'}") from exc
+        except BaseException:
+            if not probe.finished:
+                _mark_probe_stalled(probe, key, effective_timeout, reason="aborted")
+            raise
+
+
+async def run_host_fs_async(
+    path: str | Path | None,
+    fn: Callable[[], _T],
+    *,
+    timeout: float | None = None,
+    cwd: str | None = None,
+) -> _T:
+    """Run *fn* off the asyncio event loop on a bounded daemon thread with per-path stall deduplication."""
+    effective_timeout = _HOST_FS_IO_TIMEOUT_S if timeout is None else timeout
+    key = _fs_probe_key(path, cwd=cwd)
+    deadline = time.monotonic() + effective_timeout
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise HostFsTimeoutError(f"Host filesystem timed out for {key or '<unknown>'}")
+        action, probe, result_fut = _acquire_or_spawn_probe(key, fn)
+        if action == "wait":
+            try:
+                await _await_concurrent_future(probe.done_fut, remaining)
+            except asyncio.TimeoutError as exc:
+                raise HostFsTimeoutError(f"Host filesystem timed out for {key or '<unknown>'}") from exc
+            continue
+        assert result_fut is not None
+        try:
+            return await _await_concurrent_future(result_fut, remaining)
+        except asyncio.TimeoutError as exc:
+            _mark_probe_stalled(probe, key, effective_timeout, reason="timed out")
+            raise HostFsTimeoutError(f"Host filesystem timed out for {key or '<unknown>'}") from exc
+        except asyncio.CancelledError:
+            _mark_probe_stalled(probe, key, effective_timeout, reason="cancelled")
+            raise

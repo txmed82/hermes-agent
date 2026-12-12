@@ -1,0 +1,328 @@
+"""Host filesystem routes must stay off the asyncio event loop and bound stalled syscalls.
+
+Regression for a production outage on macOS where a wedged ``sandboxd`` caused
+``os.access()`` / ``os.scandir()`` on TCC-protected folders (Desktop, Documents,
+Downloads, Removable Volumes) to block indefinitely in the kernel:
+
+- ``/api/fs/list`` and ``_fs_download_path`` called ``_agent_fs_path()`` (which
+  calls ``os.access(host, os.R_OK)``) directly on the asyncio event loop,
+  freezing ``/api/health`` and every WebSocket connection.
+- Retrying clients against a stalled path would also exhaust ``asyncio.to_thread``'s
+  shared worker pool if not isolated on bounded daemon probes with per-path
+  stall deduplication.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+from hermes_cli import web_server, web_server_files
+from hermes_cli.web_routers import files as file_routes
+
+pytest.importorskip("httpx")
+pytest.importorskip("starlette.testclient")
+import httpx  # noqa: E402
+from starlette.testclient import TestClient  # noqa: E402
+
+
+@pytest.fixture
+def client(monkeypatch):
+    previous_auth_required = getattr(web_server.app.state, "auth_required", None)
+    web_server.app.state.auth_required = False
+    test_client = TestClient(web_server.app)
+    test_client.headers[web_server._SESSION_HEADER_NAME] = web_server._SESSION_TOKEN
+    try:
+        yield test_client
+    finally:
+        if previous_auth_required is None:
+            try:
+                delattr(web_server.app.state, "auth_required")
+            except AttributeError:
+                pass
+        else:
+            web_server.app.state.auth_required = previous_auth_required
+
+
+def _wait_for_probes_clear(timeout: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        with web_server_files._FS_PROBE_LOCK:
+            if not web_server_files._INFLIGHT_FS_PROBES and web_server_files._STALLED_FS_PROBE_COUNT == 0:
+                return
+        time.sleep(0.01)
+    with web_server_files._FS_PROBE_LOCK:
+        assert not web_server_files._INFLIGHT_FS_PROBES
+        assert web_server_files._STALLED_FS_PROBE_COUNT == 0
+
+
+def test_fs_list_does_not_block_event_loop_while_os_access_stalls(monkeypatch, tmp_path):
+    """Heartbeats and /api/health stay responsive while os.access() blocks on a host path."""
+    target_dir = tmp_path / "stalled-folder"
+    target_dir.mkdir()
+    (target_dir / "note.txt").write_text("ok")
+
+    entered = threading.Event()
+    release = threading.Event()
+    real_access = os.access
+
+    def _blocking_access(path, mode, *args, **kwargs):
+        if Path(path) == target_dir.resolve():
+            entered.set()
+            release.wait(timeout=5.0)
+        return real_access(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(os, "access", _blocking_access)
+    previous_auth = getattr(web_server.app.state, "auth_required", None)
+    web_server.app.state.auth_required = False
+
+    async def _scenario():
+        ticks = 0
+        stop = asyncio.Event()
+
+        async def _heartbeat():
+            nonlocal ticks
+            while not stop.is_set():
+                await asyncio.sleep(0.02)
+                ticks += 1
+
+        hb = asyncio.create_task(_heartbeat())
+        await asyncio.sleep(0)
+        transport = httpx.ASGITransport(app=web_server.app)
+        try:
+            async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as ac:
+                ac.headers[web_server._SESSION_HEADER_NAME] = web_server._SESSION_TOKEN
+                list_task = asyncio.create_task(ac.get("/api/fs/list", params={"path": str(target_dir)}))
+                loop = asyncio.get_running_loop()
+                assert await loop.run_in_executor(None, entered.wait, 5.0), "os.access was never reached"
+                # While /api/fs/list is blocked inside os.access(), /api/health must answer promptly.
+                health = await asyncio.wait_for(ac.get("/api/health"), timeout=2.0)
+                assert health.status_code == 200
+                await asyncio.sleep(0.25)
+                release.set()
+                resp = await asyncio.wait_for(list_task, timeout=5.0)
+        finally:
+            release.set()
+            stop.set()
+            await hb
+        return resp, ticks
+
+    try:
+        resp, ticks = asyncio.run(_scenario())
+    finally:
+        if previous_auth is None:
+            web_server.app.state.__dict__.pop("auth_required", None)
+        else:
+            web_server.app.state.auth_required = previous_auth
+        _wait_for_probes_clear()
+
+    assert resp.status_code == 200
+    assert [e["name"] for e in resp.json()["entries"]] == ["note.txt"]
+    assert ticks >= 5, f"event loop only ticked {ticks} time(s) while os.access() blocked"
+
+
+def test_fs_list_times_out_deduplicates_stalled_paths_and_recovers(client, monkeypatch, tmp_path):
+    """A stalled path returns ETIMEDOUT, short-circuits retries and descendants, keeps healthy
+    paths working, and recovers automatically once the underlying syscall returns."""
+    stalled_dir = tmp_path / "Desktop"
+    stalled_dir.mkdir()
+    (stalled_dir / "photo.png").write_bytes(b"png")
+    healthy_dir = tmp_path / "workspace"
+    healthy_dir.mkdir()
+    (healthy_dir / "ok.txt").write_text("hi")
+
+    entered = threading.Event()
+    release = threading.Event()
+    access_calls = 0
+    real_access = os.access
+
+    def _blocking_access(path, mode, *args, **kwargs):
+        nonlocal access_calls
+        if Path(path) == stalled_dir.resolve():
+            access_calls += 1
+            entered.set()
+            release.wait(timeout=5.0)
+        return real_access(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(os, "access", _blocking_access)
+    monkeypatch.setattr(file_routes, "_HOST_FS_IO_TIMEOUT_S", 0.15)
+    monkeypatch.setattr(file_routes, "_HOST_FS_PROBE_TIMEOUT_S", 0.15)
+
+    try:
+        first = client.get("/api/fs/list", params={"path": str(stalled_dir)})
+        assert first.status_code == 200
+        assert first.json() == {"entries": [], "error": "ETIMEDOUT"}
+        assert entered.is_set()
+        assert access_calls == 1
+
+        # Exact retry, child path, and managed-files route must all fail fast without spawning new probes.
+        t0 = time.monotonic()
+        retry = client.get("/api/fs/list", params={"path": str(stalled_dir)})
+        child = client.get("/api/fs/list", params={"path": str(stalled_dir / "photo.png")})
+        managed = client.get("/api/files", params={"path": str(stalled_dir)})
+        elapsed = time.monotonic() - t0
+
+        assert retry.status_code == 200
+        assert retry.json() == {"entries": [], "error": "ETIMEDOUT"}
+        assert child.status_code == 200
+        assert child.json() == {"entries": [], "error": "ETIMEDOUT"}
+        assert managed.status_code == 504
+        assert access_calls == 1
+        assert elapsed < 0.12, f"stalled retries should fail fast, took {elapsed:.3f}s"
+
+        # Unrelated healthy paths remain unaffected.
+        healthy = client.get("/api/fs/list", params={"path": str(healthy_dir)})
+        assert healthy.status_code == 200
+        assert [e["name"] for e in healthy.json()["entries"]] == ["ok.txt"]
+
+        # Unblock the original syscall: the probe clears itself and subsequent requests succeed.
+        release.set()
+        _wait_for_probes_clear()
+
+        recovered = client.get("/api/fs/list", params={"path": str(stalled_dir)})
+        assert recovered.status_code == 200
+        assert [e["name"] for e in recovered.json()["entries"]] == ["photo.png"]
+    finally:
+        release.set()
+        _wait_for_probes_clear()
+
+
+@pytest.mark.parametrize(
+    "endpoint,method,make_kwargs",
+    [
+        ("/api/fs/read-text", "GET", lambda p: {"params": {"path": str(p)}}),
+        ("/api/fs/read-data-url", "GET", lambda p: {"params": {"path": str(p)}}),
+        ("/api/fs/download", "GET", lambda p: {"params": {"path": str(p)}}),
+        ("/api/fs/write-text", "POST", lambda p: {"json": {"path": str(p), "content": "updated"}}),
+        ("/api/fs/git-root", "GET", lambda p: {"params": {"path": str(p)}}),
+    ],
+)
+def test_fs_routes_return_504_when_host_probe_stalls(
+    client, monkeypatch, tmp_path, endpoint, method, make_kwargs,
+):
+    target = tmp_path / "doc.txt"
+    target.write_text("hello")
+
+    release = threading.Event()
+    real_access = os.access
+    real_stat = Path.stat
+
+    def _blocking_access(path, mode, *args, **kwargs):
+        if Path(path) == target.resolve():
+            release.wait(timeout=5.0)
+        return real_access(path, mode, *args, **kwargs)
+
+    def _blocking_stat(self, *args, **kwargs):
+        if self == target.resolve():
+            release.wait(timeout=5.0)
+        return real_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(os, "access", _blocking_access)
+    if endpoint == "/api/fs/git-root":
+        monkeypatch.setattr(Path, "stat", _blocking_stat)
+    monkeypatch.setattr(file_routes, "_HOST_FS_PROBE_TIMEOUT_S", 0.12)
+    monkeypatch.setattr(file_routes, "_HOST_FS_IO_TIMEOUT_S", 0.12)
+
+    try:
+        resp = client.request(method, endpoint, **make_kwargs(target))
+        assert resp.status_code == 504
+        assert "timed out" in resp.json()["detail"].lower()
+    finally:
+        release.set()
+        _wait_for_probes_clear()
+
+
+def test_stalled_probe_cap_and_concurrent_waiter_fail_fast(monkeypatch):
+    """Concurrent waiters wake as soon as the owning probe stalls, and the global stalled-probe
+    cap prevents unbounded thread accumulation across distinct hung paths."""
+    release = threading.Event()
+    entered_a = threading.Event()
+    calls_a = 0
+
+    def _stall_a():
+        nonlocal calls_a
+        calls_a += 1
+        entered_a.set()
+        release.wait(timeout=5.0)
+        return "a"
+
+    def _stall_b():
+        release.wait(timeout=5.0)
+        return "b"
+
+    monkeypatch.setattr(web_server_files, "_MAX_STALLED_FS_PROBES", 2)
+
+    async def _scenario():
+        task_a = asyncio.create_task(
+            web_server_files.run_host_fs_async("/tmp/stalled-a", _stall_a, timeout=0.12),
+        )
+        loop = asyncio.get_running_loop()
+        assert await loop.run_in_executor(None, entered_a.wait, 5.0)
+
+        # Waiter has a much longer 5s budget, yet must fail fast as soon as owner stalls at ~0.12s.
+        t0 = time.monotonic()
+        task_waiter = asyncio.create_task(
+            web_server_files.run_host_fs_async("/tmp/stalled-a", _stall_a, timeout=5.0),
+        )
+        with pytest.raises(web_server_files.HostFsTimeoutError):
+            await task_a
+        with pytest.raises(web_server_files.HostFsTimeoutError):
+            await task_waiter
+        waiter_elapsed = time.monotonic() - t0
+        assert waiter_elapsed < 1.0, f"concurrent waiter did not wake on owner stall ({waiter_elapsed:.2f}s)"
+        assert calls_a == 1
+
+        # Stall a second distinct path to reach _MAX_STALLED_FS_PROBES=2.
+        with pytest.raises(web_server_files.HostFsTimeoutError):
+            await web_server_files.run_host_fs_async("/tmp/stalled-b", _stall_b, timeout=0.08)
+
+        # Third distinct path fails fast without executing fn.
+        ran_c = False
+
+        def _probe_c():
+            nonlocal ran_c
+            ran_c = True
+            return "c"
+
+        with pytest.raises(web_server_files.HostFsTimeoutError):
+            await web_server_files.run_host_fs_async("/tmp/healthy-c", _probe_c, timeout=1.0)
+        assert not ran_c
+
+    try:
+        asyncio.run(_scenario())
+    finally:
+        release.set()
+        _wait_for_probes_clear()
+
+    # After stalled threads unwind, capacity is restored.
+    assert web_server_files.run_host_fs("/tmp/healthy-c", lambda: "ok", timeout=1.0) == "ok"
+
+
+def test_get_media_returns_504_when_host_fs_stalls(client, monkeypatch, tmp_path):
+    """GET /api/media resolves/stats off the event loop and returns 504 on stall."""
+    img = tmp_path / "shot.png"
+    img.write_bytes(b"\x89PNG\r\n\x1a\n")
+
+    release = threading.Event()
+    real_resolve = Path.resolve
+
+    def _blocking_resolve(self, *args, **kwargs):
+        if str(self) == str(img):
+            release.wait(timeout=5.0)
+        return real_resolve(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", _blocking_resolve)
+    monkeypatch.setattr(file_routes, "_HOST_FS_IO_TIMEOUT_S", 0.12)
+
+    try:
+        resp = client.get("/api/media", params={"path": str(img)})
+        assert resp.status_code == 504
+        assert "timed out" in resp.json()["detail"].lower()
+    finally:
+        release.set()
+        _wait_for_probes_clear()
