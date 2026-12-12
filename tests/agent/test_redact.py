@@ -1547,6 +1547,35 @@ class TestTerminalOutputRedaction:
         expected = notice + "***" + items.replace("orchard", "***") + suffix
         assert redact_terminal_output(text, "python app.py") == expected
 
+    @pytest.mark.parametrize("width", [22, 58])
+    @pytest.mark.parametrize("opener", ["", "OrderedDict([('SYNTH_PASSWORD', 'pear"])
+    def test_ordered_pretty_print_clipping(self, width, opener):
+        from collections import OrderedDict
+        from pprint import pformat
+
+        from agent.redact import redact_terminal_output
+
+        data = OrderedDict(SYNTH_PASSWORD="pear" * 100, SYNTH_TOKEN="orchard", color="blue")
+        pretty = pformat(data, width=width, sort_dicts=False)
+        notice = "\n\n... [OUTPUT TRUNCATED - fixture] ...\n\n"
+        for cut in (pretty.rindex("pear"), pretty.index("('SYNTH_TOKEN'"), pretty.index("orchard")):
+            line = opener + notice + pretty[cut:] + " done\n('SYNTH_TOKEN', 'fixture')"
+            result = redact_terminal_output(line, "python app.py")
+            assert "orchard" not in result and "pear" not in result
+            assert "blue" in result and result.endswith(" done\n('SYNTH_TOKEN', 'fixture')")
+
+    @pytest.mark.parametrize("template", [
+        "2026-09-14 10:00:00,123 " + "module." * 20 + " DEBUG env={}",
+        "[WARNING] rows=[{}]", "env=\n{}", "rows=\n   [{}]", "INFO mappingproxy({})",
+    ])
+    def test_terminal_mapping_log_records(self, template):
+        from agent.redact import redact_terminal_output
+
+        line = template.format(repr({"SYNTH_TOKEN": "orchard", "SYNTH_COLOR": "blue"}))
+        assert redact_terminal_output(line, "python app.py") == line.replace("orchard", "***")
+        for command in ("cat fixture.py", "python dump_source.py"):
+            assert redact_terminal_output(line, command) == line
+
     def test_terminal_env_mapping_preserves_source_and_policy(self, monkeypatch):
         from agent.redact import redact_terminal_output
 
