@@ -21,6 +21,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import urllib.parse
 from datetime import datetime
 from pathlib import Path, PurePath, PurePosixPath
@@ -1130,12 +1131,29 @@ async def stream_upload_to_path(
     out = None
     total = 0
     renamed = False
+    mkstemp_lock = threading.Lock()
+    mkstemp_holder: dict[str, Any] = {"fd": None, "path": None, "abandoned": False}
+
+    def _create_temp() -> tuple[int, str]:
+        fd, name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".upload", dir=str(target.parent))
+        with mkstemp_lock:
+            if mkstemp_holder["abandoned"]:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+                with contextlib.suppress(OSError):
+                    Path(name).unlink(missing_ok=True)
+                return fd, name
+            mkstemp_holder["fd"] = fd
+            mkstemp_holder["path"] = Path(name)
+        return fd, name
+
     try:
         tmp_fd, tmp_name = await _run_host_fs_http_async(
-            parent_key,
-            lambda: tempfile.mkstemp(prefix=f".{target.name}.", suffix=".upload", dir=str(target.parent)),
-            timeout=_HOST_FS_IO_TIMEOUT_S,
+            parent_key, _create_temp, timeout=_HOST_FS_IO_TIMEOUT_S,
         )
+        with mkstemp_lock:
+            mkstemp_holder["fd"] = None
+            mkstemp_holder["path"] = None
         tmp_path = Path(tmp_name)
         out = os.fdopen(tmp_fd, "wb")
         while True:
@@ -1163,10 +1181,20 @@ async def stream_upload_to_path(
     except OSError as exc:
         raise HTTPException(status_code=500, detail=f"{write_failed}: {exc}")
     finally:
+        with mkstemp_lock:
+            mkstemp_holder["abandoned"] = True
+            orphan_fd: Optional[int] = mkstemp_holder["fd"]
+            orphan_path: Optional[Path] = mkstemp_holder["path"]
+            mkstemp_holder["fd"] = None
+            mkstemp_holder["path"] = None
+
         handle_to_close = out
-        path_to_unlink = tmp_path if (tmp_path is not None and not renamed) else None
+        path_to_unlink = (tmp_path if (tmp_path is not None and not renamed) else None) or orphan_path
 
         def _cleanup_temp() -> None:
+            if orphan_fd is not None:
+                with contextlib.suppress(OSError):
+                    os.close(orphan_fd)
             if handle_to_close is not None:
                 with contextlib.suppress(OSError):
                     handle_to_close.close()
@@ -1174,7 +1202,7 @@ async def stream_upload_to_path(
                 with contextlib.suppress(OSError):
                     path_to_unlink.unlink(missing_ok=True)
 
-        if handle_to_close is not None or path_to_unlink is not None:
+        if orphan_fd is not None or handle_to_close is not None or path_to_unlink is not None:
             # If the parent probe is still active/stalled (e.g. a write timed out or was cancelled
             # mid-syscall), attach cleanup directly to that worker so it runs as soon as the kernel
             # call returns without blocking the event loop or racing with an in-flight write.

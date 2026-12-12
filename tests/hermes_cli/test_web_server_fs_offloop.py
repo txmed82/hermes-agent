@@ -734,3 +734,74 @@ def test_defer_cleanup_binds_exact_child_probe_over_stalled_ancestor(monkeypatch
         ancestor_release.set()
         monkeypatch.setattr(os, "fdopen", real_fdopen)
         _wait_for_probes_clear()
+
+
+@pytest.mark.parametrize("mode", ["timeout", "cancel"])
+def test_stream_upload_stalled_or_cancelled_mkstemp_closes_fd_and_removes_file(monkeypatch, tmp_path, mode):
+    """When tempfile.mkstemp times out (504) or is cancelled (CancelledError), completing the
+    stalled mkstemp later must close the returned fd and remove the sibling .upload file."""
+    import errno
+    import tempfile as _tempfile
+
+    dest_dir = tmp_path / f"mkstemp-{mode}"
+    dest_dir.mkdir()
+    target = dest_dir / "blob.bin"
+
+    entered = threading.Event()
+    release = threading.Event()
+    captured: list[tuple[int, str]] = []
+    real_mkstemp = _tempfile.mkstemp
+
+    def _stalled_mkstemp(*args, **kwargs):
+        entered.set()
+        release.wait(timeout=5.0)
+        fd, name = real_mkstemp(*args, **kwargs)
+        captured.append((fd, name))
+        return fd, name
+
+    class _FakeUpload:
+        def __init__(self):
+            self.closed = False
+
+        async def read(self, _size=-1):
+            return b""
+
+        async def close(self):
+            self.closed = True
+
+    monkeypatch.setattr(_tempfile, "mkstemp", _stalled_mkstemp)
+    monkeypatch.setattr(file_routes, "_HOST_FS_IO_TIMEOUT_S", 0.1 if mode == "timeout" else 5.0)
+
+    async def _scenario():
+        upload = _FakeUpload()
+        task = asyncio.create_task(
+            file_routes.stream_upload_to_path(
+                upload, target, too_large="big", not_writable="ro", write_failed="fail",
+            ),
+        )
+        loop = asyncio.get_running_loop()
+        assert await loop.run_in_executor(None, entered.wait, 5.0)
+        if mode == "timeout":
+            with pytest.raises(file_routes.HTTPException) as exc_info:
+                await task
+            assert exc_info.value.status_code == 504
+        else:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        assert upload.closed
+        release.set()
+
+    try:
+        asyncio.run(_scenario())
+        _wait_for_probes_clear()
+        assert len(captured) == 1
+        fd, name = captured[0]
+        assert not Path(name).exists(), "sibling .upload file was leaked after abandoned mkstemp"
+        assert list(dest_dir.glob("*.upload")) == []
+        with pytest.raises(OSError) as fd_exc:
+            os.fstat(fd)
+        assert fd_exc.value.errno == errno.EBADF, "fd returned by abandoned mkstemp was not closed"
+    finally:
+        release.set()
+        _wait_for_probes_clear()
