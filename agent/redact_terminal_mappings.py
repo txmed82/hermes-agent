@@ -50,6 +50,8 @@ def _script_arg(args: Iterator[str]) -> str:
     for arg in args:
         if arg == "--":
             return next(args, "")
+        # Only these options consume a separate value. The cluster below
+        # accepts switches or an attached -W/-X operand, never -c or -m.
         if arg in ("-W", "-X", "--check-hash-based-pycs"):
             next(args, None)
         elif not re.fullmatch(r"-[bBdEiIOPqRsSuvx]+|-[WX].+", arg):
@@ -58,10 +60,14 @@ def _script_arg(args: Iterator[str]) -> str:
     return ""
 
 
-# Bound the lookback even on a single very long output line. A label is not
-# a suffix match on a variable, attribute, keyword argument or other call.
-_LABEL = re.compile(r"(?:^|:)[ \t]*(?:env|rows)=\Z", re.MULTILINE)
-_WRAPPER = re.compile(r"(?:^|:)[ \t]*(?:(?:env|rows)=)?(?:mappingproxy|ChainMap|defaultdict|OrderedDict)\Z", re.MULTILINE)
+# Only a record boundary or logging level introduces a diagnostic. Match the
+# local suffix, not the entire (potentially long) timestamp or logger name.
+_RECORD = r"(?:^|:|\b(?:DEBUG|INFO|WARNING|WARN|ERROR|CRITICAL|TRACE)\]?(?=[ \t]))[ \t]*"
+_ATTACHED = r"(?:env|rows)=[ \t]*(?:\r?\n[ \t]*)?"
+_LABEL = re.compile(_RECORD + _ATTACHED + r"\Z", re.MULTILINE)
+_WRAPPER = re.compile(
+    _RECORD + rf"(?:{_ATTACHED})?(?:mappingproxy|ChainMap|defaultdict|OrderedDict)\Z", re.MULTILINE
+)
 
 
 def _source_start(text: str, token: re.Match, runtime: bool) -> bool:
@@ -110,7 +116,8 @@ _ORDERED_CLOSE = re.compile(r"['\"]\)\]\)")
 _ORDERED_OPEN = re.compile(r"(?<![.\w])OrderedDict\(\[\Z")
 
 
-_SEPARATOR = re.compile(r",[ \t]*\Z")
+_SEPARATOR = re.compile(r",\s*\Z")
+_PRETTY_LINE = re.compile(r"\r?\n[ \t]+(?=[('\"])[^\r\n]*")
 
 
 def _ordered_tail(tail: str, sensitive: Callable) -> str | None:
@@ -135,20 +142,32 @@ def _ordered_tail(tail: str, sensitive: Callable) -> str | None:
     return ("***" if end else "") + (sep[0] if sep else "") + "".join(reversed(parts))
 
 
-def _clipped_tail(text: str, token: re.Match, depth: int, ordered: bool, sensitive: Callable) -> tuple[int, str]:
+def _clipped_tail(
+    text: str, token: re.Match, depth: int, ordered: bool, sensitive: Callable,
+) -> tuple[int, str, int]:
     tail = token["tail"]
-    if ordered and (items := _ordered_tail(tail, sensitive)):
-        return int(bool(_MAPPING_FIELD.match(text, token.end()))), items
+    if ordered:
+        # pprint indents subsequent pairs and can put a value on a separate
+        # line. Advance past recovered lines only with a matching list close.
+        end = token.end()
+        if not _ORDERED_CLOSE.search(tail):
+            while line := _PRETTY_LINE.match(text, end):
+                end = line.end()
+                if _ORDERED_CLOSE.search(line[0]):
+                    break
+        items = _ordered_tail(text[token.start("tail"):end], sensitive)
+        if items is not None:
+            return int(bool(_MAPPING_FIELD.match(text, end))), items, end
     if _MAPPING_FIELD.match(text, token.end()):
-        return 1, "***" if tail else ""
+        return 1, "***" if tail else "", token.end()
     if not depth:
         # A log preamble may put the opening brace in the gap. Recover on
         # evidence of a mapping, not prose. A closer can be escaped in the
         # value: discard the whole orphan, not just up to the first quote.
         closing = _MAPPING_CLOSE.search(text, token.start("tail"), token.end() + 128)
         if not closing or closing.start() >= token.end():
-            return 0, tail
-    return 0, "***" if tail else ""
+            return 0, tail, token.end()
+    return 0, "***" if tail else "", token.end()
 
 
 def _open_item(text: str, token: re.Match, depth: int, item_depths: list[int]) -> re.Match | None:
@@ -165,7 +184,9 @@ def redact_terminal_mappings(text: str, command: str | None, sensitive: Callable
     cursor = depth = 0
     source = False
     item_depths = []
-    for token in _TERMINAL_MAPPING_TOKEN.finditer(text):
+    pos = 0
+    while token := _TERMINAL_MAPPING_TOKEN.search(text, pos):
+        pos = token.end()
         if token["start"]:
             if not depth:
                 source = _source_start(text, token, runtime)
@@ -181,11 +202,11 @@ def redact_terminal_mappings(text: str, command: str | None, sensitive: Callable
             continue
         elif token["notice"]:
             ordered = runtime and (not depth or bool(item_depths))
-            depth, tail = _clipped_tail(text, token, depth, ordered, sensitive)
+            depth, tail, pos = _clipped_tail(text, token, depth, ordered, sensitive)
             item_depths.clear()
             source = False
             parts.extend((text[cursor:token.start("tail")], tail))
-            cursor = token.end()
+            cursor = pos
             continue
         elif not depth or source:
             continue
