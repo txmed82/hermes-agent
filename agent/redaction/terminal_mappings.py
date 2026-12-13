@@ -7,28 +7,41 @@ from collections.abc import Callable, Iterator
 
 # The same bytes are valid Python statements. Only relax source detection for
 # direct script runs, not file readers, inline Python, pipelines or source dumps.
-_PYTHON = re.compile(r"python(?:\d+(?:\.\d+)?)?(?:\.exe)?", re.IGNORECASE)
+_PYTHON = re.compile(r"python(?:\d+(?:\.\d+)?t?)?(?:\.exe)?", re.IGNORECASE)
 _SOURCE_WORD = re.compile(r"(?:^|[._-])(?:cat|source|src|code|file|files)(?:[._-]|$)", re.IGNORECASE)
 
 
 def _script_output(command: str | None) -> bool:
     if not isinstance(command, str):
         return False
-    command = re.sub(r"[ \t]+2>[ \t]*(?:/dev/null|(?i:NUL))[ \t]*\Z", "", command)
+    command = re.sub(r"(?<!\S)2>>?[ \t]*(?:&1|[\w./-]+)[ \t]*\Z", "", command)
     if re.search(r"[|;&<>`\r\n]", command):
         return False
     try:
-        args = iter(shlex.split(command.replace("\\", "/")))
+        # Keep POSIX escaped spaces. Normalize drive paths before shlex
+        # consumes their backslashes as escapes.
+        command = re.sub(r"\b[A-Za-z]:\\[^\s]+", lambda m: m[0].replace("\\", "/"), command)
+        args = iter(shlex.split(command))
     except ValueError:
         return False
     program = _program(args)
-    if not _PYTHON.fullmatch(program.rsplit("/", 1)[-1]):
+    if not _PYTHON.fullmatch(program.replace("\\", "/").rsplit("/", 1)[-1]):
         return False
     script = _script_arg(args)
     return (
-        script.endswith(".py") and not _SOURCE_WORD.search(script.rsplit("/", 1)[-1])
-        and not any(arg.endswith(".py") or _SOURCE_WORD.search(arg) for arg in args)
+        script.endswith(".py") and not _SOURCE_WORD.search(script.replace("\\", "/").rsplit("/", 1)[-1])
+        and not _source_operand(args)
     )
+
+
+def _source_operand(args: Iterator[str]) -> bool:
+    # An input script is a source cue, unlike a config value or a glob.
+    for arg in args:
+        if arg in ("--config", "--glob"):
+            next(args, None)
+        elif _SOURCE_WORD.search(arg.partition("=")[0]) or (not arg.startswith("-") and arg.endswith(".py")):
+            return True
+    return False
 
 
 def _program(args: Iterator[str]) -> str:
@@ -60,22 +73,47 @@ def _script_arg(args: Iterator[str]) -> str:
     return ""
 
 
-# Only a record boundary or logging level introduces a diagnostic. Match the
-# local suffix, not the entire (potentially long) timestamp or logger name.
-_RECORD = r"(?:^|:|\b(?:DEBUG|INFO|WARNING|WARN|ERROR|CRITICAL|TRACE)\]?(?=[ \t]))[ \t]*"
-_ATTACHED = r"(?:env|rows)=[ \t]*(?:\r?\n[ \t]*)?"
-_LABEL = re.compile(_RECORD + _ATTACHED + r"\Z", re.MULTILINE)
-_WRAPPER = re.compile(
-    _RECORD + rf"(?:{_ATTACHED})?(?:mappingproxy|ChainMap|defaultdict|OrderedDict)\Z", re.MULTILINE
-)
+# Examine just the end of the record. Skip arbitrary indentation separately
+# so even large log lines do not require scanning back to the line start.
+_LEVEL = re.compile(r"\b(?:DEBUG|INFO|WARNING|WARN|ERROR|CRITICAL|TRACE)\]?\Z")
+_WRAPPER = re.compile(r"(?:mappingproxy|ChainMap|defaultdict|OrderedDict)\Z")
+_LABEL = re.compile(r"(?:env|rows)=\Z")
+
+
+def _before_space(text: str, pos: int) -> int:
+    while pos and text[pos - 1] in " \t":
+        pos -= 1
+    return pos
+
+
+def _diagnostic(text: str, token: re.Match) -> bool:
+    pos = token.start()
+    if token[0] == "(":
+        wrapper = _WRAPPER.search(text, max(0, pos - len("mappingproxy")), pos)
+        if not wrapper:
+            return False
+        pos = wrapper.start()
+    end = _before_space(text, pos)
+    if end and text[end - 1] == "\n":
+        end = _before_space(text, end - 1 - int(text.endswith("\r\n", 0, end)))
+    label = _LABEL.search(text, max(0, end - len("rows=")), end)
+    if not label and token[0] != "(":
+        return False
+    start = label.start() if label else pos
+    prefix = _before_space(text, start)
+    if not prefix or text[prefix - 1] in ":\n":
+        return True
+    if prefix == start:
+        return False
+    if text[prefix - 1] == "-":
+        prefix = _before_space(text, prefix - 1)
+    return bool(_LEVEL.search(text, max(0, prefix - len("CRITICAL]")), prefix))
 
 
 def _source_start(text: str, token: re.Match, runtime: bool) -> bool:
     pos = token.start()
-    if runtime:
-        pattern = _WRAPPER if token[0] == "(" else _LABEL
-        if pattern.search(text, max(0, pos - 64), pos):
-            return False
+    if runtime and _diagnostic(text, token):
+        return False
     end = pos
     while end and text[end - 1].isspace():
         end -= 1

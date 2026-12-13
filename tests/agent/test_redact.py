@@ -1566,6 +1566,8 @@ class TestTerminalOutputRedaction:
 
     @pytest.mark.parametrize("template", [
         "2026-09-14 10:00:00,123 " + "module." * 20 + " DEBUG env={}",
+        "2026-09-14 12:00:00,123 - myapp.services.config.loader - INFO - env={}",
+        "INFO - " + " " * 100 + "rows=[{}]", "env=\n" + " " * 100 + "{}",
         "[WARNING] rows=[{}]", "env=\n{}", "rows=\n   [{}]", "INFO mappingproxy({})",
     ])
     def test_terminal_mapping_log_records(self, template):
@@ -1575,6 +1577,20 @@ class TestTerminalOutputRedaction:
         assert redact_terminal_output(line, "python app.py") == line.replace("orchard", "***")
         for command in ("cat fixture.py", "python dump_source.py"):
             assert redact_terminal_output(line, command) == line
+
+    @pytest.mark.parametrize("command", [
+        "python app.py 2>&1", "python3.14t app.py", r"python my\ app.py",
+        "python app.py --glob '*.py'", "python app.py --config settings.py",
+        "python app.py --config=settings.py", "python app.py --verbose 2>>errors.log",
+    ])
+    def test_terminal_command_arguments(self, command):
+        from agent.redact import redact_terminal_output
+
+        line = "env={'SYNTH_TOKEN': 'orchard'}"
+        assert redact_terminal_output(line, command) == line.replace("orchard", "***")
+        for reader in ("python reader.py fixture.py", "python reader.py --source=fixture.py",
+                       "python app.py 2>&1; cat test.py", "python dump_source.py 2>&1"):
+            assert redact_terminal_output(line, reader) == line
 
     def test_terminal_env_mapping_preserves_source_and_policy(self, monkeypatch):
         from agent.redact import redact_terminal_output
