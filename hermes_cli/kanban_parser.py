@@ -332,6 +332,12 @@ _SPECS = [
         _reason("Optional reason/note — recorded as a comment before unblocking. Quote multi-word reasons."),
         _TASK_IDS,
     ], help="Return blocked/scheduled tasks to ready, or todo while parents remain open"),
+    _cmd("continue-pr", [
+        _TASK_ID,
+        _arg("url", help="Exact existing GitHub PR URL, verified by the operator"),
+        _arg("--run-id", type=int, required=True, help="Implementation run that waited on a dependency"),
+        _arg("--reason", required=True, help="Why this same PR needs further work"),
+    ], help="Authorize one dispatch on an existing PR after dependency release (operator only)"),
     _cmd("request-review", [
         _TASK_ID,
         _arg("--summary", help="What was implemented and how it was verified — shown to the reviewer."),

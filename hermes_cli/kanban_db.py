@@ -2150,11 +2150,20 @@ def claim_task(
             )
             _append_event(conn, task_id, "claim_rejected", {"reason": "parents_not_done"})
             return None
+        # Dispatch preflight is advisory. Repeat under the same writer lock as
+        # the claim, before dangling-run recovery: new PR evidence or a prior
+        # claim (even one already crashed/reclaimed) can invalidate consent.
+        extra: dict = {}
+        if expect_assignee is not None:
+            from hermes_cli.kanban_db_respawn_guard import check_respawn_guard
+            if check_respawn_guard(conn, task_id, claim_extra=extra) is not None:
+                return None
         # Close a leaked prior run so the CAS below doesn't strand it.
         _reclaim_dangling_run(
             conn, task_id, statuses=("ready",), now=now, note="invariant recovery on re-claim",
         )
-        run_id = _claim_and_open_run(conn, task_id, "ready", lock, expires, now, expect_assignee=expect_assignee)
+        run_id = _claim_and_open_run(conn, task_id, "ready", lock, expires, now,
+                                     expect_assignee=expect_assignee, event_extra=extra)
         if run_id is None:
             return None
         claimed = get_task(conn, task_id)
@@ -3387,23 +3396,8 @@ def request_review(
                         "malformed); pass reviewer= explicitly",
                     )
             reviewer = _canonical_assignee(reviewer)
-            # The actor is the run that did the work. ``assignee`` is the actor
-            # only while a worker holds the card; on a never-claimed card it is
-            # whoever the operator assigned -- possibly the reviewer itself,
-            # which is what ``kanban create --assignee <reviewer>`` followed by
-            # ``request-review`` produces. Recording the reviewer as its own
-            # implementer is worse than recording nothing: request_changes()
-            # routes on this field, and it already refuses a handoff that
-            # carries no implementer provenance.
-            implementer = None
-            if trow["current_run_id"] is not None:
-                arow = conn.execute(
-                    "SELECT profile FROM task_runs WHERE id = ?",
-                    (trow["current_run_id"],),
-                ).fetchone()
-                implementer = arow["profile"] if arow else None
-            if implementer is None and trow["assignee"] != reviewer:
-                implementer = trow["assignee"]
+            from hermes_cli.kanban_db_respawn_guard import review_implementer
+            implementer = review_implementer(conn, task_id, trow, reviewer)
             assignee_sql = ", assignee = ?" if reviewer is not None else ""
             run_guard = "" if expected_run_id is None else " AND current_run_id = ?"
             params: tuple[Any, ...] = (
