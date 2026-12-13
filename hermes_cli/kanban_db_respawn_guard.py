@@ -55,7 +55,7 @@ def _last_implementation(conn: sqlite3.Connection, task_id: str) -> Optional[sql
         "SELECT r.id, r.profile, r.started_at, r.ended_at, r.worker_pid, r.worker_started_at, "
         "r.outcome, e.payload FROM task_events e "
         "LEFT JOIN task_runs r ON r.task_id = e.task_id AND r.id = e.run_id "
-        "WHERE e.task_id = ? AND e.kind = 'claimed' ORDER BY e.id DESC", (task_id,),
+        "WHERE e.task_id = ? AND e.kind = 'claimed' ORDER BY e.id DESC LIMIT 20", (task_id,),
     ):
         claim = _kb._json_dict(row["payload"])
         if not row["id"] or claim.get("run_id") != row["id"] or row["ended_at"] is None:
@@ -109,7 +109,7 @@ def _recent_pr(conn, task_id, now) -> _PRComment | None:
 
 def _posted_during_run(comment, prior, start, end):
     return (comment and comment.author == prior["profile"] and start is not None and end is not None
-            and comment.stamp == comment.guard_time and start <= comment.guard_time <= end)
+            and comment.stamp is not None and start <= comment.stamp <= end)
 
 
 def _release_owner(conn, task_id, run_id, url, comment):
@@ -197,6 +197,7 @@ def _continuation(conn, task_id, comment):
 
 def check_respawn_guard(
     conn: sqlite3.Connection, task_id: str, *, lane: str = "ready", claim_extra: Optional[dict] = None,
+    manual: bool = False,
 ) -> Optional[str]:
     """Return a guard reason if ``task_id`` should NOT be re-spawned, else None.
 
@@ -215,7 +216,8 @@ def check_respawn_guard(
     a re-queue event arrived after it — a deliberate re-run) and ``"active_pr"``
     (PR URL in a recent comment; re-spawning risks a duplicate PR — unless a
     handoff event followed the comment: the named profile must work on that
-    PR, or an operator authorized a single post-dependency continuation). The review lane skips the last two: they are the *inputs* to a review
+    PR, or an operator authorized a single post-dependency continuation).
+    The review lane skips the last two: they are the *inputs* to a review
     handoff. Stale / dead claim locks are NOT a guard reason — the reclaim
     passes own those.
     """
@@ -227,6 +229,11 @@ def check_respawn_guard(
         return None
 
     now = int(time.time())
+    # Existing direct claims of ordinary cards are not dispatch retries.
+    # A card with PR evidence must pass every guard even for manual claims.
+    manual_pr = _recent_pr(conn, task_id, now) if manual else None
+    if manual and manual_pr is None:
+        return None
 
     # 1. Rate-limit cooldown — see docstring for why this precedes blocker_auth.
     #    LATEST run only: a newer crash/completion supersedes the rate-limit run.
@@ -293,7 +300,7 @@ def check_respawn_guard(
     #    now work on THAT PR — a closer or the implementer finishing it, not a
     #    duplicate implementation (#111910). A crash/reclaim is not a handoff,
     #    so the worker that opened the PR is still not re-spawned against it.
-    comment = _recent_pr(conn, task_id, now)
+    comment = manual_pr if manual else _recent_pr(conn, task_id, now)
     if comment:
         continuation = _continuation(conn, task_id, comment)
         if continuation:

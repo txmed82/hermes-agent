@@ -886,11 +886,14 @@ def test_review_handoff_without_live_run_attributes_run_to_implementer(kanban_ho
         assert _events(conn, tid, kind="review_requested")[0][1]["implementer"] == "worker"
 
 
-def _released_implementation(conn):
+def _released_implementation(conn, *, skew=False):
     tid = kb.create_task(conn, title="finish existing work", assignee="dev")
     claim = kb.claim_task(conn, tid)
     assert claim and claim.current_run_id
     run = claim.current_run_id
+    if skew:
+        earlier = kb.add_comment(conn, tid, "other", _PR + "3")
+        conn.execute("UPDATE task_comments SET created_at=created_at+30 WHERE id=?", (earlier,))
     kb.add_comment(conn, tid, "dev", f"Opened {_PR}.")
     parent = kb.create_task(conn, title="repair")
     kb.link_tasks(conn, parent, tid, expected_child_run_id=run)
@@ -1018,6 +1021,25 @@ def test_failed_continuation_does_not_rearm(kanban_home, monkeypatch, outcome):
         assert kbd.check_respawn_guard(conn, tid) == "active_pr"
         with pytest.raises(ValueError, match="implementation run"):
             _continue(conn, tid, run)
+
+
+def test_manual_claim_consumes_continuation(kanban_home):
+    with kbc.connect() as conn:
+        tid, run = _released_implementation(conn)
+        assert kb.claim_task(conn, tid) is None
+        _continue(conn, tid, run)
+        assert kb.claim_task(conn, tid)
+        assert f"Continue the existing PR {_PR}" in kb.build_worker_context(conn, tid)
+        assert kb.reclaim_task(conn, tid)
+        assert kb.claim_task(conn, tid) is None
+
+
+def test_earlier_pr_comment_from_fast_clock_does_not_shadow_latest_id(kanban_home):
+    with kbc.connect() as conn:
+        tid, run = _released_implementation(conn, skew=True)
+        _continue(conn, tid, run)
+        assert kb.claim_task(conn, tid, expect_assignee="dev")
+        assert f"Continue the existing PR {_PR}" in kb.build_worker_context(conn, tid)
 
 
 def test_review_handoff_of_card_assigned_to_its_reviewer_records_no_implementer(

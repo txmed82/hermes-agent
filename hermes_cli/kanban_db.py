@@ -2154,10 +2154,9 @@ def claim_task(
         # the claim, before dangling-run recovery: new PR evidence or a prior
         # claim (even one already crashed/reclaimed) can invalidate consent.
         extra: dict = {}
-        if expect_assignee is not None:
-            from hermes_cli.kanban_db_respawn_guard import check_respawn_guard
-            if check_respawn_guard(conn, task_id, claim_extra=extra) is not None:
-                return None
+        from hermes_cli.kanban_db_respawn_guard import check_respawn_guard
+        if check_respawn_guard(conn, task_id, claim_extra=extra, manual=expect_assignee is None) is not None:
+            return None
         # Close a leaked prior run so the CAS below doesn't strand it.
         _reclaim_dangling_run(
             conn, task_id, statuses=("ready",), now=now, note="invariant recovery on re-claim",
