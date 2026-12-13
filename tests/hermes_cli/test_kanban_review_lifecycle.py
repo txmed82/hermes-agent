@@ -886,6 +886,162 @@ def test_review_handoff_without_live_run_attributes_run_to_implementer(kanban_ho
         assert _events(conn, tid, kind="review_requested")[0][1]["implementer"] == "worker"
 
 
+def _released_implementation(conn, *, skew=False):
+    tid = kb.create_task(conn, title="finish existing work", assignee="dev")
+    claim = kb.claim_task(conn, tid)
+    assert claim and claim.current_run_id
+    run = claim.current_run_id
+    if skew:
+        earlier = kb.add_comment(conn, tid, "other", _PR + "3")
+        conn.execute("UPDATE task_comments SET created_at=created_at+30 WHERE id=?", (earlier,))
+    kb.add_comment(conn, tid, "dev", f"Opened {_PR}.")
+    parent = kb.create_task(conn, title="repair")
+    kb.link_tasks(conn, parent, tid, expected_child_run_id=run)
+    assert kb.block_task(conn, tid, kind="dependency", reason="waiting for repair", expected_run_id=run)
+    assert kb.complete_task(conn, parent, result="repaired")
+    kb.recompute_ready(conn)
+    assert _row(conn, tid)["status"] == "ready"
+    assert kbd.check_respawn_guard(conn, tid) == "active_pr"
+    return tid, run
+
+
+def test_ready_self_review_recovers_claimed_implementer(kanban_home):
+    with kbc.connect() as conn:
+        tid, _ = _released_implementation(conn)
+        assert kb.request_review(conn, tid, reviewer="dev", summary="review existing work")
+        event = _events(conn, tid, "review_requested")[-1][1]
+        assert event and event["implementer"] == "dev"
+        review = kb.claim_review_task(conn, tid)
+        assert review
+        assert kb.request_changes(conn, tid, reason="fix tests", expected_run_id=review.current_run_id) == (True, "dev")
+
+
+_PR = "https://github.com/example/repo/pull/12"
+
+
+def _continue(conn, tid, run, url=_PR):
+    from hermes_cli.kanban_db_respawn_guard import continue_pr
+    continue_pr(conn, tid, url=url, run_id=run, reason="address findings", actor="operator")
+
+
+def test_continue_existing_pr_once(kanban_home, monkeypatch):
+    import argparse
+    from hermes_cli import kanban, kanban_parser, profiles
+
+    monkeypatch.setattr(profiles, "profile_exists", lambda name: True)
+    parser = argparse.ArgumentParser()
+    kanban_parser.build_parser(parser.add_subparsers())
+    with kbc.connect() as conn:
+        tid, run = _released_implementation(conn)
+        assert kb.assign_task(conn, tid, "dev")
+        assert (tid, "active_pr") in kbd.dispatch_once(conn, dry_run=True).respawn_guarded
+        args = parser.parse_args(["kanban", "continue-pr", tid, _PR, "--run-id", str(run),
+                                  "--reason", "address findings"])
+        assert kanban.kanban_command(args) == 0
+        event = _events(conn, tid, "pr_continuation")[-1][1]
+        assert event and event["reason"] == "address findings" and event["actor"]
+        assert event["url"] == _PR and event["implementer"] == "dev"
+        assert kanban.kanban_command(args) != 0
+        assert kbd.dispatch_once(conn, dry_run=True).spawned == [(tid, "dev", "")]
+        assert kbd.dispatch_once(conn, spawn_fn=lambda *_: None).spawned[0][:2] == (tid, "dev")
+        assert f"Continue the existing PR {_PR}" in kb.build_worker_context(conn, tid)
+        assert not kbd.dispatch_once(conn, dry_run=True).spawned
+        assert kb.reclaim_task(conn, tid)
+        assert kbd.check_respawn_guard(conn, tid) == "active_pr"
+        assert kanban.kanban_command(args) != 0
+
+
+def test_continuation_rejects_stale_or_unrelated_evidence(kanban_home, monkeypatch):
+    with kbc.connect() as conn:
+        tid, run = _released_implementation(conn)
+        with pytest.raises(ValueError, match="implementation run"):
+            _continue(conn, tid, run + 1)
+        with pytest.raises(ValueError, match="latest recent PR"):
+            _continue(conn, tid, run, _PR + "3")
+        with monkeypatch.context() as m:
+            m.setenv("HERMES_KANBAN_TASK", tid)
+            with pytest.raises(PermissionError, match="operator-only"):
+                _continue(conn, tid, run)
+        kb.add_comment(conn, tid, "other", _PR + "3")
+        with pytest.raises(ValueError, match="implementation run"):
+            _continue(conn, tid, run, _PR + "3")
+        assert not _events(conn, tid, "pr_continuation")
+
+
+@pytest.mark.parametrize("mutation", ["comment", "backdated", "parent", "claim"])
+def test_continuation_revalidated_at_claim(kanban_home, mutation):
+    with kbc.connect() as conn, kbc.connect() as other:
+        tid, run = _released_implementation(conn)
+        _continue(conn, tid, run)
+        assert kbd.check_respawn_guard(conn, tid) is None
+        # Another writer wins after preflight, before the dispatcher's CAS.
+        if mutation in {"comment", "backdated"}:
+            comment_id = kb.add_comment(other, tid, "dev", _PR)
+            if mutation == "backdated":
+                other.execute("UPDATE task_comments SET created_at=created_at-60 WHERE id=?", (comment_id,))
+        elif mutation == "parent":
+            kb.link_tasks(other, kb.create_task(other, title="new dependency"), tid)
+        else:
+            assert kb.claim_task(other, tid, expect_assignee="dev")
+            assert kb.reclaim_task(other, tid)
+        other.commit()
+        assert kb.claim_task(conn, tid, expect_assignee="dev") is None
+        assert kbd.check_respawn_guard(conn, tid) == "active_pr"
+
+
+@pytest.mark.parametrize("mutation", ["lock", "worker", "open_run", "contract"])
+def test_continuation_refuses_conflicting_state(kanban_home, mutation):
+    with kbc.connect() as conn:
+        tid, run = _released_implementation(conn)
+        _continue(conn, tid, run)
+        sql, params = {
+            "open_run": ("INSERT INTO task_runs (task_id, profile, status, started_at) "
+                         "VALUES (?, 'dev', 'running', 1)", (tid,)),
+            "worker": ("UPDATE task_runs SET worker_pid=? WHERE id=?", (os.getpid(), run)),
+            "lock": ("UPDATE tasks SET claim_lock='expired', claim_expires=1 WHERE id=?", (tid,)),
+            "contract": ("UPDATE tasks SET completion_contract='example/other' WHERE id=?", (tid,)),
+        }[mutation]
+        conn.execute(sql, params)
+        conn.commit()
+        assert kbd.check_respawn_guard(conn, tid) == "active_pr"
+        assert kb.claim_task(conn, tid, expect_assignee="dev") is None
+
+
+@pytest.mark.parametrize("outcome", ["crashed", "spawn_failed", "rate_limited"])
+def test_failed_continuation_does_not_rearm(kanban_home, monkeypatch, outcome):
+    with kbc.connect() as conn:
+        tid, run = _released_implementation(conn)
+        _continue(conn, tid, run)
+        assert kb.claim_task(conn, tid, expect_assignee="dev")
+        kbd._record_task_failure(conn, tid, "worker exit", outcome=outcome,
+                                 infrastructure=outcome == "spawn_failed", release_claim=True, end_run=True)
+        if outcome != "crashed":
+            assert kbd.check_respawn_guard(conn, tid) in {"infrastructure_cooldown", "rate_limit_cooldown"}
+        monkeypatch.setenv("HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS", "0")
+        assert kbd.check_respawn_guard(conn, tid) == "active_pr"
+        with pytest.raises(ValueError, match="implementation run"):
+            _continue(conn, tid, run)
+
+
+def test_manual_claim_consumes_continuation(kanban_home):
+    with kbc.connect() as conn:
+        tid, run = _released_implementation(conn)
+        assert kb.claim_task(conn, tid) is None
+        _continue(conn, tid, run)
+        assert kb.claim_task(conn, tid)
+        assert f"Continue the existing PR {_PR}" in kb.build_worker_context(conn, tid)
+        assert kb.reclaim_task(conn, tid)
+        assert kb.claim_task(conn, tid) is None
+
+
+def test_earlier_pr_comment_from_fast_clock_does_not_shadow_latest_id(kanban_home):
+    with kbc.connect() as conn:
+        tid, run = _released_implementation(conn, skew=True)
+        _continue(conn, tid, run)
+        assert kb.claim_task(conn, tid, expect_assignee="dev")
+        assert f"Continue the existing PR {_PR}" in kb.build_worker_context(conn, tid)
+
+
 def test_review_handoff_of_card_assigned_to_its_reviewer_records_no_implementer(
     kanban_home: Path,
 ) -> None:

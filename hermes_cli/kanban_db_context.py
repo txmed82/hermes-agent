@@ -329,6 +329,12 @@ def render_worker_context(conn: sqlite3.Connection, task_id: str, *, compact: bo
     now = int(time.time())
     lines: list[str] = []
     _ctx_header(lines, task)
+    if task.current_run_id is not None:
+        claim = _kb._latest_event(conn, task_id, "claimed", task.current_run_id)
+        resume = _kb._json_dict(_kb._row_get(claim, "payload")).get("pr_continuation")
+        if isinstance(resume, dict) and resume.get("url"):
+            lines.extend([f"Continue the existing PR {resume['url']}. Verify its head before editing; "
+                          f"do not open a duplicate. Reason: {resume.get('reason', '')}", ""])
     _ctx_attachments(lines, _kb.list_attachments(conn, task_id))
     _ctx_prior_attempts(lines, conn, task_id, now, caps, compact=compact)
     _ctx_parent_results(lines, conn, task_id, now, caps, compact=compact)

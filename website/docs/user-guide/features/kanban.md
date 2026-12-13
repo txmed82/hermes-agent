@@ -973,6 +973,7 @@ hermes kanban block <id> "<reason>" [--ids <id>...]
 hermes kanban unblock <id>...
 hermes kanban archive <id>...
 
+hermes kanban continue-pr <id> <url> --run-id N --reason "..."       # one claim after dependency release
 hermes kanban request-review <id> [--summary "..."] [--metadata JSON] [--reviewer PROFILE]
 hermes kanban request-changes <id> "<required changes>"               # active reviewer -> implementer
 hermes kanban reopen-review  <id>... [--reason "..."]                 # changes requested: 'review' -> ready/todo
@@ -1050,6 +1051,14 @@ The dispatcher refuses to re-spawn a ready or review task when its latest ended 
 To see why a ready card is not spawning, run `hermes kanban dispatch --dry-run` — the output lists `Guarded (<reason>): <task id>` per held card (and `respawn_guarded`, `rate_limited`, `skipped_locked`, `memory_pressure` with `--json`). The gateway's and the standalone daemon's "dispatcher stuck" warning also names what the last tick held back, e.g. `Last tick held back: active_pr=1`.
 
 `recent_success` and `active_pr` hold the **ready** lane only — they are the inputs to a review handoff, not signals against one. To have a reviewer, closer or other recovery profile pick up a card whose PR is already open, either move it to the review lane with `hermes kanban request-review <id>` (accepted from `ready` as well as `running`; the review-lane spawn is not subject to either guard) or hand the ready card to that profile with `hermes kanban assign <id> <profile>`: a handoff recorded *after* the PR comment — an operator reassign, a reviewer's changes-requested verdict, or a review reopen — lifts `active_pr` for the profile now named on the card, because that PR is exactly what it must work on. Only a change to a *different* profile counts: re-assigning the same profile, unassigning, or the dispatcher's own `kanban.default_assignee` fill-in does not lift the guard, so the assignee that opened the PR is still not re-spawned against it after a crash, reclaim or no-op reassign, and a newer PR comment posted after the handoff guards again. A deliberate re-queue after a success (drag `done→ready`, `unblock`, re-promotion) also lifts `recent_success`, so a manual re-run is never silently held for the whole window.
+
+If the **same implementer** needs to finish an existing PR after a dependency clears, verify the open PR and its head first. Find the implementation run that waited on the dependency in `hermes kanban runs <id>`. Once the card is back in `ready` and held only by `active_pr`, an operator can authorize one claim:
+
+```bash
+hermes kanban continue-pr t_example https://github.com/example/repo/pull/12 --run-id 42 --reason "Address review findings after the build repair"
+```
+
+The URL must match the latest recent PR comment, posted by the implementer during that run, and any declared completion contract. Hermes records `pr_continuation` with the operator, reason, URL, comment ID and implementer against that run. It does not contact GitHub. The dispatcher rechecks the evidence when claiming the card and tells the worker which PR to continue. A new PR comment invalidates the authorization. A dry run does not consume it; a claim does, even if the worker crashes. Dependency release alone never authorizes a continuation.
 
 ### Drag-to-delete and bulk delete (dashboard)
 
