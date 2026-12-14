@@ -332,6 +332,20 @@ _SPECS = [
         _reason("Optional reason/note — recorded as a comment before unblocking. Quote multi-word reasons."),
         _TASK_IDS,
     ], help="Return blocked/scheduled tasks to ready, or todo while parents remain open"),
+    _cmd("cancel-handoff", [
+        _TASK_ID,
+        _arg("--run-id", type=int, required=True, help="Consumer run that stopped"),
+    ], help="Withdraw a waiting verification without unblocking the task"),
+    _cmd("handoff", [
+        _TASK_ID,
+        _arg("--run-id", type=int, required=True, help="Consumer run that stopped"),
+        _arg("--blocked-event", type=int, required=True, help="Exact dependency-only block event"),
+        _arg("--from-board", required=True, help="Other board slug"),
+        _arg("--producer", required=True, help="Producer task ID"),
+        _arg("--producer-run", type=int, required=True, help="Claimed producer run"),
+        _arg("--verify-only", action="store_true", required=True,
+             help="Attest dependency-only wait and authorize verification, not work or spending"),
+    ], help="Authorize one same-owner prerequisite check across boards (operator only)"),
     _cmd("continue-pr", [
         _TASK_ID,
         _arg("url", help="Exact existing GitHub PR URL, verified by the operator"),
