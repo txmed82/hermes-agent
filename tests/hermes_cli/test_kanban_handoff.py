@@ -321,3 +321,18 @@ def test_transient_dispatch_skip_retries(pair, monkeypatch, condition):
         assert tick(pair) == "blocked"
     assert kb.list_events(c, cid)[-1].kind == "handoff_waiting"
     assert tick(pair) == "running"
+
+
+@pytest.mark.parametrize("skip", ["skipped_nonspawnable", "respawn_guarded"])
+def test_dispatch_bookkeeping_does_not_revoke_checkpoint(pair, monkeypatch, skip):
+    c, cid, _ = pair[1]
+    register(pair, wait(pair))
+    finish(pair)
+    with monkeypatch.context() as m:
+        if skip == "skipped_nonspawnable":
+            m.setattr(dispatch, "_profile_exists_fn", lambda: lambda _: False)
+        else:
+            m.setattr(dispatch, "check_respawn_guard", lambda *_a, **_kw: "infrastructure_cooldown")
+        assert tick(pair) == "blocked"
+        assert kb.list_events(c, cid)[-1].kind == skip
+    assert tick(pair) == "running"

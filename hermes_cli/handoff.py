@@ -85,7 +85,8 @@ def _checkpoint(conn, grant):
         raise ValueError("previous worker still active")
     event = conn.execute(
         "SELECT id, kind, run_id, payload FROM task_events WHERE task_id=? "
-        "AND kind NOT IN ('terminal_worker_reaped','handoff_waiting') ORDER BY id DESC LIMIT 1", (tid,),
+        "AND kind NOT IN ('terminal_worker_reaped','handoff_waiting','skipped_nonspawnable',"
+        "'respawn_guarded') ORDER BY id DESC LIMIT 1", (tid,),
     ).fetchone()
     if not event or (event["id"], event["kind"], event["run_id"]) != (grant["checkpoint"], "blocked", rid):
         raise ValueError("stale checkpoint")
