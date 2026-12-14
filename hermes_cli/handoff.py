@@ -83,10 +83,12 @@ def _checkpoint(conn, grant):
     if run["worker_pid"] and (not run["claim_lock"].startswith(kb._host_prefix())
                               or kb._worker_alive(run["worker_pid"], run["worker_started_at"])):
         raise ValueError("previous worker still active")
+    # Notes and dispatcher diagnostics do not alter authority. Edits do:
+    # never run changed instructions on a grant for the old task body.
     event = conn.execute(
         "SELECT id, kind, run_id, payload FROM task_events WHERE task_id=? "
         "AND kind NOT IN ('terminal_worker_reaped','handoff_waiting','skipped_nonspawnable',"
-        "'respawn_guarded') ORDER BY id DESC LIMIT 1", (tid,),
+        "'respawn_guarded','commented') ORDER BY id DESC LIMIT 1", (tid,),
     ).fetchone()
     if not event or (event["id"], event["kind"], event["run_id"]) != (grant["checkpoint"], "blocked", rid):
         raise ValueError("stale checkpoint")

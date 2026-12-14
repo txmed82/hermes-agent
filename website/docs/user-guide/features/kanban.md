@@ -201,7 +201,8 @@ block if you cannot verify them. Ordinary worker failure and retry rules apply.
 Check `show --json` for `handoff_waiting`, `handoff_activated` or
 `handoff_unresolved`. A changed checkpoint, unavailable producer, failed run
 or expired registration (seven days) requires operator review. No other run
-can satisfy this wait. To withdraw a pending registration without releasing
+can satisfy this wait. A progress comment does not change the checkpoint.
+Editing the task instructions invalidates it. To withdraw a pending registration without releasing
 the block:
 
 ```bash

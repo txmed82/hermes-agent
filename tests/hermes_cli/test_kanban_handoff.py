@@ -336,3 +336,18 @@ def test_dispatch_bookkeeping_does_not_revoke_checkpoint(pair, monkeypatch, skip
         assert tick(pair) == "blocked"
         assert kb.list_events(c, cid)[-1].kind == skip
     assert tick(pair) == "running"
+
+
+@pytest.mark.parametrize("activity", ["note", "edit"])
+def test_only_mutations_of_the_authorized_task_invalidate_wait(pair, activity):
+    c, cid, _ = pair[1]
+    register(pair, wait(pair))
+    if activity == "note":
+        kb.add_comment(c, cid, "default", "Still waiting on build")
+    else:
+        kb.edit_task(c, cid, body="different instructions")
+        assert kb.get_task(c, cid).body == "different instructions"
+    finish(pair)
+    assert tick(pair) == ("running" if activity == "note" else "blocked")
+    outcomes = [e.kind for e in kb.list_events(c, cid) if e.kind in {"handoff_activated", "handoff_unresolved"}]
+    assert outcomes == ["handoff_activated" if activity == "note" else "handoff_unresolved"]
