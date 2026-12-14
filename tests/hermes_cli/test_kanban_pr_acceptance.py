@@ -484,7 +484,11 @@ def test_plan_rejects_incomplete_or_conflicting_evidence(private_pr, mutation):
         "missing_head": lambda: (review.pop("head_sha"), review.update(sha=head)),
     }
     changes[mutation]()
-    assert not acceptance.collect_acceptance(_URL, _URL)["ok"]
+    result = acceptance.collect_acceptance(_URL, _URL)
+    assert not result["ok"]
+    if mutation in {"wrong_app", "summary", "partial"}:
+        assert result["policy"] == "personal-plan-review"
+        assert "evidence" in result["detail"] and "no verified alternative" not in result["detail"]
 
 
 @pytest.mark.parametrize("conclusion", ["success", "neutral", "skipped", "failure", None])

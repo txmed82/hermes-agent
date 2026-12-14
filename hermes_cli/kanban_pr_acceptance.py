@@ -239,7 +239,9 @@ def collect_acceptance(contract: str, published_pr: str | None,
         receipt["ok"] = receipt["classification"] == "success"
         return receipt
     except _PlanLimited:
-        receipt.update(classification="policy", detail="GitHub plan limits branch rules; no verified alternative policy.")
+        detail = ("Personal plan policy selected; required check or review evidence incomplete or conflicting."
+                  if "policy" in receipt else "GitHub plan limits branch rules; no verified alternative policy.")
+        receipt.update(classification="policy", detail=detail)
         return receipt
     except _GateAuthError as exc:
         login = f"assignee profile {assignee!r}'s gh login" if assignee else "the ambient gh login"
