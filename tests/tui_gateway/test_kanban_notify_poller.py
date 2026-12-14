@@ -11,12 +11,14 @@ These tests cover the delivery half that now lives in tui_gateway/server.py:
 unsubscribe) and ``_format_kanban_event_text``.
 """
 
+from contextlib import closing
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_notify as kbn
+from tui_gateway import server
 from tui_gateway.server import (
     _collect_kanban_notifications,
     _format_kanban_event_text,
@@ -238,6 +240,16 @@ class TestFormatKanbanEventText:
     SUB = {"task_id": "t_abc123"}
     TASK = SimpleNamespace(title="build the thing", assignee="worker", result=None)
 
+    def test_triage_reason_is_bounded_plain_text(self):
+        reason = "missing\x1b[31m input\nhttps://user:dummy@example.org/ " + "x" * 200 + "tail"
+        ev = SimpleNamespace(kind="block_loop_detected", payload={"reason": reason})
+        text = _format_kanban_event_text(self.SUB, self.TASK, ev, "main")
+        assert text and "missing" in text and text.isprintable()
+        assert "dummy" not in text and "tail" not in text
+        _, marker, detail = text.partition("(untrusted): ")
+        assert marker and 0 < len(detail) <= 160
+        assert "owner input" not in text and "attention" in text
+
     def test_silent_kinds_return_none(self):
         for kind in ("archived", "unblocked"):
             ev = SimpleNamespace(kind=kind, payload={})
@@ -260,7 +272,6 @@ class TestNotificationPollerLoopKanbanWiring:
 
     def _start_poller(self, session: dict, monkeypatch):
         import threading
-        from tui_gateway import server
 
         emits: list = []
         submits: list = []
@@ -302,6 +313,75 @@ class TestNotificationPollerLoopKanbanWiring:
             "history_lock": threading.Lock(),
             "running": running,
         }
+
+    def _escalate(self, conn):
+        tid = kb.create_task(conn, title="Build preview", assignee="worker")
+        kbn.add_notify_sub(conn, task_id=tid, platform="tui", chat_id=SESSION_KEY)
+        assert kb.claim_task(conn, tid)
+        assert kb.block_task(conn, tid, kind="dependency", reason="missing build input")
+        assert len(_collect_kanban_notifications(_session())) == 1
+        assert kb.unblock_task(conn, tid)
+        assert kb.claim_task(conn, tid)
+        assert _collect_kanban_notifications(_session()) == []
+        previous = kbn.list_notify_subs(conn, task_id=tid)[0]["last_event_id"]
+        assert kb.block_task(conn, tid, kind="dependency", reason="still missing build input")
+        (stop,) = [e for e in kb.list_events(conn, tid) if e.id > previous and e.kind != "claimed"]
+        assert stop.kind == "block_loop_detected"
+        assert stop.payload and stop.payload["kind"] == "needs_input"
+        task = kb.get_task(conn, tid)
+        assert task and task.status == "triage"
+        return tid, previous, stop.id
+
+    def test_repeated_block_wakes_only_origin_once_when_idle(self):
+        kb.create_board("preview")
+        with closing(kbc.connect(board="preview")) as conn:
+            tid, previous, stop_id = self._escalate(conn)
+            assert _collect_kanban_notifications(_session("other")) == []
+            assert kbn.list_notify_subs(conn, task_id=tid)[0]["last_event_id"] == previous
+            session = self._poller_session(running=True)
+            with (
+                patch.object(server, "_emit") as emit,
+                patch.object(server, "_run_prompt_submit", return_value=True) as submit,
+            ):
+                server._notif_poll_kanban("origin", session)
+                emit.assert_called_once()
+                event, sid, payload = emit.call_args.args
+                assert (event, sid) == ("status.update", "origin")
+                text = payload["text"]
+                assert "[preview]" in text and tid in text
+                assert "entered triage" in text and "still missing build input" in text
+                assert "owner input" in text and "retry" not in text
+                assert kbn.list_notify_subs(conn, task_id=tid)[0]["last_event_id"] == stop_id
+                assert _collect_kanban_notifications(_session()) == []
+                submit.assert_not_called()
+                session["running"] = False
+                server._notif_poll_kanban("origin", session)
+                assert submit.call_args.args[1:] == ("origin", session, text)
+                session["running"] = False
+                server._notif_poll_kanban("origin", session)
+                submit.assert_called_once()
+                emit.assert_called_once()
+            task = kb.get_task(conn, tid)
+            assert task and task.status == "triage" and task.current_run_id is None
+            assert kb.triage_automation_policy(conn, tid)[0] == "hold"
+
+    def test_repeated_block_only_delivers_current_escalation(self):
+        with closing(kbc.connect()) as conn:
+            tid, _, _ = self._escalate(conn)
+            assert kb.unblock_task(conn, tid)
+            assert kb.claim_task(conn, tid)
+            assert _collect_kanban_notifications(_session()) == []
+            assert kb.block_task(conn, tid, kind="dependency", reason="obsolete reason")
+            assert kb.unblock_task(conn, tid)
+            assert kb.claim_task(conn, tid)
+            assert kb.block_task(conn, tid, kind="dependency", reason="current reason")
+            (text,) = _collect_kanban_notifications(_session())
+            assert "current reason" in text and "obsolete" not in text
+            assert kb.unblock_task(conn, tid)
+            assert kb.block_task(conn, tid, kind="dependency", reason="before archive")
+            assert kb.archive_task(conn, tid)
+            assert _collect_kanban_notifications(_session()) == []
+            assert _sub_rows(tid) == []
 
     def test_idle_session_gets_status_update_and_agent_turn(self, monkeypatch):
         tid = _create_subscribed_task()

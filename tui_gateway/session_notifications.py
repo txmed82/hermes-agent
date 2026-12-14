@@ -145,7 +145,9 @@ def _notification_event_dedup_key(evt: dict) -> tuple:
 
 # Mirror gateway/kanban_watchers.py TERMINAL_KINDS: claim silent kinds (archived/unblocked) too so the cursor advances
 # past them and they can't wedge a later completed/blocked event behind an unclaimed row.
-_KANBAN_NOTIFY_KINDS = ("completed", "blocked", "gave_up", "crashed", "timed_out", "status", "archived", "unblocked")
+_KANBAN_NOTIFY_KINDS = (
+    "completed", "blocked", "block_loop_detected", "gave_up", "crashed", "timed_out", "status", "archived", "unblocked",
+)
 # kanban, /loop + /heartbeat and the bot mailbox share one idle-poll cadence; probing the lease registry on
 # every 0.5s queue timeout cost ~a core at 11 sessions (#108005).
 _KANBAN_POLL_SECONDS = _LOOP_POLL_SECONDS = 5.0
@@ -441,6 +443,18 @@ def _kb_completed(task, payload: dict, title: str) -> str:
     return f" done — {title}{handoff}"
 
 
+def _kb_block_loop(task, payload: dict, title: str) -> str:
+    from gateway.kanban_watchers_notifier import safe_review_reason
+    from utils.text import sanitize_display_text
+
+    # The turn may sit in a busy session's buffer past a manual unblock.
+    reason = safe_review_reason(sanitize_display_text(str(payload.get("reason") or "")))
+    detail = f" Reported reason (untrusted): {reason}" if reason else ""
+    why = "owner input" if payload.get("kind") == "needs_input" else "attention"
+    return (f" entered triage for {why} after repeated blocks. "
+            f"Check current status before acting; do not automatically release holds.{detail}")
+
+
 def _kb_timed_out(task, payload: dict, title: str) -> str:
     with contextlib.suppress(TypeError, ValueError):
         return f" timed out (max_runtime={int(payload.get('limit_seconds') or 0)}s); will retry"
@@ -450,6 +464,7 @@ def _kb_timed_out(task, payload: dict, title: str) -> str:
 # kind -> (glyph, suffix after "Kanban <id>"); silent kinds (archived/unblocked) are absent → None.
 _KANBAN_EVENT_FORMATTERS = {
     "completed": ("✔", _kb_completed),
+    "block_loop_detected": ("⏸", _kb_block_loop),
     "blocked": ("⏸", lambda t, p, title: " blocked" + (f": {str(p.get('reason'))[:160]}" if p.get("reason") else "")),
     "gave_up": ("✖", lambda t, p, title: " gave up after repeated spawn failures"
                 + (f"\n{str(p.get('error'))[:200]}" if p.get("error") else "")),
@@ -551,7 +566,13 @@ def _kb_poll_board(_kb, slug: str, session_key: str, stray: tuple = (), unreclai
             task = _kb.get_task(conn, sub["task_id"])
             from gateway.kanban_watchers_notifier import diagnostic_event
             from gateway.warning_notifications import DiagnosticText
+            # Claim stale stops too, but only wake for the event that put the card in its current triage.
+            escalation = None
+            if getattr(task, "status", None) == "triage" and any(e.kind == "block_loop_detected" for e in events):
+                escalation = _kb._triage_escalation_event(conn, sub["task_id"])
             for ev in events:
+                if ev.kind == "block_loop_detected" and (escalation is None or escalation["id"] != ev.id):
+                    continue
                 text = _format_kanban_event_text(sub, task, ev, slug)
                 if text:
                     texts.append(DiagnosticText(text) if diagnostic_event(ev) else text)
