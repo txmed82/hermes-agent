@@ -246,7 +246,9 @@ class TestFormatKanbanEventText:
         text = _format_kanban_event_text(self.SUB, self.TASK, ev, "main")
         assert text and "missing" in text and text.isprintable()
         assert "dummy" not in text and "tail" not in text
-        assert len(text.split("(untrusted): ")[1]) <= 160
+        _, marker, detail = text.partition("(untrusted): ")
+        assert marker and 0 < len(detail) <= 160
+        assert "owner input" not in text and "attention" in text
 
     def test_silent_kinds_return_none(self):
         for kind in ("archived", "unblocked"):
@@ -348,7 +350,7 @@ class TestNotificationPollerLoopKanbanWiring:
                 text = payload["text"]
                 assert "[preview]" in text and tid in text
                 assert "entered triage" in text and "still missing build input" in text
-                assert "retry" not in text
+                assert "owner input" in text and "retry" not in text
                 assert kbn.list_notify_subs(conn, task_id=tid)[0]["last_event_id"] == stop_id
                 assert _collect_kanban_notifications(_session()) == []
                 submit.assert_not_called()

@@ -77,7 +77,7 @@ MAX_SEND_FAILURES = 12
 _LOCAL_PATH_RE = re.compile(r"(?<![\w:/])(?:/(?:Users|home|private|tmp|var|etc|workspace)/[^\s,;]+|" r"[A-Za-z]:\\[^\s,;]+)")
 
 
-def _safe_review_reason(value: Any, limit: int = 160) -> str:
+def safe_review_reason(value: Any, limit: int = 160) -> str:
     """Return a mobile-friendly review reason safe for external delivery."""
     from agent.redact import redact_sensitive_text
 
@@ -435,9 +435,9 @@ def _fmt_review_requested(ev, n) -> tuple:
 
 def _fmt_changes_requested(ev, n) -> tuple:
     payload = ev.payload or {}
-    reason = _safe_review_reason(payload.get("reason"))
-    reviewer = _safe_review_reason(payload.get("reviewer"), 48)
-    implementer = _safe_review_reason(payload.get("implementer"), 48)
+    reason = safe_review_reason(payload.get("reason"))
+    reviewer = safe_review_reason(payload.get("reviewer"), 48)
+    implementer = safe_review_reason(payload.get("implementer"), 48)
     reason_text = reason or t("gateway.kanban.ping.changes_default_reason")
     provenance = t("gateway.kanban.ping.reviewer_suffix", reviewer=reviewer) if reviewer else ""
     if implementer:

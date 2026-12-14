@@ -444,13 +444,15 @@ def _kb_completed(task, payload: dict, title: str) -> str:
 
 
 def _kb_block_loop(task, payload: dict, title: str) -> str:
-    from gateway.kanban_watchers_notifier import _safe_review_reason
+    from gateway.kanban_watchers_notifier import safe_review_reason
     from utils.text import sanitize_display_text
 
     # The turn may sit in a busy session's buffer past a manual unblock.
-    reason = _safe_review_reason(sanitize_display_text(str(payload.get("reason") or "")))
+    reason = safe_review_reason(sanitize_display_text(str(payload.get("reason") or "")))
     detail = f" Reported reason (untrusted): {reason}" if reason else ""
-    return f" entered triage after repeated blocks. Check current status; do not release holds.{detail}"
+    why = "owner input" if payload.get("kind") == "needs_input" else "attention"
+    return (f" entered triage for {why} after repeated blocks. "
+            f"Check current status before acting; do not automatically release holds.{detail}")
 
 
 def _kb_timed_out(task, payload: dict, title: str) -> str:
