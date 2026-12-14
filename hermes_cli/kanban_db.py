@@ -3154,6 +3154,8 @@ def block_task(
         if rekind_reason:
             payload["requested_kind"] = requested_kind
             payload["rekind_reason"] = rekind_reason
+            if expected_run_id is not None:
+                payload["checkpoint_run"] = expected_run_id
         sql = f"""
                 UPDATE tasks
                    SET status        = '{new_status}',

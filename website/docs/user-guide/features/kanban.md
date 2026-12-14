@@ -155,16 +155,59 @@ called `default` (DB at `~/.hermes/kanban.db` for back-compat). Users who
 only want one stream of work never need to know about boards; the feature
 is opt-in.
 
-Per-board isolation is absolute:
+Each board has its own queue:
 
 - Separate SQLite DB per board (`~/.hermes/kanban/boards/<slug>/kanban.db`).
 - Separate `workspaces/` and `logs/` directories.
 - Workers spawned for a task see **only** their board's tasks — the
   dispatcher sets `HERMES_KANBAN_BOARD` in the child env and every
   `kanban_*` tool the worker has access to reads it.
-- Linking tasks across boards is not allowed (keeps the schema simple; if
-  you really need cross-project refs, use free-text mentions and look
-  them up by id manually).
+- Parent links stay on one board. An operator can authorize a one-time
+  verification across boards without granting the worker access to either
+  the other queue or its results.
+
+### Verify a prerequisite on another board
+
+Use this only when the prerequisite is the **only** reason work stopped.
+Never use it for a decision, approval or spending hold. From the originating
+profile, outside a worker or delegate, inspect both tasks:
+
+```bash
+hermes kanban --board verify show "$consumer" --json
+hermes kanban --board build show "$producer" --json
+```
+
+Set `checkpoint` to the consumer's latest `blocked` event `id` and
+`consumer_run` to its `run_id`. The event must record a first, run-bound
+`dependency` request (`checkpoint_run`, `requested_kind`, `no_open_parent`)
+that became `needs_input`. Set `producer_run` to the exact running or
+completed producer run ID. Both tasks must have been created by and assigned
+to this profile, with matching tenant and originating session (or both
+created without one). Use the exact board slugs and full task IDs.
+
+```bash
+hermes kanban --board verify handoff "$consumer" --run-id "$consumer_run" --blocked-event "$checkpoint" --from-board build --producer "$producer" --producer-run "$producer_run" --verify-only
+```
+
+The consumer stays blocked until a normal dispatch tick observes completion
+of that run. The originating session can close after registration. Dispatch
+claims the original consumer once, preserving its workspace, local parents,
+goal settings and delivery route. The worker gets the producer board, task
+and run IDs, plus the accepted PR and head when applicable. This is a
+snapshot, not a release guarantee or permission to spend. Recheck the
+current deliverables, release gates and authorizations before work or compute;
+block if you cannot verify them. Ordinary worker failure and retry rules apply.
+
+Check `show --json` for `handoff_waiting`, `handoff_activated` or
+`handoff_unresolved`. A changed checkpoint, unavailable producer, failed run
+or expired registration (seven days) requires operator review. No other run
+can satisfy this wait. A progress comment does not change the checkpoint.
+Editing the task instructions invalidates it. To withdraw a pending registration without releasing
+the block:
+
+```bash
+hermes kanban --board verify cancel-handoff "$consumer" --run-id "$consumer_run"
+```
 
 ### Managing boards from the CLI
 

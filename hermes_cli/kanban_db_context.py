@@ -331,6 +331,8 @@ def render_worker_context(conn: sqlite3.Connection, task_id: str, *, compact: bo
     _ctx_header(lines, task)
     if task.current_run_id is not None:
         claim = _kb._latest_event(conn, task_id, "claimed", task.current_run_id)
+        from hermes_cli.handoff import verification_notice
+        lines.extend(verification_notice(conn, task))
         resume = _kb._json_dict(_kb._row_get(claim, "payload")).get("pr_continuation")
         if isinstance(resume, dict) and resume.get("url"):
             lines.extend([f"Continue the existing PR {resume['url']}. Verify its head before editing; "

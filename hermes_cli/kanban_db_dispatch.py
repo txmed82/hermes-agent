@@ -1954,7 +1954,11 @@ def _dispatch_lane_task(
         _count_spawn(assignee)
         return True
     claim = _kb.claim_review_task if lane == "review" else _kb.claim_task  # reassigned since the gates: CAS loses (#147534)
-    claimed = claim(conn, task_id, ttl_seconds=ttl_seconds, expect_assignee=assignee)
+    if "checkpoint" in row.keys():
+        from hermes_cli import handoff
+        claimed = handoff.claim(conn, row, board, ttl_seconds)
+    else:
+        claimed = claim(conn, task_id, ttl_seconds=ttl_seconds, expect_assignee=assignee)
     if claimed is None:
         return False
     try:
@@ -2184,7 +2188,10 @@ def _dispatch_once_locked(
     if not may_spawn:
         return result
 
+    from hermes_cli import handoff
     ready_rows = _lane_rows(conn, "ready")
+    if not dry_run:
+        ready_rows.extend(handoff.candidates(conn, board))
     # Review rows are enumerated up front so the budget split can see whether
     # review work exists at all.
     review_rows = _lane_rows(conn, "review") if review_dispatch_enabled() else []
