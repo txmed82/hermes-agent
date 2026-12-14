@@ -62,9 +62,18 @@ required contexts, paginates exact-head check runs and legacy statuses, then
 re-reads the PR head/base. Optional failed/skipped telemetry does not veto accepted
 required checks. Missing, pending, failed, cancelled, timed-out, stale, skipped or
 neutral **required** evidence cannot complete the card. Neither can zero-run
-acceptance, unreadable policy or GitHub API failures. A repository without required
-checks needs a local-only contract. `gh` must be authenticated with read access to
-the repository's checks and rules; no remote writes are performed by this gate.
+acceptance, unreadable policy or GitHub API failures. Without a verified policy,
+a repository without required checks needs a local-only contract.
+
+This fork also pins a policy for one personal owner. Only GitHub's explicit Pro
+plan refusal on branch rules can select it. It requires an admin read, a merged
+same-repository PR, a private unprotected base, no Actions workflows or head runs,
+and successful exact-head checks and statuses. The pinned Hermes Review app must
+report zero open findings on both the check and the PR summary. All review threads
+must be resolved; truncated evidence blocks completion. A generic 403 or an empty
+rules response never selects this policy.
+
+`gh` must have read access to the evidence; the gate performs no remote writes.
 Acceptance reads run as the **assignee profile's** `gh` login — its `GH_TOKEN` /
 `GH_CONFIG_DIR` from the profile's own `.env`, never the ambient login of the
 process completing the card. On multi-profile hosts (one GitHub identity per

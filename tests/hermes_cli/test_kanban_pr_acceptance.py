@@ -1,6 +1,7 @@
 """Two lifecycle invariants, using real SQLite and a local GitHub HTTP contract."""
 import json
 import os
+import subprocess
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -8,6 +9,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 
 from hermes_cli import kanban_db as kb
+from hermes_cli import kanban_pr_acceptance as acceptance
 from hermes_cli.kanban_db_connect import connect
 
 
@@ -347,3 +349,155 @@ def test_assigned_card_with_unresolvable_profile_is_auth_not_ambient(tmp_path, m
             "SELECT payload FROM task_events WHERE task_id=? AND kind='pr_acceptance'", (tid,)).fetchone()[0])
     assert receipt["classification"] == "auth"
     assert "'ghost'" in receipt["detail"] and "cannot be resolved" in receipt["detail"]
+
+
+_PLAN_MESSAGE = "Upgrade to GitHub Pro or make this repository public to enable this feature."
+_PLAN_ERROR = {"status": "403", "message": _PLAN_MESSAGE,
+               "documentation_url": "https://docs.github.com/rest/repos/rules#get-rules-for-a-branch"}
+_URL = "https://github.com/acme/repo/pull/7"
+
+
+@pytest.fixture
+def private_pr(monkeypatch):
+    head, base, tip = "a" * 40, "b" * 40, "c" * 40
+    pr = {"headRefOid": head, "baseRefName": "fix/live", "baseRefOid": base, "state": "MERGED",
+          "isCrossRepository": False, "baseRef": {"name": "fix/live", "target": {"oid": tip},
+                                                   "branchProtectionRule": None},
+          "reviewThreads": {"totalCount": 1, "pageInfo": {"hasNextPage": False},
+                            "nodes": [{"isResolved": True}]}}
+    repo = {"nameWithOwner": "acme/repo", "visibility": "PRIVATE", "viewerPermission": "ADMIN",
+            "owner": {"__typename": "User", "databaseId": 169416900}, "pullRequest": pr}
+    data = {"graphql": {"data": {"repository": repo}}, "rules": [_PLAN_ERROR.copy()],
+            "error": f"gh: {_PLAN_MESSAGE} (HTTP 403)"}
+
+    data.update({
+        "branches/fix%2Flive": {"name": "fix/live", "protected": False, "commit": {"sha": tip},
+            "protection": {"enabled": False, "required_status_checks": {
+                "enforcement_level": "off", "checks": [], "contexts": []}}},
+        "trees": {"data": {"repository": {"head": None, "base": None}}},
+        "actions/workflows": {"total_count": 0, "workflows": []},
+        "actions/runs": {"total_count": 0, "workflow_runs": []},
+        f"commits/{head}/check-runs": [{"total_count": 1, "check_runs": [{
+            "id": 42, "name": "Hermes Review", "app": {"id": 5660439}, "head_sha": head,
+            "status": "completed", "conclusion": "success",
+            "output": {"title": "No blocking issues (0 open findings)"}}]}],
+        f"commits/{head}/status": {"sha": head, "total_count": 0, "statuses": [], "state": "pending"},
+        "issues/7/comments": [[{"id": 5, "performed_via_github_app": {"id": 5660439},
+            "body": ("<!-- hermes-review:summary -->\n## 🪽 Hermes Review\n\n"
+                     f"✅ **No blocking issues** · reviewed [`{head[:7]}`](https://github.com/acme/repo/commits/{head})"
+                     " with `model`\n### Open findings (0)\n")}]],
+        "pulls/7": {"number": 7, "head": {"sha": head}, "state": "closed", "merged": True, "comments": 1,
+                    "base": {"ref": "fix/live", "sha": base, "repo": {"full_name": "acme/repo",
+                             "private": True, "visibility": "private", "owner": {"type": "User", "id": 169416900}}}},
+    })
+
+    def gh(command, **kwargs):
+        endpoint = command[2].removeprefix("repos/acme/repo/").split("?")[0]
+        if endpoint == "rules/branches/fix%2Flive" and data["error"]:
+            raise subprocess.CalledProcessError(1, command, output=json.dumps(data["rules"]), stderr=data["error"])
+        if endpoint == "graphql" and "reviewThreads" in command[-1]:
+            repo.update(data["trees"]["data"]["repository"])
+        return subprocess.CompletedProcess(command, 0, stdout=json.dumps(data[endpoint]))
+
+    monkeypatch.setattr(acceptance.subprocess, "run", gh)
+    return data
+
+
+@pytest.mark.parametrize(("body", "error", "kind"), [
+    ([_PLAN_ERROR], f"gh: {_PLAN_MESSAGE} (HTTP 403)", "policy"),
+    ([], f"gh: {_PLAN_MESSAGE} (HTTP 403)", "auth"),
+    ([_PLAN_ERROR], "gh: private diagnostic (HTTP 403)", "auth"),
+    ([_PLAN_ERROR], "gh: private diagnostic (HTTP 401)", "auth"),
+    ([], "gh: API rate limit exceeded (HTTP 403)", "infra"),
+    ([], "gh: private diagnostic (HTTP 429)", "infra"),
+])
+def test_rules_refusal_requires_exact_plan_evidence(private_pr, body, error, kind):
+    private_pr.update(rules=body, error=error)
+    private_pr["graphql"]["data"]["repository"]["visibility"] = "PUBLIC"
+    result = acceptance.collect_acceptance(_URL, _URL)
+    assert not result["ok"] and result["classification"] == kind
+    assert "private diagnostic" not in json.dumps(result)
+
+
+def test_merged_personal_policy_receipt(private_pr):
+    result = acceptance.collect_acceptance(_URL, _URL)
+    assert result["ok"], result
+    assert result["policy"] == "personal-plan-review"
+    assert result["required"] == [{"context": "Hermes Review", "app_id": 5660439}]
+    assert result["checks"][0]["id"] == 42
+    assert result["head_sha"] == "a" * 40 and result["base_ref"] == "fix/live"
+    assert result["resolved_threads"] == 1
+
+
+@pytest.mark.parametrize(("key", "value"), [
+    ("owner", {"databaseId": 169416900, "__typename": "Organization"}),
+    ("owner", {"databaseId": 89, "__typename": "User"}), ("viewerPermission", "READ"),
+    ("nameWithOwner", "other/repo"), ("visibility", "PUBLIC"),
+    ("pullRequest.state", "OPEN"), ("pullRequest.isCrossRepository", True),
+    ("pullRequest.baseRef.branchProtectionRule", {"requiredStatusChecks": [{"context": "ci"}]}),
+    ("pullRequest.baseRef.target.oid", "d" * 40), ("pullRequest.baseRef.name", "main"),
+    ("pullRequest.reviewThreads.nodes", [{"isResolved": False}]),
+    ("pullRequest.reviewThreads.totalCount", 2), ("pullRequest.reviewThreads.pageInfo.hasNextPage", True),
+])
+def test_plan_does_not_waive_identity_protection_or_review(private_pr, key, value):
+    node = private_pr["graphql"]["data"]["repository"]
+    *path, field = key.split(".")
+    for part in path:
+        node = node[part]
+    node[field] = value
+    assert not acceptance.collect_acceptance(_URL, _URL)["ok"]
+
+
+@pytest.mark.parametrize("mutation", [
+    "protected", "required", "no_policy", "workflow", "head_workflow", "run", "missing", "partial",
+    "wrong_app", "open_finding", "stale", "summary", "summary_app", "head_change", "base_change",
+    "status_partial", "status_pending", "status_failure", "status_stale", "missing_head",
+])
+def test_plan_rejects_incomplete_or_conflicting_evidence(private_pr, mutation):
+    head = "a" * 40
+    ref = private_pr["branches/fix%2Flive"]
+    page = private_pr[f"commits/{head}/check-runs"][0]
+    review = page["check_runs"][0]
+    summary = private_pr["issues/7/comments"][0][0]
+    status = private_pr[f"commits/{head}/status"]
+    pr = private_pr["pulls/7"]
+    changes = {
+        "protected": lambda: ref.update(protected=True),
+        "required": lambda: ref["protection"]["required_status_checks"].update(contexts=["extra"]),
+        "no_policy": lambda: private_pr.update(error=None, **{"rules/branches/fix%2Flive": [[]]}),
+        "workflow": lambda: private_pr["actions/workflows"].update(total_count=1, workflows=[{"id": 1}]),
+        "head_workflow": lambda: private_pr["trees"]["data"]["repository"].update(head={"oid": head}),
+        "run": lambda: private_pr["actions/runs"].update(total_count=1),
+        "missing": lambda: page.update(total_count=0, check_runs=[]),
+        "partial": lambda: page.update(total_count=2),
+        "wrong_app": lambda: review.update(app={"id": 7}),
+        "open_finding": lambda: review["output"].update(title="No blocking issues (1 open finding)"),
+        "stale": lambda: review.update(head_sha="b" * 40),
+        "summary": lambda: summary.update(body=summary["body"].replace("(0)", "(1)")),
+        "summary_app": lambda: summary.update(performed_via_github_app=None),
+        "head_change": lambda: pr["head"].update(sha="b" * 40),
+        "base_change": lambda: pr["base"].update(ref="main"),
+        "status_partial": lambda: status.update(total_count=1),
+        "status_pending": lambda: status.update(total_count=1, statuses=[{"id": 19, "context": "ci", "state": "pending"}]),
+        "status_failure": lambda: status.update(total_count=1, state="failure", statuses=[{"id": 19, "context": "ci", "state": "failure"}]),
+        "status_stale": lambda: status.update(sha="b" * 40),
+        "missing_head": lambda: (review.pop("head_sha"), review.update(sha=head)),
+    }
+    changes[mutation]()
+    result = acceptance.collect_acceptance(_URL, _URL)
+    assert not result["ok"]
+    if mutation in {"wrong_app", "summary", "partial"}:
+        assert result["policy"] == "personal-plan-review"
+        assert "evidence" in result["detail"] and "no verified alternative" not in result["detail"]
+
+
+@pytest.mark.parametrize("conclusion", ["success", "neutral", "skipped", "failure", None])
+@pytest.mark.parametrize("extra", [True, False])
+def test_plan_requires_every_check_to_succeed(private_pr, conclusion, extra):
+    page = private_pr[f"commits/{'a' * 40}/check-runs"][0]
+    if extra:
+        page["check_runs"].append({**page["check_runs"][0], "id": 43, "name": "ci"})
+        page["total_count"] += 1
+    page["check_runs"][-1].update(conclusion=conclusion, status="completed" if conclusion else "in_progress")
+    result = acceptance.collect_acceptance(_URL, _URL)
+    assert result["ok"] is (conclusion == "success")
