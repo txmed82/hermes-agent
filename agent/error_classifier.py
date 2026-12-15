@@ -96,6 +96,8 @@ class ClassifiedError:
     should_compress: bool = False
     should_rotate_credential: bool = False
     should_fallback: bool = False
+    # Only the provider profile can attest an account allowance, never a text match or global hook.
+    ultra_allowance: bool = False
 
     @property
     def is_auth(self) -> bool:
@@ -1239,7 +1241,20 @@ def classify_api_error(
         if host:
             message = f"{message} (endpoint: {host})"
     base = {"status_code": status_code, "provider": provider, "model": model, "message": message}
-    return ClassifiedError(**{**base, **verdict})
+    allowance = (
+        stage is _profile_verdict and c.provider_slug == "google-ai-ultra" and status_code == 429
+        and getattr(error, "code", None) == "google_allowance_limit"
+        and verdict["reason"] is _R.rate_limit and verdict.get("retryable") is False
+        and (verdict.get("error_context") or {}).get("google_error_kind") == "allowance_limit"
+        and verdict["error_context"].get("pool") == "google-ai-ultra-monthly"
+    )
+    if allowance:
+        # Only the profile knows whether Retry-After denotes an allowance reset or mere backoff.
+        ctx = verdict["error_context"]
+        delay = ctx.get("reset_after_s")
+        reset = time.time() + delay if type(delay) in (int, float) and 0 < delay <= 366 * 86400 else None
+        verdict = {**verdict, "error_context": {**ctx, "reset_at": reset}}
+    return ClassifiedError(**{**base, **verdict, "ultra_allowance": allowance})
 
 
 def _shape_context(c: _Ctx, verdict: Verdict, *, hooked: bool) -> dict[str, Any]:

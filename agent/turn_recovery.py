@@ -875,7 +875,11 @@ def _stamp_limit_reset(result: dict[str, Any], agent: Any, api_error: Exception,
     same sentence appended to the chat text every plain surface (CLI/TUI/gateway) renders (#98852)."""
     if classified.reason not in _LIMIT_REASONS:
         return
-    resets_at = limit_reset_epoch(agent, api_error)
+    if getattr(classified, "ultra_allowance", False) is True:
+        result["monthly_allowance_exhausted"] = True
+        resets_at = classified.error_context.get("reset_at")
+    else:
+        resets_at = limit_reset_epoch(agent, api_error)
     if resets_at is None:
         return
     result["failure_resets_at"] = resets_at
