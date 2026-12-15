@@ -72,6 +72,8 @@ def classify(entry: dict[str, Any], stop_cause: Optional[str]) -> tuple[str, Opt
     if isinstance(resets_at, (int, float)) and not isinstance(resets_at, bool) and reason in (
             "billing", "rate_limit", "upstream_rate_limit"):
         return "resumable", AUTO_AT, float(resets_at)
+    if reason == "rate_limit" and entry.get("monthly_allowance_exhausted") is True:
+        return "resumable", ON_FIX, None
     mode, delay = _MODE_BY_REASON.get(reason, (ON_FIX, None))
     return "resumable", mode, (time.time() + delay if delay else None)
 

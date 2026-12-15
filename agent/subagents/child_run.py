@@ -718,6 +718,8 @@ def _build_result_entry(
         _failure_reason = result.get("failure_reason")
         if isinstance(_failure_reason, str) and _failure_reason:
             entry["failure_reason"] = _failure_reason
+            if result.get("monthly_allowance_exhausted") is True:
+                entry["monthly_allowance_exhausted"] = True
         # When the limit resets (and the plan window it hit): what a resume is scheduled from.
         _resets_at = result.get("failure_resets_at")
         if isinstance(_resets_at, (int, float)) and not isinstance(_resets_at, bool):

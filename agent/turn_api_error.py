@@ -130,6 +130,8 @@ def handle_api_error(
         base_url=str(getattr(agent, "base_url", "") or ""),
         api_key=getattr(agent, "api_key", None),
     )
+    if getattr(classified, "ultra_allowance", False) is True:
+        error_context = {**(error_context or {}), "reset_at": classified.error_context.get("reset_at")}
     logger.debug(
         "Error classified: reason=%s status=%s retryable=%s compress=%s rotate=%s fallback=%s",
         classified.reason.value, classified.status_code,
@@ -269,6 +271,29 @@ class UnrecoveredErrorVerdict:
     result: Optional[dict[str, Any]] = None
 
 
+def _declared_allowance_backup(agent: Any, classified: Any) -> bool:
+    """An explicit default-worker chain is not implicit provider failover.
+
+    Keep the profile's stop for the main model, inherited chains, task pins, internal
+    callers and same-account alternatives. Never override an independent plugin veto.
+    """
+    if getattr(classified, "ultra_allowance", False) is not True:
+        return False
+    resume = getattr(agent, "_delegate_resume", None)
+    route = resume.get("route") if isinstance(resume, dict) else None
+    if not route or route.backend != "default" or route.request != {} or route.profile_home is not None:
+        return False
+    declared = route.routing_cfg.get("fallback_providers")
+    return bool(
+        route.routing_cfg.get("provider") == agent.provider == agent.requested_provider
+        and isinstance(declared, list) and declared and agent._fallback_index == 0
+        and agent._fallback_chain == declared
+        and all(isinstance(entry, dict) and isinstance(entry.get("provider"), str)
+                and entry["provider"].strip().lower() not in ("", "auto", agent.provider.lower())
+                for entry in declared)
+    )
+
+
 def settle_unrecovered_error(
     agent: Any, *, api_error: Any, classified: Any, _retry: Any, status_code: Any, error_msg: Any,
     is_context_length_error: Any, is_rate_limited: Any, _is_zai_coding_overload: Any,
@@ -350,11 +375,12 @@ def settle_unrecovered_error(
         # model's own malformed tool-call JSON, #12770; MoA preset/adapter faults, #55933): skip
         # the cascade. An UNCLASSIFIED local ValueError/TypeError keeps its historical fallback;
         # a recognised verdict that opts out wins even when the exception is a ValueError subclass.
-        # A provider error-classifier hook that declined fallback vetoes every eager reason below.
+        # Only an explicitly authorized worker backup may supersede the Ultra plan stop.
         _unclassified_local = is_local_validation_error and classified.reason == FailoverReason.unknown
-        if not _hook_declines_fallback and (
+        declared_backup = _declared_allowance_backup(agent, classified)
+        if declared_backup or (not _hook_declines_fallback and (
             classified.should_fallback or _unclassified_local or shrink_spent or reasoning_spent
-        ):
+        )):
             # Announce the fallback only when a chain exists, else "trying fallback..." lies
             # before a silent abort.
             if agent._has_pending_fallback():
