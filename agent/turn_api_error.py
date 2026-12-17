@@ -297,7 +297,7 @@ def _bench_quota_stopped_credential(agent: Any, classified: Any, reset_at: Any) 
         if not credential_pool_matches_provider(pool, str(getattr(agent, "provider", "") or ""),
                                                 base_url=getattr(agent, "base_url", None)):
             return
-        until = reset_at if isinstance(reset_at, (int, float)) and reset_at > time.time() else None
+        until = _named_reset(classified, reset_at)
         api_key_hint, credential_id = _failed_credential_identity(agent, pool)
         pool.mark_exhausted_and_rotate(
             status_code=classified.status_code or 429,
@@ -312,6 +312,25 @@ def _bench_quota_stopped_credential(agent: Any, classified: Any, reset_at: Any) 
 
 # A quota stop with no provider reset (Ultra's monthly allowance usually names none) is re-probed hourly.
 QUOTA_STOP_UNKNOWN_RESET_BENCH_S = 3600
+
+
+def _named_reset(classified: Any, reset_at: Any) -> Optional[float]:
+    """The future reset the stop names: the verdict's ``reset_at``, else its ``reset_after_s`` (a positive delay
+    of at most a year, as ``classify_api_error`` bounds the Ultra allowance), else the loop's ``reset_at``."""
+    ctx = getattr(classified, "error_context", None)
+    ctx = ctx if isinstance(ctx, dict) else {}
+    now = time.time()
+
+    def _number(value: Any) -> Optional[float]:
+        return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+    delay = _number(ctx.get("reset_after_s"))
+    for candidate in (_number(ctx.get("reset_at")),
+                      now + delay if delay is not None and 0 < delay <= 366 * 86400 else None,
+                      _number(reset_at)):
+        if candidate is not None and candidate > now:
+            return candidate
+    return None
 
 
 def settle_unrecovered_error(

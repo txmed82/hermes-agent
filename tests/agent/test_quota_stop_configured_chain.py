@@ -109,6 +109,16 @@ def test_plan_billing_wall_advances_too():
     assert calls[-1] == ("deepseek", "deepseek-flash") and result["final_response"] == "chain-ok"
 
 
+@pytest.mark.parametrize("named", ["reset_at", "reset_after_s"])
+def test_non_ultra_profile_stop_benches_until_its_own_named_reset(named):
+    pool = _pool()
+    before = time.time()
+    context = {"reset_at": time.time() + 900} if named == "reset_at" else {"reset_after_s": 900}
+    _run(_agent([BACKUP]), {**_allowance_verdict(reason="billing"), "error_context": context}, pool=pool)
+    reset_at = pool.mark_exhausted_and_rotate.call_args.kwargs["error_context"]["reset_at"]
+    assert before + 900 <= reset_at <= time.time() + 900
+
+
 def test_without_a_chain_the_turn_fails_with_the_allowance_error():
     calls, result = _run(_agent(None), _allowance_verdict())
     assert calls == [(ULTRA, "gemini-4-neon")]
