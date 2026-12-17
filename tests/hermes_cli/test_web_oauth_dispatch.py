@@ -633,8 +633,8 @@ def test_external_oauth_disconnect_rejected_before_auth_mutation(monkeypatch):
 
 
 def test_env_sourced_oauth_status_is_not_disconnectable(monkeypatch):
-    """An env/.env-backed Anthropic API key is removed from Keys, not OAuth Accounts."""
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-anthropic-key")
+    """An env/.env-backed Anthropic token is removed from Keys, not OAuth Accounts."""
+    monkeypatch.setenv("ANTHROPIC_TOKEN", "test-anthropic-key")
 
     resp = client.get("/api/providers/oauth", headers=HEADERS)
     assert resp.status_code == 200, resp.text

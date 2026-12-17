@@ -52,7 +52,7 @@ def test_generic_429_benches_only_the_rate_limited_model(pool, monkeypatch):
     # which reads the store fresh) sees the same per-model verdict.
     fresh = load_pool("anthropic")
     assert fresh.select(model=MODEL_A) is None and fresh.select(model=MODEL_B) is not None
-    monkeypatch.setenv("ANTHROPIC_API_KEY", KEY)
+    monkeypatch.setenv("ANTHROPIC_TOKEN", KEY)
     assert resolve_anthropic_token(model=MODEL_A) is None
     assert resolve_anthropic_token(model=MODEL_B) == KEY
     assert resolve_anthropic_token() == KEY  # model-less diagnostics keep the key

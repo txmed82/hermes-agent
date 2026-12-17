@@ -339,6 +339,7 @@ class Switch:
     host: str              # host this turn must land on, with its own key only
     ok: bool = True        # False: the turn is expected to fail (e.g. exhausted pool)
     keyless: bool = False  # the host may also see NO credential (withholding a key is not a leak)
+    refused: bool = False  # the switch itself is refused, so no turn runs and nothing leaves
 
 
 def _titled(gw: TuiGateway, sid: str, title: str) -> Callable[[dict[str, Any]], bool]:
@@ -374,7 +375,9 @@ def test_tui_gateway_model_switch_routing(tmp_path: Path, request: pytest.Fixtur
             Switch("model-alias --provider named-host", "named"),
             # PM keeps runtime extras out of the test env; without the SDK the switch is refused
             # before any request leaves, so there is no egress to route.
-            *([Switch("builtin-label-lan", "alias", ok=False, keyless=True)]
+            # Claude is OAuth only on this install: ANTHROPIC_API_KEY is never a credential, so with no
+            # login this switch is refused outright and no key can reach the foreign host.
+            *([Switch("builtin-label-lan", "alias", ok=False, keyless=True, refused=True)]
               if importlib.util.find_spec("anthropic") is not None else []),
             Switch("model-legacy --provider custom:legacy-host", "legacy"),
             Switch("model-pool --provider pool-host", "pool", ok=False),
@@ -384,6 +387,10 @@ def test_tui_gateway_model_switch_routing(tmp_path: Path, request: pytest.Fixtur
             marks = fleet.marks()
             if leg.value:
                 reply = gw.call("config.set", {"session_id": sid, "key": "model", "value": leg.value})
+                if leg.refused:
+                    assert "error" in reply and "OAuth only" in str(reply["error"]), f"leg {i}: {reply}"
+                    assert not any(fleet.since(marks).values()), f"leg {i} refused switch sent traffic: {describe(fleet.since(marks))}"
+                    continue
                 assert "result" in reply, f"leg {i} switch {leg.value!r} refused: {reply}"
             pool_state["fail"] = leg.host == "pool" and not leg.ok
             done = gw.turn(sid, f"turn {i}")

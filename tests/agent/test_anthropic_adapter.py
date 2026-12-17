@@ -206,9 +206,6 @@ class TestIsClaudeCodeTokenValid:
 
 
 class TestResolveAnthropicToken:
-    def _assert_not_called(*_args, **_kwargs):
-        raise AssertionError("should not be called when API key is present")
-
     def test_prefers_oauth_token_over_api_key(self, monkeypatch, tmp_path):
         monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-api03-mykey")
         monkeypatch.setenv("ANTHROPIC_TOKEN", "sk-ant-oat01-mytoken")
@@ -225,17 +222,17 @@ class TestResolveAnthropicToken:
 
         assert resolve_anthropic_token() is None
 
-    def test_falls_back_to_api_key_when_no_oauth_sources_exist(self, monkeypatch, tmp_path):
-        monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant...ykey")
+    def test_no_api_key_fallback_when_no_oauth_sources_exist(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-api03-ignored")
         monkeypatch.delenv("ANTHROPIC_TOKEN", raising=False)
         monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
         monkeypatch.setattr("agent.anthropic_credentials.Path.home", lambda: tmp_path)
-        assert resolve_anthropic_token() == "sk-ant...ykey"
+        assert resolve_anthropic_token() is None
 
-    def test_api_key_wins_over_auto_discovered_claude_code_credentials(
+    def test_api_key_does_not_shadow_auto_discovered_claude_code_credentials(
         self, monkeypatch, tmp_path
     ):
-        monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant...ykey")
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-api03-ignored")
         monkeypatch.delenv("ANTHROPIC_TOKEN", raising=False)
         monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
         cred_file = tmp_path / ".claude" / ".credentials.json"
@@ -249,18 +246,18 @@ class TestResolveAnthropicToken:
         }))
         monkeypatch.setattr("agent.anthropic_credentials.Path.home", lambda: tmp_path)
 
-        assert resolve_anthropic_token() == "sk-ant...ykey"
+        assert resolve_anthropic_token() == "cc-auto-token"
 
-    def test_api_key_path_does_not_read_auto_discovered_credentials(self, monkeypatch):
-        monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant...ykey")
+    def test_api_key_is_never_a_credential(self, monkeypatch, tmp_path):
+        """OAuth only: an ANTHROPIC_API_KEY in the environment is not looked at, so with no
+        login the resolver returns nothing instead of steering the turn to an API-key route."""
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-api03-ignored")
         monkeypatch.delenv("ANTHROPIC_TOKEN", raising=False)
         monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
-        monkeypatch.setattr(
-            "agent.anthropic_credentials.read_claude_code_credentials",
-            self._assert_not_called,
-        )
+        monkeypatch.setattr("agent.anthropic_credentials.Path.home", lambda: tmp_path)
+        monkeypatch.setattr("agent.anthropic_credentials.read_claude_code_credentials", lambda: None)
 
-        assert resolve_anthropic_token() == "sk-ant...ykey"
+        assert resolve_anthropic_token() is None
 
     def test_falls_back_to_claude_code_credentials(self, monkeypatch, tmp_path):
         monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
@@ -298,41 +295,41 @@ class TestResolveAnthropicToken:
 
         assert resolve_anthropic_token() == "pool-oauth-token"
 
-    def test_api_key_wins_over_anthropic_credential_pool_oauth(self, monkeypatch, tmp_path):
-        monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant...ykey")
+    def test_api_key_does_not_skip_the_credential_pool(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-api03-ignored")
         monkeypatch.delenv("ANTHROPIC_TOKEN", raising=False)
         monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
         monkeypatch.setattr("agent.anthropic_credentials.Path.home", lambda: tmp_path)
-        monkeypatch.setattr(
-            "agent.anthropic_credentials.read_claude_code_credentials",
-            self._assert_not_called,
-        )
-        monkeypatch.setattr(
-            "agent.credential_pool.load_pool",
-            self._assert_not_called,
-        )
+        monkeypatch.setattr("agent.anthropic_credentials.read_claude_code_credentials", lambda: None)
+        consulted = []
 
-        assert resolve_anthropic_token() == "sk-ant...ykey"
+        def _load_pool(provider):
+            consulted.append(provider)
+            return SimpleNamespace(_available_entries=lambda **_kwargs: ([], []))
+
+        monkeypatch.setattr("agent.credential_pool.load_pool", _load_pool)
+
+        assert resolve_anthropic_token() is None
+        assert consulted == ["anthropic"]
 
     def test_pool_entry_with_null_access_token_does_not_crash(self, monkeypatch, tmp_path):
         """A persisted OAuth entry with access_token=None must not crash the
-        resolver (None.strip() would escape the helper's try/excepts and take
-        down the whole resolver incl. the ANTHROPIC_API_KEY fallback). It should
-        be skipped and the api-key fallback (source #3) should win."""
-        monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant...ykey")
+        resolver (None.strip() would escape the helper's try/excepts). It is
+        skipped, and with no other login the resolver returns None; it never
+        falls back to ANTHROPIC_API_KEY."""
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-api03-ignored")
         monkeypatch.delenv("ANTHROPIC_TOKEN", raising=False)
         monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
         monkeypatch.setattr("agent.anthropic_credentials.Path.home", lambda: tmp_path)
         monkeypatch.setattr("agent.anthropic_credentials.read_claude_code_credentials", lambda: None)
 
-        broken_entry = SimpleNamespace(auth_type="oauth", access_token=None)
+        broken_entry = SimpleNamespace(auth_type="oauth", access_token=None, source="hermes_pkce")
         pool = SimpleNamespace(
             _available_entries=lambda **_kwargs: ([broken_entry], []),
         )
         monkeypatch.setattr("agent.credential_pool.load_pool", lambda provider: pool)
 
-        # Must fall through to source #3 (ANTHROPIC_API_KEY), not raise.
-        assert resolve_anthropic_token() == "sk-ant...ykey"
+        assert resolve_anthropic_token() is None
 
     def test_pool_api_key_only_entry_is_not_returned_as_token(self, monkeypatch, tmp_path):
         """resolve_anthropic_token() returns an OAuth bearer token; a pool entry

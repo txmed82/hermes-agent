@@ -2391,13 +2391,8 @@ def _seed_anthropic_singletons(seed: _Seeder) -> None:
     def _env_val(key: str) -> str:
         return (_env_file.get(key) or _get_secret(key, "") or "").strip()
 
-    anthropic_oauth_env = _env_val("ANTHROPIC_TOKEN") or _env_val("CLAUDE_CODE_OAUTH_TOKEN")
-    if _env_val("ANTHROPIC_API_KEY") and not anthropic_oauth_env:
-        # Prune stale autodiscovered OAuth entries from a previous OAuth
-        # session so a transient 401 cannot revive them.
-        seed.changed |= _retain_sources_not_in(seed.entries, {"hermes_pkce", "claude_code"})
-        return
-
+    # OAuth only on this install. A stray ANTHROPIC_API_KEY must not prune the
+    # Claude login or become the credential we try.
     from agent.anthropic_credentials import (
         read_claude_code_credentials,
         read_hermes_oauth_credentials,
@@ -2710,7 +2705,7 @@ def _seed_from_env(provider: str, entries: list[PooledCredential]) -> tuple[bool
 
     env_vars = list(pconfig.api_key_env_vars)
     if provider == "anthropic":
-        env_vars = ["ANTHROPIC_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"]
+        env_vars = ["ANTHROPIC_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"]
     env_vars = _env_key_var_candidates(env_vars, entries)
 
     resolve_base_url = _ENV_BASE_URL_RESOLVERS.get(provider)

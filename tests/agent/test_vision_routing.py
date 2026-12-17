@@ -209,7 +209,7 @@ model:
   provider: anthropic
   default: claude-sonnet-4-6
 """)
-        monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test")
+        monkeypatch.setenv("ANTHROPIC_TOKEN", "sk-ant-test")
         _seed_models_dev(monkeypatch, {"anthropic": {"id": "anthropic", "models": {"claude-sonnet-4-6": {
             "id": "claude-sonnet-4-6", "attachment": True,
             "modalities": {"input": ["text", "image", "pdf"], "output": ["text"]},

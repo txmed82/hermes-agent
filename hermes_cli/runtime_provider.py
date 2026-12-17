@@ -355,8 +355,12 @@ def _maybe_apply_codex_app_server_runtime(*, provider: str, api_mode: str, model
 # ── base_url / credential helpers ──────────────────────────────────────────────────────────
 
 _ANTHROPIC_DEFAULT_BASE_URL = "https://api.anthropic.com"
-_NO_ANTHROPIC_CREDENTIALS_MSG = ("No Anthropic credentials found. Run 'hermes auth add anthropic' to sign in, "
-                                 "or set ANTHROPIC_TOKEN / ANTHROPIC_API_KEY.")
+# This install is Claude OAuth only. Never tell the user to set an API key, and never
+# resolve anthropic through ANTHROPIC_API_KEY (Colin, 2026-12-16).
+_NO_ANTHROPIC_CREDENTIALS_MSG = (
+    "Claude login isn't usable. This install uses OAuth only, not an API key. "
+    "Run 'hermes auth add anthropic' to sign in again."
+)
 
 
 def _runtime(provider: str, api_mode: str, base_url: Any, api_key: Any, **extra: Any) -> dict[str, Any]:
@@ -449,9 +453,9 @@ def _anthropic_model_refusal(token: str, model: str) -> str:
     except Exception:
         logger.debug("Failed to read the Anthropic cooldown for %s", model, exc_info=True)
     if reset is not None:
-        return (f"The Anthropic credential in use is rate-limited for every Claude model (a credential-wide "
-                f"429) until {format_local_reset(reset)}. Wait for the reset, use a different Anthropic "
-                "key or login, or switch provider with `hermes model`.")
+        return (f"The Claude login in use is rate-limited for every Claude model until {format_local_reset(reset)}. "
+                "Wait for the reset, sign in again with `hermes auth add anthropic`, or the backup provider will take the turn. "
+                "This install does not use an Anthropic API key.")
     return (f"Anthropic credentials are rate-limited for {model}; "
             "other Claude models remain available (see `hermes auth list`).")
 

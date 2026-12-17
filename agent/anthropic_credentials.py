@@ -711,9 +711,8 @@ def resolve_anthropic_token(*, model: Optional[str] = None) -> Optional[str]:
         return _available_anthropic_token(
             _prefer_refreshable_claude_code_token(token, _read_creds()) or token, model,
         )
-    api_key = _first_env("ANTHROPIC_API_KEY")  # an explicit API key must not be shadowed by discovered OAuth creds
-    if api_key:
-        return _available_anthropic_token(api_key, model)
+    # OAuth only. Do not read ANTHROPIC_API_KEY: a missing key used to surface as
+    # "set ANTHROPIC_API_KEY" and send the turn down a route this install does not have.
     # The pool's claude_code row mirrors the same externally owned refresh grant.
     return _available_anthropic_token(
         _resolve_anthropic_pool_token(skip_borrowed=True) or _resolve_claude_code_token_from_credentials(_read_creds()),

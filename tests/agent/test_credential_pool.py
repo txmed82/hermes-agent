@@ -1074,18 +1074,9 @@ def test_nous_runtime_api_key_rejects_opaque_agent_key():
 
 
 
-def test_load_pool_api_key_path_skips_oauth_autodiscovery(tmp_path, monkeypatch):
-    """API-key auth path: autodiscovered OAuth creds must NOT be seeded.
-
-    When the user picks "Anthropic API key" at `hermes setup`,
-    `save_anthropic_api_key()` writes ANTHROPIC_API_KEY and zeros
-    ANTHROPIC_TOKEN.  That env-var pattern is the explicit signal that the
-    user opted into the API-key path and explicitly OUT of the OAuth
-    masquerade (Claude Code identity injection + `mcp_` tool-name rewrite
-    + claude-cli user-agent).  Autodiscovered Claude Code / Hermes PKCE
-    tokens from other tools' credential files must NOT be silently mixed
-    into the anthropic pool — otherwise rotation on a 401/429 could flip
-    the session onto OAuth credentials mid-conversation.
+def test_load_pool_api_key_in_env_keeps_oauth_autodiscovery(tmp_path, monkeypatch):
+    """OAuth only: an ANTHROPIC_API_KEY in the environment no longer switches the pool
+    to an API-key path. The Claude logins are still discovered and the key is not seeded.
     """
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes"))
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-api03-explicit-user-key")
@@ -1121,21 +1112,14 @@ def test_load_pool_api_key_path_skips_oauth_autodiscovery(tmp_path, monkeypatch)
     pool = load_pool("anthropic")
     sources = {entry.source for entry in pool.entries()}
 
-    # Only the explicit API-key entry should be in the pool.
-    assert sources == {"env:ANTHROPIC_API_KEY"}, f"got {sources}"
-    # And we should not have even called the autodiscovery readers.
-    assert pkce_called["n"] == 0
-    assert cc_called["n"] == 0
+    assert sources == {"hermes_pkce", "claude_code"}, f"got {sources}"
+    assert pkce_called["n"] >= 1
+    assert cc_called["n"] >= 1
 
 
-def test_load_pool_api_key_path_prunes_stale_oauth_entries(tmp_path, monkeypatch):
-    """Switching OAuth -> API key must prune stale OAuth entries from auth.json.
-
-    Without this, a user who logs into OAuth (seeding `claude_code` or
-    `hermes_pkce` into auth.json) and later switches to the API key at
-    `hermes setup` would still have those OAuth entries dormant on disk.
-    Pool rotation on a transient 401 could revive them and flip the
-    session onto the OAuth masquerade.
+def test_load_pool_api_key_in_env_does_not_prune_oauth_entries(tmp_path, monkeypatch):
+    """OAuth only: an ANTHROPIC_API_KEY in the environment must not prune the Claude
+    login from auth.json, and it is not seeded as a credential either.
     """
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes"))
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-api03-explicit-user-key")
@@ -1168,16 +1152,18 @@ def test_load_pool_api_key_path_prunes_stale_oauth_entries(tmp_path, monkeypatch
     )
     monkeypatch.setattr("hermes_cli.auth.is_provider_explicitly_configured", lambda pid: True)
     monkeypatch.setattr("agent.anthropic_credentials.read_hermes_oauth_credentials", lambda: None)
-    monkeypatch.setattr("agent.anthropic_credentials.read_claude_code_credentials", lambda: None)
+    monkeypatch.setattr("agent.anthropic_credentials.read_claude_code_credentials", lambda: {
+        "accessToken": "sk-ant-oat01-stale-claude-code", "refreshToken": "stale-refresh",
+        "expiresAt": int(time.time() * 1000) + 3_600_000,
+    })
 
     from agent.credential_pool import load_pool
 
     pool = load_pool("anthropic")
     sources = {entry.source for entry in pool.entries()}
 
-    # Stale claude_code entry must be gone, API key must be present.
-    assert "claude_code" not in sources
-    assert "env:ANTHROPIC_API_KEY" in sources
+    assert "claude_code" in sources
+    assert "env:ANTHROPIC_API_KEY" not in sources
 
 
 def test_load_pool_oauth_path_still_autodiscovers(tmp_path, monkeypatch):

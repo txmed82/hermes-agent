@@ -156,7 +156,7 @@ def test_account_window_reset_beats_a_shorter_retry_after():
 
 
 def test_spent_window_holds_env_tokens_and_is_reported_as_a_cooldown(tmp_path, monkeypatch):
-    """An ``ANTHROPIC_API_KEY`` token skips pool selection: the bench must still hold it for every model,
+    """An ``ANTHROPIC_TOKEN`` env token skips pool selection: the bench must still hold it for every model,
     and a fully benched pool is a cooldown, not "No Anthropic credentials found"."""
     from agent.agent_runtime_helpers import extract_api_error_context
     from agent.anthropic_credentials import resolve_anthropic_token
@@ -165,7 +165,7 @@ def test_spent_window_holds_env_tokens_and_is_reported_as_a_cooldown(tmp_path, m
     from hermes_cli.runtime_provider import _anthropic_token_or_raise
 
     _isolated_home(tmp_path, monkeypatch)
-    monkeypatch.setenv("ANTHROPIC_API_KEY", SPENT)
+    monkeypatch.setenv("ANTHROPIC_TOKEN", SPENT)
     # Control: a 401 bench does not hold an env token; the user's own key is left to fail visibly.
     load_pool("anthropic").mark_exhausted_and_rotate(status_code=401, api_key_hint=SPENT, model=FABLE)
     assert resolve_anthropic_token(model=OPUS) == SPENT
@@ -205,7 +205,7 @@ def _env_key_beside_a_401_row(tmp_path, monkeypatch):
     (root / "auth.json").write_text(json.dumps({"credential_pool": {"anthropic": [
         {"id": "spare", "label": "spare", "auth_type": "api_key", "priority": 0, "source": "manual",
          "access_token": SPARE}]}}))
-    monkeypatch.setenv("ANTHROPIC_API_KEY", SPENT)
+    monkeypatch.setenv("ANTHROPIC_TOKEN", SPENT)
     load_pool("anthropic").mark_exhausted_and_rotate(status_code=401, api_key_hint=SPARE, model=OPUS)
 
 
@@ -251,7 +251,7 @@ def test_auxiliary_client_skips_an_env_token_benched_for_the_requested_model(tmp
     from agent.auxiliary_client import _try_anthropic
 
     _isolated_home(tmp_path, monkeypatch)
-    monkeypatch.setenv("ANTHROPIC_API_KEY", SPENT)
+    monkeypatch.setenv("ANTHROPIC_TOKEN", SPENT)
     _bench(SPENT, "seven_day_opus", 63)
     assert _try_anthropic(requested_model=FABLE)[0] is not None
     assert _try_anthropic(requested_model=f"anthropic/{OPUS}") == (None, None)
@@ -263,7 +263,7 @@ def test_auxiliary_client_without_a_requested_model_is_not_gated_on_the_default_
     import agent.auxiliary_client as aux
 
     _isolated_home(tmp_path, monkeypatch)
-    monkeypatch.setenv("ANTHROPIC_API_KEY", SPENT)
+    monkeypatch.setenv("ANTHROPIC_TOKEN", SPENT)
     _bench(SPENT, "seven_day_opus", 63, model=aux._get_aux_model_for_provider("anthropic") or "claude-haiku-4-5-20251001")
     assert aux._try_anthropic()[0] is not None
 
