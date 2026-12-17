@@ -260,7 +260,7 @@ def test_anthropic_401_on_a_sign_in_gets_relogin_copy_not_api_key_copy(token, si
         assert surface["auth_kind"] == "oauth" and "api_key_env" not in surface
     else:
         assert "rejected your API key" in text
-        assert surface["auth_kind"] == "api_key" and surface["api_key_env"] == "ANTHROPIC_API_KEY"
+        assert surface["auth_kind"] == "api_key" and surface["api_key_env"] == "ANTHROPIC_TOKEN"
 
 
 def test_relogin_hint_follows_the_turn_agents_credential_only_for_its_own_provider(monkeypatch, tmp_path):

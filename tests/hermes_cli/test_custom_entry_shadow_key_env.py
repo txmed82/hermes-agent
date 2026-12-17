@@ -21,7 +21,7 @@ MANUAL_KEY = "manual-pool-key-0123456789"
 # one that is not.
 SHADOWED_BUILTINS = [
     ("deepseek", "DEEPSEEK_API_KEY"),
-    ("anthropic", "ANTHROPIC_API_KEY"),
+    ("anthropic", "ANTHROPIC_TOKEN"),
 ]
 
 

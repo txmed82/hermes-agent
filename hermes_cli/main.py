@@ -963,7 +963,6 @@ def _has_any_provider_configured(*, strict_profile_scope: bool = False) -> bool:
     provider_env_vars = {
         "OPENROUTER_API_KEY",
         "OPENAI_API_KEY",
-        "ANTHROPIC_API_KEY",
         "ANTHROPIC_TOKEN",
         "OPENAI_BASE_URL",
     }

@@ -373,11 +373,11 @@ def test_picker_hints_api_key_warning_format():
         payload = build_models_payload(
             ctx, include_unconfigured=True, picker_hints=True,
         )
-    # anthropic uses api_key + ANTHROPIC_API_KEY.
+    # anthropic uses api_key + ANTHROPIC_TOKEN (OAuth only: no ANTHROPIC_API_KEY).
     anthropic = next(
         r for r in payload["providers"] if r["slug"] == "anthropic"
     )
-    assert "ANTHROPIC_API_KEY" in anthropic["warning"]
+    assert "ANTHROPIC_TOKEN" in anthropic["warning"]
 
 
 # ─── canonical_order ───────────────────────────────────────────────────

@@ -207,8 +207,9 @@ _REGISTRY_ROWS: tuple[Any, ...] = (
     # this tuple because the tuple doubles as the credential-DISCOVERY list
     # (agent/credential_pool.py builds its env scan from it); the adapter routes it down the OAuth
     # path by prefix. Only ANTHROPIC_API_KEY and ANTHROPIC_TOKEN are usable as literal API keys.
+    # OAuth only on this install. ANTHROPIC_API_KEY is not a credential we look for.
     ("anthropic", "Anthropic", "https://api.anthropic.com",
-     ("ANTHROPIC_API_KEY", "ANTHROPIC_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"), "ANTHROPIC_BASE_URL"),
+     ("ANTHROPIC_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"), "ANTHROPIC_BASE_URL"),
     ("alibaba", "Qwen Cloud", "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
      ("DASHSCOPE_API_KEY",), "DASHSCOPE_BASE_URL"),
     ("alibaba-coding-plan", "Alibaba Cloud (Coding Plan)", "https://coding-intl.dashscope.aliyuncs.com/v1",
@@ -1311,6 +1312,8 @@ def _pool_entry_is_explicit(entry: Any) -> bool:
         # count it when the referenced var still resolves to a usable secret NOW.
         # See #55790.
         env_var = entry.get("source", "").split(":", 1)[1].strip()
+        if env_var.upper() == "ANTHROPIC_API_KEY":  # OAuth only: never an Anthropic credential
+            return False
         return bool(env_var and _env_secret(env_var))
     return bool(source) and (source in _EXPLICIT_POOL_SOURCES or source.startswith("manual:"))
 

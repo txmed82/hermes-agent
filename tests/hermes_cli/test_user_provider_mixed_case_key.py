@@ -221,7 +221,7 @@ def test_dashboard_main_pick_of_builtin_named_key_runs_where_it_validated(key, m
 
 @pytest.mark.parametrize(("key", "env", "host"), [
     ("deepseek", "DEEPSEEK_API_KEY", "api.deepseek.com"),
-    ("anthropic", "ANTHROPIC_API_KEY", "api.anthropic.com"),
+    ("anthropic", "ANTHROPIC_TOKEN", "api.anthropic.com"),
     ("lmstudio", "LM_API_KEY", "127.0.0.1:1234"),
 ])
 def test_typed_model_on_a_tuning_only_builtin_block_keeps_the_builtin(key, env, host, monkeypatch):

@@ -157,8 +157,8 @@ class TestAuthResolvesFromDotEnv:
         identical os.environ-first rotation bug that the api-key resolution
         path did, just for Anthropic.
         """
-        _write_env_file(isolated_hermes_home, ANTHROPIC_API_KEY="dotenv-fresh-anthropic")
-        monkeypatch.setenv("ANTHROPIC_API_KEY", "stale-shell-anthropic")
+        _write_env_file(isolated_hermes_home, ANTHROPIC_TOKEN="dotenv-fresh-anthropic")
+        monkeypatch.setenv("ANTHROPIC_TOKEN", "stale-shell-anthropic")
 
         from hermes_cli.auth import get_anthropic_key
         assert get_anthropic_key() == "dotenv-fresh-anthropic"
@@ -267,18 +267,26 @@ class TestAnthropicEnvAuthTypeClassification:
         assert entry.auth_type == AUTH_TYPE_OAUTH
 
     def test_admin_key_classified_as_api_key(self, isolated_hermes_home):
-        """sk-ant-admin- key from ANTHROPIC_API_KEY → AUTH_TYPE_API_KEY, not OAuth.
+        """sk-ant-admin- key from ANTHROPIC_TOKEN → AUTH_TYPE_API_KEY, not OAuth.
 
         This is the bug the fix targets: previously this was tagged OAuth.
         """
         from agent.credential_pool import AUTH_TYPE_API_KEY
-        _write_env_file(isolated_hermes_home, ANTHROPIC_API_KEY="sk-ant-admin-fake-12345")
-        entry = self._seed("ANTHROPIC_API_KEY", "sk-ant-admin-fake-12345")
+        _write_env_file(isolated_hermes_home, ANTHROPIC_TOKEN="sk-ant-admin-fake-12345")
+        entry = self._seed("ANTHROPIC_TOKEN", "sk-ant-admin-fake-12345")
         assert entry.auth_type == AUTH_TYPE_API_KEY
 
     def test_standard_api_key_classified_as_api_key(self, isolated_hermes_home):
         """sk-ant-api- key → AUTH_TYPE_API_KEY (unchanged behaviour)."""
         from agent.credential_pool import AUTH_TYPE_API_KEY
-        _write_env_file(isolated_hermes_home, ANTHROPIC_API_KEY="sk-ant-api-fake-12345")
-        entry = self._seed("ANTHROPIC_API_KEY", "sk-ant-api-fake-12345")
+        _write_env_file(isolated_hermes_home, ANTHROPIC_TOKEN="sk-ant-api-fake-12345")
+        entry = self._seed("ANTHROPIC_TOKEN", "sk-ant-api-fake-12345")
         assert entry.auth_type == AUTH_TYPE_API_KEY
+    def test_api_key_env_var_is_not_seeded(self, isolated_hermes_home):
+        """OAuth only: ANTHROPIC_API_KEY is not a credential this install looks for."""
+        from agent.credential_pool import _seed_from_env
+        _write_env_file(isolated_hermes_home, ANTHROPIC_API_KEY="sk-ant-api03-ignored-12345")
+        entries = []
+        _seed_from_env("anthropic", entries)
+        assert not [e for e in entries if getattr(e, "label", None) == "ANTHROPIC_API_KEY"]
+

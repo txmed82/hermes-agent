@@ -10,7 +10,7 @@ pool key spilled onto another provider".
 Harness: ``Fleet`` stands up one real loopback OpenAI-compatible host per provider identity
 (main, alias, named, legacy, fallback, pool, aux, deleg, profile, plus the ambient
 env-configured identities ``decoy`` = OPENAI_BASE_URL/OPENAI_API_KEY, ``cloud`` =
-OPENROUTER_BASE_URL/OPENROUTER_API_KEY and ``vendor`` = ANTHROPIC_API_KEY). Each accepts only its
+OPENROUTER_BASE_URL/OPENROUTER_API_KEY and ``vendor`` = ANTHROPIC_TOKEN). Each accepts only its
 own random key. A loopback CONNECT trap (HTTPS_PROXY) records any egress to a real inference API. EVERY scenario
 configures ALL identities (the full config a real user accumulates) and differs only in the
 selection, so a misroute always has somewhere to land and be caught. Hermes runs for real in a
@@ -89,7 +89,7 @@ def base_config(f: Fleet) -> tuple[dict[str, Any], dict[str, str]]:
         "OPENROUTER_API_KEY": f.key("cloud"),
         "OPENROUTER_BASE_URL": f.url("cloud"),
         # A built-in vendor key with no host of its own: it must never appear on ANY fleet host.
-        "ANTHROPIC_API_KEY": f.key("vendor"),
+        "ANTHROPIC_TOKEN": f.key("vendor"),
     }
     return config, env
 
@@ -354,7 +354,7 @@ def test_tui_gateway_model_switch_routing(tmp_path: Path, request: pytest.Fixtur
     trap = EgressTrap()
     home = tmp_path / "home"
     config, env = base_config(fleet)
-    # Built-in vendor label + foreign host, no key: ANTHROPIC_API_KEY must stay home (#28660).
+    # Built-in vendor label + foreign host, no key: the Anthropic token must stay home (#28660).
     config["model_aliases"]["builtin-label-lan"] = {
         "model": MODEL_ID, "provider": "anthropic", "base_url": fleet.url("alias")}  # id the host lists
     pool_state = {"fail": False}

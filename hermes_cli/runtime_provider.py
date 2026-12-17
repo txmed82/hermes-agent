@@ -355,8 +355,12 @@ def _maybe_apply_codex_app_server_runtime(*, provider: str, api_mode: str, model
 # ── base_url / credential helpers ──────────────────────────────────────────────────────────
 
 _ANTHROPIC_DEFAULT_BASE_URL = "https://api.anthropic.com"
-_NO_ANTHROPIC_CREDENTIALS_MSG = ("No Anthropic credentials found. Run 'hermes auth add anthropic' to sign in, "
-                                 "or set ANTHROPIC_TOKEN / ANTHROPIC_API_KEY.")
+# This install is Claude OAuth only. Never tell the user to set an API key, and never
+# resolve anthropic through ANTHROPIC_API_KEY (Colin, 2026-12-16).
+_NO_ANTHROPIC_CREDENTIALS_MSG = (
+    "Claude login isn't usable. This install uses OAuth only, not an API key. "
+    "Run 'hermes auth add anthropic' to sign in again."
+)
 
 
 def _runtime(provider: str, api_mode: str, base_url: Any, api_key: Any, **extra: Any) -> dict[str, Any]:
@@ -449,9 +453,9 @@ def _anthropic_model_refusal(token: str, model: str) -> str:
     except Exception:
         logger.debug("Failed to read the Anthropic cooldown for %s", model, exc_info=True)
     if reset is not None:
-        return (f"The Anthropic credential in use is rate-limited for every Claude model (a credential-wide "
-                f"429) until {format_local_reset(reset)}. Wait for the reset, use a different Anthropic "
-                "key or login, or switch provider with `hermes model`.")
+        return (f"The Claude login in use is rate-limited for every Claude model until {format_local_reset(reset)}. "
+                "Wait for the reset, sign in again with `hermes auth add anthropic`, or the backup provider will take the turn. "
+                "This install does not use an Anthropic API key.")
     return (f"Anthropic credentials are rate-limited for {model}; "
             "other Claude models remain available (see `hermes auth list`).")
 
@@ -460,7 +464,8 @@ def _host_derived_api_key(base_url: str) -> str:
     """``<VENDOR>_API_KEY`` from the env, vendor = registrable hostname label (``api.deepseek.com``
     → ``deepseek``). Lookalike hosts pick the ATTACKER's label (api.deepseek.com.attacker.test →
     "attacker") so DEEPSEEK_API_KEY stays put. "" for IPs/loopback/single-label hosts and for
-    OPENAI/OPENROUTER/OLLAMA, which have their own host-gated paths."""
+    OPENAI/OPENROUTER/OLLAMA, which have their own host-gated paths, and for ANTHROPIC, which is
+    OAuth only on this install (ANTHROPIC_API_KEY is never a credential)."""
     hostname = base_url_hostname(base_url)
     if not hostname or any(ch.isdigit() for ch in hostname.split(".")[-1]) or hostname == "localhost" or ":" in hostname:
         return ""
@@ -468,7 +473,7 @@ def _host_derived_api_key(base_url: str) -> str:
     while labels and labels[0] in ("api", "www"):
         labels.pop(0)
     sanitized = "".join(ch if ch.isalnum() else "_" for ch in labels[-2]).upper() if len(labels) >= 2 else ""
-    if not sanitized or not sanitized[0].isalpha() or sanitized in ("OPENAI", "OPENROUTER", "OLLAMA"):
+    if not sanitized or not sanitized[0].isalpha() or sanitized in ("OPENAI", "OPENROUTER", "OLLAMA", "ANTHROPIC"):
         return ""
     return (get_secret_str(f"{sanitized}_API_KEY", "") or "").strip()
 
@@ -1004,11 +1009,11 @@ def _azure_anthropic_env_key(model_cfg: dict[str, Any]) -> str:
         env_var = str(model_cfg.get(hint_key) or "").strip()
         if env_var and (token := get_secret_str(env_var, "").strip()):
             return token
-    return (str(model_cfg.get("api_key") or "").strip() or get_secret_str("AZURE_ANTHROPIC_KEY", "").strip()
-            or get_secret_str("ANTHROPIC_API_KEY", "").strip())
+    # Not ANTHROPIC_API_KEY: Claude is OAuth only on this install, and that name is never read.
+    return str(model_cfg.get("api_key") or "").strip() or get_secret_str("AZURE_ANTHROPIC_KEY", "").strip()
 
 
-_NO_AZURE_KEY = ("No Azure Anthropic API key found. Set AZURE_ANTHROPIC_KEY or ANTHROPIC_API_KEY, or point "
+_NO_AZURE_KEY = ("No Azure Anthropic API key found. Set AZURE_ANTHROPIC_KEY, or point "
                  "key_env/api_key_env in your config.yaml model section at a custom env var.")
 
 

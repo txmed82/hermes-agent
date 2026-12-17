@@ -1988,7 +1988,7 @@ def test_auto_provider_with_local_base_url_bypasses_anthropic_key(monkeypatch):
     config.yaml base_url was checked.
     """
     # ANTHROPIC_API_KEY is present in environment — should be ignored
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-fake-key")
+    monkeypatch.setenv("ANTHROPIC_TOKEN", "sk-ant-fake-key")
     monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
     monkeypatch.delenv("OPENROUTER_BASE_URL", raising=False)
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
@@ -2022,9 +2022,9 @@ def test_auto_provider_with_known_cloud_base_url_still_uses_anthropic(monkeypatc
 
     The local-endpoint bypass only applies to non-cloud endpoints; when the
     configured base_url IS a cloud API root, resolve_provider() must run
-    normally and pick up ANTHROPIC_API_KEY.
+    normally and pick up the Anthropic OAuth token.
     """
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-fake-key")
+    monkeypatch.setenv("ANTHROPIC_TOKEN", "sk-ant-fake-key")
     monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
     monkeypatch.delenv("OPENROUTER_BASE_URL", raising=False)
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
@@ -2055,7 +2055,7 @@ def test_auto_provider_lookalike_cloud_host_does_not_bypass_to_cloud(monkeypatch
     bypass: substring matching on "api.anthropic.com" would wrongly classify
     this attacker-controlled host as cloud and hand it the ANTHROPIC_API_KEY.
     """
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-fake-key")
+    monkeypatch.setenv("ANTHROPIC_TOKEN", "sk-ant-fake-key")
     monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
     monkeypatch.delenv("OPENROUTER_BASE_URL", raising=False)
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)

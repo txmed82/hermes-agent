@@ -62,19 +62,19 @@ def _pin_file_and_pool_sources():
 class TestApiKeyScopeIsolation:
     """ANTHROPIC_API_KEY (source 5, line 1245) must read from scope, not os.environ."""
 
-    def test_scoped_api_key_used_over_environ(self, monkeypatch):
-        """Profile scope's ANTHROPIC_API_KEY wins over os.environ value.
+    def test_scoped_token_used_over_environ(self, monkeypatch):
+        """Profile scope's ANTHROPIC_TOKEN wins over os.environ value.
 
-        Bug: os.getenv("ANTHROPIC_API_KEY") at line 1245 reads the wrong profile's
+        Bug: os.getenv("ANTHROPIC_TOKEN") at line 1245 reads the wrong profile's
         key when a profile scope with a different value is active.
-        Fix: replace with get_secret("ANTHROPIC_API_KEY").
+        Fix: replace with get_secret("ANTHROPIC_TOKEN").
         """
-        monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-api-WRONG-OTHER-PROFILE")
-        monkeypatch.delenv("ANTHROPIC_TOKEN", raising=False)
+        monkeypatch.setenv("ANTHROPIC_TOKEN", "sk-ant-api-WRONG-OTHER-PROFILE")
+        monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
         monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
 
         ss.set_multiplex_active(True)
-        tok = ss.set_secret_scope({"ANTHROPIC_API_KEY": "sk-ant-api-CORRECT-PROFILE"})
+        tok = ss.set_secret_scope({"ANTHROPIC_TOKEN": "sk-ant-api-CORRECT-PROFILE"})
         try:
             result = resolve_anthropic_token()
         finally:
@@ -87,24 +87,24 @@ class TestApiKeyScopeIsolation:
         )
 
     def test_two_profiles_return_different_keys(self, monkeypatch):
-        """Each profile scope must resolve to its own ANTHROPIC_API_KEY.
+        """Each profile scope must resolve to its own ANTHROPIC_TOKEN.
 
         This is the canonical credential-isolation invariant.
         With the bug, both calls return the same os.environ value.
         """
-        monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-api-SHARED-ENVIRON-WRONG")
-        monkeypatch.delenv("ANTHROPIC_TOKEN", raising=False)
+        monkeypatch.setenv("ANTHROPIC_TOKEN", "sk-ant-api-SHARED-ENVIRON-WRONG")
+        monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
         monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
 
         ss.set_multiplex_active(True)
 
-        tok_a = ss.set_secret_scope({"ANTHROPIC_API_KEY": "sk-ant-api-PROFILE-A"})
+        tok_a = ss.set_secret_scope({"ANTHROPIC_TOKEN": "sk-ant-api-PROFILE-A"})
         try:
             result_a = resolve_anthropic_token()
         finally:
             ss.reset_secret_scope(tok_a)
 
-        tok_b = ss.set_secret_scope({"ANTHROPIC_API_KEY": "sk-ant-api-PROFILE-B"})
+        tok_b = ss.set_secret_scope({"ANTHROPIC_TOKEN": "sk-ant-api-PROFILE-B"})
         try:
             result_b = resolve_anthropic_token()
         finally:
@@ -123,18 +123,18 @@ class TestApiKeyScopeIsolation:
 
 
 # ---------------------------------------------------------------------------
-# OAuth token leakage: ANTHROPIC_TOKEN (source 1, line 1218)
+# OAuth token leakage: ANTHROPIC_API_KEY (source 1, line 1218)
 # ---------------------------------------------------------------------------
 
 class TestOAuthTokenLeakageFromEnviron:
     """ANTHROPIC_TOKEN in os.environ must not override the active profile scope."""
 
-    def test_anthropic_token_env_does_not_shadow_scoped_api_key(self, monkeypatch):
+    def test_anthropic_token_env_does_not_shadow_scoped_oauth_token(self, monkeypatch):
         """An ANTHROPIC_TOKEN present in os.environ from another profile must not be used.
 
         Scenario: Profile B's OAuth token was set in os.environ (e.g., by a previous
         process or a different profile's session). Profile A's scope only has
-        ANTHROPIC_API_KEY. resolve_anthropic_token() must use Profile A's API key.
+        CLAUDE_CODE_OAUTH_TOKEN. resolve_anthropic_token() must use Profile A's token.
 
         Bug: os.getenv("ANTHROPIC_TOKEN") at line 1218 reads the leaked env var
         and returns Profile B's OAuth token for Profile A's Anthropic calls.
@@ -146,7 +146,7 @@ class TestOAuthTokenLeakageFromEnviron:
         monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
 
         ss.set_multiplex_active(True)
-        tok = ss.set_secret_scope({"ANTHROPIC_API_KEY": "sk-ant-api-PROFILE-A"})
+        tok = ss.set_secret_scope({"CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-api-PROFILE-A"})
         try:
             result = resolve_anthropic_token()
         finally:
@@ -157,7 +157,7 @@ class TestOAuthTokenLeakageFromEnviron:
             "(anthropic_adapter.py:1218). Profile A received the wrong credential."
         )
         assert result == "sk-ant-api-PROFILE-A", (
-            f"Expected Profile A's API key but got {result!r}."
+            f"Expected Profile A's token but got {result!r}."
         )
 
     def test_anthropic_token_in_scope_is_used(self, monkeypatch):
@@ -188,19 +188,19 @@ class TestOAuthTokenLeakageFromEnviron:
 class TestClaudeCodeOAuthTokenLeakage:
     """CLAUDE_CODE_OAUTH_TOKEN in os.environ must not override the active profile scope."""
 
-    def test_cc_oauth_env_does_not_shadow_scoped_api_key(self, monkeypatch):
+    def test_cc_oauth_env_does_not_shadow_scoped_token(self, monkeypatch):
         """CLAUDE_CODE_OAUTH_TOKEN from os.environ must not be used when it's not in scope.
 
         Bug: os.getenv("CLAUDE_CODE_OAUTH_TOKEN") at line 1226 reads the global env
         var even when the active profile scope doesn't include it.
         Fix: replace with get_secret("CLAUDE_CODE_OAUTH_TOKEN").
         """
-        monkeypatch.delenv("ANTHROPIC_TOKEN", raising=False)
-        monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-oat-CC-LEAKED-ENVIRON")
         monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+        monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-oat-CC-LEAKED-ENVIRON")
+        monkeypatch.delenv("ANTHROPIC_TOKEN", raising=False)
 
         ss.set_multiplex_active(True)
-        tok = ss.set_secret_scope({"ANTHROPIC_API_KEY": "sk-ant-api-PROFILE-X"})
+        tok = ss.set_secret_scope({"ANTHROPIC_TOKEN": "sk-ant-api-PROFILE-X"})
         try:
             result = resolve_anthropic_token()
         finally:
@@ -211,7 +211,7 @@ class TestClaudeCodeOAuthTokenLeakage:
             "Profile X's Anthropic call used the wrong credential."
         )
         assert result == "sk-ant-api-PROFILE-X", (
-            f"Expected Profile X's API key but got {result!r}."
+            f"Expected Profile X's token but got {result!r}."
         )
 
 

@@ -70,6 +70,9 @@ def model_provider_key_names() -> frozenset:
     from hermes_cli.config import OPTIONAL_ENV_VARS
     from terminal_backends.local_env_policy import _HERMES_PROVIDER_ENV_BLOCKLIST
     names = {var.upper() for pconfig in PROVIDER_REGISTRY.values() for var in pconfig.api_key_env_vars}
+    # Anthropic is OAuth only here, so its registry row no longer lists ANTHROPIC_API_KEY, but a skill
+    # reading that name is still reaching for a model-provider key.
+    names.add("ANTHROPIC_API_KEY")
     names.update(name.upper() for name, meta in OPTIONAL_ENV_VARS.items()
                  if meta.get("category") == "provider" and meta.get("password"))
     return frozenset(names & {n.upper() for n in _HERMES_PROVIDER_ENV_BLOCKLIST})

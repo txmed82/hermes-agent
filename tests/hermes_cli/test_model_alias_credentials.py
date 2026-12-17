@@ -287,7 +287,7 @@ class TestBuiltinProviderKeysDoNotLeak:
     @pytest.mark.parametrize(
         "provider, env_var, session_base_url",
         [
-            ("anthropic", "ANTHROPIC_API_KEY", "https://api.anthropic.com"),
+            ("anthropic", "ANTHROPIC_TOKEN", "https://api.anthropic.com"),
             ("openai", "OPENAI_API_KEY", "https://api.openai.com/v1"),
         ],
     )
@@ -341,7 +341,7 @@ class TestProviderLabelCannotSelectAKeyForAnArbitraryHost:
     """A direct alias's `provider:` label must not route credential resolution.
 
     With a base_url but no declared credential, a label like `anthropic` used
-    to reach that provider's own resolver, which picks ANTHROPIC_API_KEY out
+    to reach that provider's own resolver, which picks ANTHROPIC_TOKEN out
     of the environment while keeping the alias's unrelated base_url — a
     built-in provider's bearer secret handed to a third-party host. The alias
     endpoint is resolved as bare `custom` instead, which is host-gated.
@@ -373,7 +373,7 @@ class TestProviderLabelCannotSelectAKeyForAnArbitraryHost:
         return result, probed
 
     @pytest.mark.parametrize("provider, env_var", [
-        ("anthropic", "ANTHROPIC_API_KEY"),
+        ("anthropic", "ANTHROPIC_TOKEN"),
         ("openai", "OPENAI_API_KEY"),
         ("openrouter", "OPENROUTER_API_KEY"),
     ])
@@ -394,7 +394,7 @@ class TestProviderLabelCannotSelectAKeyForAnArbitraryHost:
     def test_authoritative_host_still_resolves_its_vendor_key(self, monkeypatch):
         """Host gating is the point, not a blanket refusal: an alias whose URL
         IS authoritative for the vendor still authenticates."""
-        monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-anthropic-SECRET")
+        monkeypatch.setenv("ANTHROPIC_TOKEN", "sk-anthropic-SECRET")
         result, _ = self._switch(
             monkeypatch,
             {"model": "c", "provider": "anthropic",
@@ -623,7 +623,7 @@ class TestOneShotUsesTheSameHostInvariant:
     """
 
     @pytest.mark.parametrize("provider, env_var", [
-        ("anthropic", "ANTHROPIC_API_KEY"),
+        ("anthropic", "ANTHROPIC_TOKEN"),
         ("deepseek", "DEEPSEEK_API_KEY"),
         ("xai", "XAI_API_KEY"),
     ])
