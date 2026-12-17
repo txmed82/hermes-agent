@@ -271,27 +271,47 @@ class UnrecoveredErrorVerdict:
     result: Optional[dict[str, Any]] = None
 
 
-def _declared_allowance_backup(agent: Any, classified: Any) -> bool:
-    """An explicit default-worker chain is not implicit provider failover.
+def _configured_quota_backup(agent: Any, classified: Any) -> bool:
+    """A provider profile's quota stop (the Ultra monthly allowance, a plan billing wall) declines
+    *implicit* failover. An operator-configured ``fallback_providers`` chain is explicit, so it
+    advances for every caller that carries one (main agent, cron job, delegated child). Only the
+    provider's own profile verdict qualifies: an independent plugin hook veto, and auth or policy
+    stops, stay closed (#132337)."""
+    return getattr(classified, "profile_quota_stop", False) is True and agent._has_pending_fallback()
 
-    Keep the profile's stop for the main model, inherited chains, task pins, internal
-    callers and same-account alternatives. Never override an independent plugin veto.
-    """
-    if getattr(classified, "ultra_allowance", False) is not True:
-        return False
-    resume = getattr(agent, "_delegate_resume", None)
-    route = resume.get("route") if isinstance(resume, dict) else None
-    if not route or route.backend != "default" or route.request != {} or route.profile_home is not None:
-        return False
-    declared = route.routing_cfg.get("fallback_providers")
-    return bool(
-        route.routing_cfg.get("provider") == agent.provider == agent.requested_provider
-        and isinstance(declared, list) and declared and agent._fallback_index == 0
-        and agent._fallback_chain == declared
-        and all(isinstance(entry, dict) and isinstance(entry.get("provider"), str)
-                and entry["provider"].strip().lower() not in ("", "auto", agent.provider.lower())
-                for entry in declared)
-    )
+
+def _bench_quota_stopped_credential(agent: Any, classified: Any, reset_at: Any) -> None:
+    """Bench the pool entry a profile quota stop refused, until the provider's reset (or
+    ``QUOTA_STOP_UNKNOWN_RESET_BENCH_S`` when it names none), so later sessions and processes
+    resolve straight to the fallback chain instead of re-sending every turn to an exhausted plan.
+    The bench is persisted by the pool; a failure here never blocks the fallback walk."""
+    if getattr(classified, "profile_quota_stop", False) is not True:
+        return
+    pool = getattr(agent, "_credential_pool", None)
+    if pool is None:
+        return
+    try:
+        from agent.agent_runtime_helpers import _failed_credential_identity
+        from agent.credential_pool_model_cooldowns import pool_failure_reason
+        from agent.credential_pool import credential_pool_matches_provider
+        if not credential_pool_matches_provider(pool, str(getattr(agent, "provider", "") or ""),
+                                                base_url=getattr(agent, "base_url", None)):
+            return
+        until = reset_at if isinstance(reset_at, (int, float)) and reset_at > time.time() else None
+        api_key_hint, credential_id = _failed_credential_identity(agent, pool)
+        pool.mark_exhausted_and_rotate(
+            status_code=classified.status_code or 429,
+            error_context={"reason": classified.reason.value, "message": "quota stop",
+                           "reset_at": until or time.time() + QUOTA_STOP_UNKNOWN_RESET_BENCH_S},
+            api_key_hint=api_key_hint, **({"credential_id": credential_id} if credential_id else {}),
+            failure_reason=pool_failure_reason(classified.reason, None, False),
+        )
+    except Exception:  # health: allow BLE001 -- benching is best-effort; the fallback walk must still run
+        logger.warning("Could not bench the quota-stopped %s credential", getattr(agent, "provider", "?"), exc_info=True)
+
+
+# A quota stop with no provider reset (Ultra's monthly allowance usually names none) is re-probed hourly.
+QUOTA_STOP_UNKNOWN_RESET_BENCH_S = 3600
 
 
 def settle_unrecovered_error(
@@ -375,9 +395,11 @@ def settle_unrecovered_error(
         # model's own malformed tool-call JSON, #12770; MoA preset/adapter faults, #55933): skip
         # the cascade. An UNCLASSIFIED local ValueError/TypeError keeps its historical fallback;
         # a recognised verdict that opts out wins even when the exception is a ValueError subclass.
-        # Only an explicitly authorized worker backup may supersede the Ultra plan stop.
+        # A provider profile's quota stop declines implicit failover; a configured chain still advances.
         _unclassified_local = is_local_validation_error and classified.reason == FailoverReason.unknown
-        declared_backup = _declared_allowance_backup(agent, classified)
+        reset_at = error_context.get("reset_at") if isinstance(error_context, dict) else None
+        _bench_quota_stopped_credential(agent, classified, reset_at)
+        declared_backup = _configured_quota_backup(agent, classified)
         if declared_backup or (not _hook_declines_fallback and (
             classified.should_fallback or _unclassified_local or shrink_spent or reasoning_spent
         )):
@@ -386,7 +408,6 @@ def settle_unrecovered_error(
             if agent._has_pending_fallback():
                 _label = _NONRETRYABLE_LABELS.get(classified.reason, f"Non-retryable error (HTTP {status_code})")
                 agent._buffer_diagnostic_status(f"⚠️ {_label} — trying fallback...")
-            reset_at = error_context.get("reset_at") if isinstance(error_context, dict) else None
             if agent._try_activate_fallback(reason=classified.reason, reset_at=reset_at):
                 # Direct ``return _verdict("break")`` is load-bearing: the restart handler
                 # re-runs the pre-API preflight against the fallback's context window.

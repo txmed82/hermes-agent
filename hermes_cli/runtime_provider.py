@@ -1270,6 +1270,31 @@ def _openrouter_fallback(requested_provider, explicit_api_key, explicit_base_url
                                             explicit_base_url=explicit_base_url), requested_provider)
 
 
+# The terminal rung's own providers: the OpenRouter / bare-custom resolver IS their route.
+_TERMINAL_RUNG_PROVIDERS = frozenset({"openrouter", "custom", "auto", ""})
+
+
+def _raise_if_named_provider_has_no_credential(provider: str, requested_provider: str, explicit_base_url) -> None:
+    """A named provider that reached the OpenRouter rung has no usable credential (signed out, or every pool
+    entry dead or benched). Sending its request to OpenRouter swaps the provider behind the operator's back:
+    a plugin OAuth provider (``google-ai-ultra``) with a dead pool was silently billed to OpenRouter. Raise a
+    typed ``AuthError`` instead, so every caller's ``fallback_providers`` walk (gateway, oneshot, TUI, CLI,
+    cron, delegation) advances to the configured chain, or the turn fails with this message. ``auto`` keeps
+    its historical OpenRouter fallback; an explicit ``base_url`` keeps the caller's own endpoint."""
+    name = str(provider or "").strip().lower()
+    requested = str(requested_provider or "").strip().lower()
+    if (name in _TERMINAL_RUNG_PROVIDERS or requested in _TERMINAL_RUNG_PROVIDERS or _resolves_to_custom(name)
+            or str(explicit_base_url or "").strip()):
+        return
+    from hermes_cli.runtime_readiness import missing_credentials_suffix
+    raise AuthError(
+        f"No usable credentials for provider '{name}' (signed out, or every saved login is exhausted or "
+        f"cooling down). Hermes does not reroute this request to another provider; it uses fallback_providers "
+        f"when configured.{missing_credentials_suffix(name)}",
+        provider=name, code="no_usable_credentials",
+    )
+
+
 def resolve_runtime_provider(*, requested: Optional[str] = None, explicit_api_key: Optional[str] = None,
                              explicit_base_url: Optional[str] = None, target_model: Optional[str] = None) -> dict[str, Any]:
     """Resolve runtime provider credentials for agent execution. Ladder (order is behavior — each
@@ -1283,7 +1308,7 @@ def resolve_runtime_provider(*, requested: Optional[str] = None, explicit_api_ke
       7. OAuth specs (nous/codex/xai/qwen; "auto" swallows AuthError, logs, and stamps it on a
          keyless fallback as ``auth_error``) → minimax-oauth
          → external-process → anthropic env → bedrock → registry api_key providers
-      8. OpenRouter / bare-custom fallback
+      8. OpenRouter / bare-custom fallback (never for a named provider: it raises ``no_usable_credentials``)
       9. ``model.openai_runtime`` overlay (openai/openai-codex, named custom providers): rewrites the picked rung's
          api_mode to ``codex_app_server``; the rung's credential/endpoint is then not used
     target_model overrides model_cfg["default"] when computing provider-specific api_mode (e.g.
@@ -1376,6 +1401,7 @@ def _ladder_rungs(requested_provider, explicit_api_key, explicit_base_url, targe
     pconfig = PROVIDER_REGISTRY.get(provider)
     if pconfig and pconfig.auth_type == "api_key":
         yield _api_key_provider_runtime(provider, pconfig, requested_provider, model_cfg, target_model)
+    _raise_if_named_provider_has_no_credential(provider, requested_provider, explicit_base_url)
     fallback = _openrouter_fallback(requested_provider, explicit_api_key, explicit_base_url)
     if swallowed_auth_error is not None and not fallback.get("api_key"):
         fallback["auth_error"] = swallowed_auth_error
