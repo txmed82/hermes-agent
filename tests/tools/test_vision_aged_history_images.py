@@ -66,14 +66,10 @@ def test_only_the_newest_window_stays_inline_and_older_ones_name_their_file():
     assert "saved at /Users/me/.hermes/cache/images/computer_use_00.png" in old["content"]
 
 
-def test_window_moves_in_whole_batches_so_the_cached_prefix_is_rewritten_once_per_batch():
-    history = _history(5)
-    assert budget.stub_aged_history_images(history, keep=3) == 0  # newest 3..5 ride inline
-    assert len(_inline(history)) == 5
-    history += _capture(5)
-    assert budget.stub_aged_history_images(history, keep=3) == 3
-    assert _inline(history) == ["cu3", "cu4", "cu5"]
-    # Stubs are text, so a second pass over the same history is a no-op.
+def test_window_is_strict_when_one_image_ages_out():
+    history = _history(4)
+    assert budget.stub_aged_history_images(history, keep=3) == 1
+    assert _inline(history) == ["cu1", "cu2", "cu3"]
     assert budget.stub_aged_history_images(history, keep=3) == 0
 
 
@@ -133,7 +129,7 @@ def test_saved_path_sources_in_priority_order():
 
 def test_a_non_image_path_argument_is_not_named_as_the_saved_image():
     history = [{"role": "assistant", "content": "", "tool_calls": [{"id": "r0", "type": "function", "function": {
-        "name": "mcp_capture", "arguments": json.dumps({"path": "/Users/me/project", "out": "/tmp/x.png"})}}]},
+        "name": "mcp_capture", "arguments": json.dumps({"path": "/Users/me/project", "screenshot_path": "/tmp/x.png"})}}]},
         *_one_result([{"type": "text", "text": "captured"}, {"type": "image_url", "image_url": {"url": _B64}}])]
     budget.stub_aged_history_images(history, keep=1)
     assert "saved at /tmp/x.png" in history[1]["content"]
@@ -212,3 +208,39 @@ def test_resumed_turn_sends_and_keeps_only_the_window(monkeypatch):
     assert wire.count("[image removed from chat history") == 6
     assert "computer_use_00.png (open it again" in wire
     assert _inline(result["messages"]) == ["cu6", "cu7", "cu8"]
+
+
+def test_sqlite_compaction_and_reload_keep_only_newest_tool_images(tmp_path, monkeypatch):
+    from agent.conversation_compression_archive import commit_compaction
+    from persistence.conversation.messages import ConversationRequest, NewMessage
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.fixtures.storage_read import conversation
+    from tests.fixtures.storage_seed import seed_session
+
+    monkeypatch.setattr(budget, "resolve_history_inline_images", lambda: 3)
+    with open_persistence(profile_scope(home=tmp_path)) as db:
+        seed_session(db, "images", "desktop")
+        # Reproduce the legacy generation written from the live tool-result list.
+        db.messages.append_batch("images", [NewMessage.from_live(m) for m in _history(7)])
+        request = ConversationRequest(repair_alternation=True, include_row_ids=True)
+        legacy = conversation(db, "images", request)
+        assert _inline(legacy) == [f"cu{n}" for n in range(7)]
+        before = estimate_messages_tokens_rough(legacy)
+
+        commit_compaction(None, db, "images", legacy)
+        loaded = conversation(db, "images", request)
+
+        assert _inline(loaded) == ["cu4", "cu5", "cu6"]
+        oldest = next(m["content"] for m in loaded if m.get("tool_call_id") == "cu0")
+        assert "saved at /Users/me/.hermes/cache/images/computer_use_00.png" in oldest
+        assert "data:image" not in oldest
+        assert estimate_messages_tokens_rough(loaded) < before
+
+
+def test_window_counts_images_not_tool_results():
+    image = {"type": "image_url", "image_url": {"url": _B64}}
+    history = _one_result([{"type": "text", "text": "two snapshots"}, image, image])
+    assert budget.stub_aged_history_images(history, keep=2) == 1
+    assert history[0]["content"][1]["type"] == "text"
+    assert history[0]["content"][2] == image
+    assert json.dumps(history).count("data:image/png;base64,") == 2

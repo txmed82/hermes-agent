@@ -1552,7 +1552,7 @@ def get_messages_as_conversation(holder: StoreHolder, session_id: str, include_a
         rows = _dedupe_display_generations(holder, rows, drop_removed=display)
     return _rows_to_conversation(holder, rows, session_id=session_id, include_ancestors=include_ancestors,
         repair_alternation=repair_alternation, include_row_ids=include_row_ids,
-        include_summary_markers=repair_alternation)
+        include_summary_markers=repair_alternation or include_row_ids)
 
 
 def conversation_revision(holder: StoreHolder, session_id: str, include_ancestors: bool = False) -> tuple:
@@ -1620,7 +1620,13 @@ def _rows_to_conversation(holder: StoreHolder, rows, *, session_id: str, include
         # Underscore-prefixed like ``_row_id``: transports strip it before the wire; compression's
         # assembly copies strip it so rotated child handoffs still flush (_fresh_compaction_message_copy).
         msg = {"role": row["role"], "content": content, _DB_PERSISTED_MARKER_KEY: True}
-        if stamp_snapshot:
+        if stamp_snapshot or (
+            # Older compactions persisted raw tool image parts. A model replay may project those
+            # to text while keeping the row address; CAS must still compare the stored bytes.
+            row["role"] == "tool" and isinstance(content, list)
+            and any(isinstance(part, dict) and part.get("type") in ("image", "image_url", "input_image")
+                    for part in content)
+        ):
             msg[DB_ROW_SNAPSHOT] = transcript_row_snapshot(row)
         # Born durable (#92231): this dict is materialized FROM a durable row, so stamp the persistence
         # marker at the source instead of relying on every restore caller to thread the loaded list back

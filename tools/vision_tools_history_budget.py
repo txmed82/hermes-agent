@@ -210,9 +210,12 @@ def _call_image_sources(messages: list) -> dict[str, str]:
                 continue
             if not isinstance(args, dict) or not isinstance(call.get("id"), str):
                 continue
-            for key, value in args.items():
+            for key in ("image_url", "image_path", "screenshot_path", "path", "image"):
+                value = args.get(key)
                 value = value.strip() if isinstance(value, str) else ""
-                if value and not value.startswith("data:") and (key == "image_url" or _IMAGE_SOURCE_RE.search(value)):
+                if value and not value.lower().startswith("data:") and (
+                    (fn.get("name") == "vision_analyze" and key == "image_url") or _IMAGE_SOURCE_RE.search(value)
+                ):
                     sources[call["id"]] = value
                     break
     return sources
@@ -246,7 +249,7 @@ def _held_by_content(msg: dict) -> bool:
     return bool(msg.get(_DB_PERSISTED_MARKER)) and not isinstance(msg.get("_db_row_snapshot"), str)
 
 
-def stub_aged_history_images(messages: list, keep: Optional[int] = None) -> int:
+def stub_aged_history_images(messages: list, keep: Optional[int] = None, *, copy_rows: bool = False) -> int:
     """Replace the image parts of earlier tool results (``computer_use`` captures, native
     ``vision_analyze`` loads, browser screenshots) with a text stub naming the saved file, keeping
     the newest ``keep`` image-bearing results inline (``vision.replay_recent_images`` when omitted).
@@ -254,48 +257,63 @@ def stub_aged_history_images(messages: list, keep: Optional[int] = None) -> int:
     Call it on history from EARLIER turns only. Each inline image is a few hundred KB of base64 that
     every later API call re-sends, every compaction re-persists from the live list and every LCM
     ingest re-reads; a long-lived chat collected 62 of them (~20 MB) and its compaction could no
-    longer finish (Bot Chat, 2026-12-17). The window drops images in whole batches of ``keep``
-    (``agent.image_replay.replay_frontier``: the newest ``keep`` to ``2 * keep - 1`` stay inline),
-    so the cached prompt prefix is rewritten once per batch rather than on every new screenshot.
+    longer finish (Bot Chat, 2026-12-17). Keep a strict window for tool results: the persisted
+    active generation must not exceed ``keep`` inline tool images.
 
-    Edits the message dicts in place, keeping identity and persistence markers: a flushed result's
+    Updates the message list, keeping persistence markers (and dict identity unless ``copy_rows``): a flushed result's
     stored row already holds the text-only form (``session_rules.turns._durable_content``) and is
     fenced by its CAS digest, not its content. A durable dict without that digest is left as it is
     (see ``_held_by_content``). Returns the number of images stubbed.
     """
-    from agent.image_replay import replay_frontier
     if keep is None:
         keep = resolve_history_inline_images()
-    slots = [m for m in messages
-             if isinstance(m, dict) and m.get("role") == "tool" and _tool_image_parts(m.get("content")) is not None]
-    frontier = len(slots) if keep <= 0 else replay_frontier(len(slots), keep)
-    if frontier <= 0:
+    slots = [(i, m, parts) for i, m in enumerate(messages)
+             if isinstance(m, dict) and m.get("role") == "tool"
+             and (parts := _tool_image_parts(m.get("content"))) is not None]
+    if not slots:
         return 0
     from session_rules.turns import _IMAGE_PART_TYPES
+
+    def is_image(part: Any) -> bool:
+        return isinstance(part, dict) and part.get("type") in _IMAGE_PART_TYPES
+
+    excess = sum(sum(is_image(p) for p in parts) for _, _, parts in slots) - keep
+    if excess <= 0:
+        return 0
     sources = _call_image_sources(messages)
     stubbed = 0
-    for msg in slots[:frontier]:
+    for i, msg, parts in slots:
+        if excess <= 0:
+            break
+        aged = min(excess, sum(is_image(p) for p in parts))
+        excess -= aged
         if _held_by_content(msg):
             continue
         content = msg.get("content")
-        parts = _tool_image_parts(content) or []
         text = "\n".join(str(p.get("text") or "") for p in parts
                          if isinstance(p, dict) and p.get("type") in _TEXT_PART_TYPES)
         stub = _image_stub(_result_image_path(content, text) or sources.get(str(msg.get("tool_call_id") or ""), ""))
-        lines: list[str] = []
+        projected: list[Any] = []
         for part in parts:
-            if isinstance(part, str):
-                lines.append(part)
-            elif not isinstance(part, dict):
-                continue
-            elif part.get("type") in _IMAGE_PART_TYPES:
-                lines.append(stub)
+            if aged and is_image(part):
+                projected.append({"type": "text", "text": stub})
+                aged -= 1
                 stubbed += 1
-            elif part.get("type") in _TEXT_PART_TYPES:
-                lines.append(str(part.get("text") or ""))
-        # A plain string: every provider takes it as tool content, and it is the shape the row was
-        # flushed in, so a later compaction writes no image.
-        msg["content"] = "\n".join(lines)
+            else:
+                projected.append(part)
+        # A fully aged result becomes plain tool text, which every provider accepts. For a row
+        # straddling the window, keep part order and any recent inline images.
+        if any(is_image(part) for part in projected):
+            replacement: Any = projected if isinstance(content, list) else {**content, "content": projected}
+        else:
+            replacement = "\n".join(
+                part if isinstance(part, str) else str(part.get("text") or "")
+                for part in projected
+                if isinstance(part, str) or (isinstance(part, dict) and part.get("type") in _TEXT_PART_TYPES))
+        if copy_rows:
+            messages[i] = {**msg, "content": replacement}
+        else:
+            msg["content"] = replacement
     return stubbed
 
 

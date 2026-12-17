@@ -3540,6 +3540,7 @@ def _commit_compaction(
                 agent.commit_memory_session(original_messages)
             from agent.context_compressor import PROACTIVE_PRUNE_MODEL_CONFIG_CLEAR, stamp_db_persisted_markers
             from hermes_cli.partial_compress import rejoin_compressed_head_and_tail
+            from tools.vision_tools_history_budget import stub_aged_history_images
             if in_place:
                 # In-place compaction: same session_id; soft-archive old turns (active=0, still
                 # searchable) + insert `compressed` atomically; no pre-flush (tail already in).
@@ -3627,6 +3628,7 @@ def _commit_compaction(
                     # Publish the kept exchanges with the head, as the in-place branch stores them: the
                     # gateway no longer rewrites a published child, so a head-only handoff loses the tail.
                     compressed = rejoin_compressed_head_and_tail(compressed, verbatim_tail)
+                stub_aged_history_images(compressed)
                 _publish_rotated_compaction(
                     agent, messages, compressed, new_system_prompt=new_system_prompt, lease=lease,
                     old_session_id=old_session_id, compressed_user_turn_outcome=compressed_user_turn_outcome,
@@ -3738,6 +3740,13 @@ def _run_summary_phase(
                 # Adopted list is fully durable: re-anchor persist idx at the end so the post-
                 # compression flush skips it; run_agent marker sync realigns _session_messages.
                 agent._persist_user_message_idx = len(messages)
+        # Also bound the tool image payload on compaction paths that bypass turn admission (/compress,
+        # idle/hygiene), or run after a long sequence of tools in the current turn.
+        from tools.vision_tools_history_budget import stub_aged_history_images
+        projected = list(messages)
+        if stub_aged_history_images(projected, copy_rows=True):
+            messages = projected
+            approx_tokens = None  # the estimate belonged to the untrimmed request
         memory_context = _pre_compress_memory_context(agent, messages, checkpoint_required)
         compress_fn, compress_kwargs = _resolve_compress_call(
             agent, approx_tokens=approx_tokens, focus_topic=focus_topic, force=force, memory_context=memory_context,

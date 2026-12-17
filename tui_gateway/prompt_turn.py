@@ -535,7 +535,8 @@ def _adopt_out_of_band_turns(session: dict) -> None:
         history, version = list(session.get("history") or ()), int(session.get("history_version", 0))
     seen = max((rid for m in history if isinstance(m, dict) and (rid := _message_row_id(m)) is not None),
                default=None)
-    ceiling = _message_row_id(session.get("_submit_user_row") or {})
+    staged = session.get("_submit_user_row") or {}
+    ceiling = _message_row_id(staged)
 
     def _below_ceiling(rid) -> bool:
         return isinstance(rid, int) and (ceiling is None or rid < ceiling)
@@ -545,41 +546,57 @@ def _adopt_out_of_band_turns(session: dict) -> None:
 
     def _foreign(rid) -> bool:
         return _below_ceiling(rid) and rid > seen
-    # Keyset probe first: the common turn has nothing to adopt and must not pay a full transcript decode.
-    # Address the live session, not session_key: a rotation moves the tip mid-session, so the parent
-    # holds none of the foreign rows (Telegram reply, cron) this function exists to adopt and the model
-    # silently never sees them (#123545).
+
+    # Probe before decoding the conversation. An in-place compaction may reinsert every row without
+    # a summary flag, even above this turn's prewritten user row. Check activity independently of
+    # whether any of the new ids happen to sit below that ceiling.
     from persistence.conversation.messages import TranscriptRead
     target_key = _submit_row_target_key(session)
     with _session_db(session) as db, _persistence_for(db) as persistence:
+        if persistence is None:
+            return
         try:
-            newer = persistence.messages.read_transcript(
-                target_key, TranscriptRead(after_id=seen)) if persistence is not None else ()
-            newer = [row for row in newer if _foreign(row.id)]
-            # A row this history already holds that is no longer active means another surface
-            # rewrote the transcript under us. An in-place compaction (LCM) re-inserts the whole
-            # transcript above ``seen`` without flagging a summary row, so the summary check alone
-            # appended a second copy of the session: Bot Chat ran on 1,394 + 1,398 messages.
-            stale = bool(newer) and not _history_rows_active(history, persistence.messages.active_message_ids(target_key))
+            newer = persistence.messages.read_transcript(target_key, TranscriptRead(after_id=seen))
+            stale = not _history_rows_active(history, persistence.messages.active_message_ids(target_key))
         except Exception:
             logger.debug("out-of-band history probe failed; turn runs on the in-memory history", exc_info=True)
             return
-    if not newer:
+    newer = [row for row in newer if _foreign(row.id)]
+    if not newer and not stale:
         return
     rewritten = stale or any(row.compressed_summary for row in newer)
-    rows = _load_durable_truncation_history(session, repair_alternation=rewritten) or []
-    if not rewritten and not _history_rows_active(history, (rid for m in rows if (rid := _message_row_id(m)) is not None)):
-        # The rewrite landed between the probe and this load: the rows above ``seen`` are now its
-        # re-inserted copies, so appending them would double the history after all.
+    # Check the same set we are about to append: the other surface can commit between reads.
+    # Filter before alternation repair so a cloned submit row cannot merge into older history.
+    rows = _load_durable_truncation_history(session, repair_alternation=False)
+    if rows is None:
+        return
+    row_ids = {rid for m in rows if (rid := _message_row_id(m)) is not None}
+    rewritten = rewritten or not _history_rows_active(history, row_ids)
+    clone = None
+    if ceiling is not None and ceiling not in row_ids:
+        # The physical id changed. Re-find this exact submission in the same snapshot by durable
+        # logical identity, not by matching its text (users may send the same prompt twice).
+        uid = staged.get("message_uid")
+        clones = [m for m in rows if uid and m.get("role") == "user" and m.get("message_uid") == uid]
+        if len(clones) != 1 or (ceiling := _message_row_id(clones[0])) is None:
+            return  # cannot prove the submit boundary; do not adopt the candidate
+        clone = ceiling
         rewritten = True
-        rows = _load_durable_truncation_history(session, repair_alternation=True) or []
     keep = _below_ceiling if rewritten else _foreign
-    tail = canonicalize_replay_history([m for m in rows if keep(_message_row_id(m))])
-    if not tail:
+    tail = [m for m in rows if keep(_message_row_id(m))]
+    if rewritten:
+        from session_rules.turns import repair_message_sequence
+        repair_message_sequence(None, tail)
+    tail = canonicalize_replay_history(tail)
+    if not tail and not rewritten:
         return
     with session["history_lock"]:
         if int(session.get("history_version", 0)) != version:
             return  # /compress, a rewind or a pivot marker landed meanwhile; the next turn re-derives
+        if clone is not None:
+            if session.get("_submit_user_row") is not staged:
+                return
+            staged["_row_id"] = clone
         session["history"] = tail if rewritten else history + tail
         session["history_version"] = version + 1
 

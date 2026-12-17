@@ -367,3 +367,24 @@ def test_in_place_compaction_landing_between_probe_and_load_is_not_appended(tmp_
     active = conversation(db, "s1", ConversationRequest(repair_alternation=True))
     assert fired and [m.get("content") for m in session["history"]] == [m.get("content") for m in active]
     assert len(session["history"]) == 8
+
+
+def test_reloads_rewritten_history_when_compaction_resequences_submit_row(tmp_path, monkeypatch):
+    db = open_persistence(profile_scope(home=tmp_path))
+    seed_session(db, "s1", "desktop")
+    _seed_exchange(db, 0)
+    session = _hydrated_record(db, stamped=True)
+    _bind_db(monkeypatch, db)
+    server._persist_submit_user_row(session, "from the tui", None)
+    staged = session["_submit_user_row"]
+    old_id = staged["_row_id"]
+    _in_place_compaction(db)
+    _seed_exchange(db, 2)  # above the cloned submit row: cannot be adopted this turn
+
+    server._adopt_out_of_band_turns(session)
+
+    assert [m["content"] for m in session["history"]] == [
+        "[Durable Summary] ask0 was answered", "", "probe0", "answer0"]
+    assert staged["_row_id"] > old_id
+    assert staged["message_uid"] == next(m["message_uid"] for m in conversation(db, "s1")
+                                         if m["content"] == "from the tui")

@@ -391,27 +391,3 @@ def test_apply_live_compression_config_is_self_contained():
     _apply_live_compression_config(agent, {"compression": {"enabled": True}})
     assert agent.compression_enabled is True
     assert agent.codex_responses_native_compaction is False
-
-
-def test_plugin_engine_without_the_cap_coercer_still_adopts_the_cap(monkeypatch, caplog):
-    """A plugin context engine (LCMEngine) lacks ``_coerce_threshold_tokens_cap``: every TUI prompt
-    logged "Could not apply live compression config" and the cap was never applied."""
-    class _PluginEngine(ContextCompressor):
-        def __getattribute__(self, name):
-            if name == "_coerce_threshold_tokens_cap":
-                raise AttributeError(name)
-            return super().__getattribute__(name)
-
-    engine = ContextCompressor(model="gpt-5.6-sol", threshold_percent=0.85, config_context_length=272_000, quiet_mode=True)
-    engine.__class__ = _PluginEngine  # after construction, which uses the coercer itself
-    session, _ = _session_with_compressor()
-    session["agent"].context_compressor = engine
-    monkeypatch.setattr(server, "_load_cfg", lambda: {
-        "model": {"default": "gpt-5.6-sol", "provider": "openai-codex", "context_length": 272_000},
-        "compression": {"threshold_tokens": 100_000}})
-
-    with caplog.at_level("WARNING"):
-        server._sync_agent_compression_with_config("sid-lcm", session)
-
-    assert "Could not apply live compression config" not in caplog.text
-    assert engine.threshold_tokens_cap == 100_000

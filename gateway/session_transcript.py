@@ -544,7 +544,10 @@ class SessionTranscriptMixin:
         if not store:
             return True
         from persistence.conversation.messages import NewMessage, ReplaceMode
+        from tools.vision_tools_history_budget import stub_aged_history_images
         with self._get_transcript_drain_lock():
+            projected = list(messages)
+            stub_aged_history_images(projected, copy_rows=True)
             try:
                 # Even when the current agent doesn't "own" persistence, the session on disk may already
                 # carry compaction-archived rows — e.g. after a model switch or a /restore, both of which
@@ -558,13 +561,14 @@ class SessionTranscriptMixin:
                 # — the same probe failure mode #80216's /retry fix (gateway/slash_commands.py) deliberately
                 # avoids.
                 replaced = store.messages.replace_transcript(
-                    session_id, [NewMessage.from_live(message) for message in messages],
+                    session_id, [NewMessage.from_live(message) for message in projected],
                     ReplaceMode.PRESERVE_EXISTING_ARCHIVE if active_only else ReplaceMode.DESTRUCTIVE,
                     reject_active_turn_lease=reject_active_turn_lease)
             except Exception as e:
                 logger.debug("Failed to rewrite transcript in DB: %s", e)
                 return False
-            # Each written row's identity goes back onto its message dict, as a stored insert stamps it.
+            # Install the projected payload only once durable, then stamp it like the unmodified rows.
+            messages[:] = projected
             for message, row in zip(messages, replaced.rows):
                 message["message_uid"] = row.message_uid
                 if row.tool_call_uids:
