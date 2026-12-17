@@ -1312,6 +1312,8 @@ def _pool_entry_is_explicit(entry: Any) -> bool:
         # count it when the referenced var still resolves to a usable secret NOW.
         # See #55790.
         env_var = entry.get("source", "").split(":", 1)[1].strip()
+        if env_var.upper() == "ANTHROPIC_API_KEY":  # OAuth only: never an Anthropic credential
+            return False
         return bool(env_var and _env_secret(env_var))
     return bool(source) and (source in _EXPLICIT_POOL_SOURCES or source.startswith("manual:"))
 

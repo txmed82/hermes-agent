@@ -27,3 +27,30 @@ def test_401_diagnostics_do_not_suggest_an_api_key(monkeypatch):
     text = "\n".join(lines)
     assert "hermes auth add anthropic" in text
     assert "ANTHROPIC_API_KEY" not in text
+
+
+def test_host_derived_key_never_reads_the_anthropic_api_key(monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-api03-ignored")
+    assert rp._host_derived_api_key("https://api.anthropic.com/v1") == ""
+
+
+def test_a_persisted_env_api_key_row_is_dropped_not_rehydrated(tmp_path, monkeypatch):
+    """An older build wrote an env:ANTHROPIC_API_KEY row to auth.json; with the key still in the
+    environment it must not come back as a selectable Anthropic credential."""
+    import json
+    home = tmp_path / "hermes"
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-api03-ignored-key")
+    for var in ("ANTHROPIC_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"):
+        monkeypatch.delenv(var, raising=False)
+    (home / "auth.json").write_text(json.dumps({"version": 1, "providers": {}, "credential_pool": {"anthropic": [
+        {"id": "envrow", "source": "env:ANTHROPIC_API_KEY", "auth_type": "api_key", "access_token": "",
+         "priority": 0, "label": "ANTHROPIC_API_KEY", "request_count": 0}]}}))
+    monkeypatch.setattr("hermes_cli.auth.is_provider_explicitly_configured", lambda pid: True)
+    monkeypatch.setattr("agent.anthropic_credentials.read_hermes_oauth_credentials", lambda: None)
+    monkeypatch.setattr("agent.anthropic_credentials.read_claude_code_credentials", lambda: None)
+    from agent.credential_pool import load_pool
+    pool = load_pool("anthropic")
+    assert all(entry.source != "env:ANTHROPIC_API_KEY" for entry in pool.entries())
+    assert all(entry.access_token != "sk-ant-api03-ignored-key" for entry in pool.entries())

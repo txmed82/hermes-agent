@@ -10,7 +10,7 @@ pool key spilled onto another provider".
 Harness: ``Fleet`` stands up one real loopback OpenAI-compatible host per provider identity
 (main, alias, named, legacy, fallback, pool, aux, deleg, profile, plus the ambient
 env-configured identities ``decoy`` = OPENAI_BASE_URL/OPENAI_API_KEY, ``cloud`` =
-OPENROUTER_BASE_URL/OPENROUTER_API_KEY and ``vendor`` = ANTHROPIC_API_KEY). Each accepts only its
+OPENROUTER_BASE_URL/OPENROUTER_API_KEY and ``vendor`` = ANTHROPIC_TOKEN). Each accepts only its
 own random key. A loopback CONNECT trap (HTTPS_PROXY) records any egress to a real inference API. EVERY scenario
 configures ALL identities (the full config a real user accumulates) and differs only in the
 selection, so a misroute always has somewhere to land and be caught. Hermes runs for real in a
@@ -89,7 +89,7 @@ def base_config(f: Fleet) -> tuple[dict[str, Any], dict[str, str]]:
         "OPENROUTER_API_KEY": f.key("cloud"),
         "OPENROUTER_BASE_URL": f.url("cloud"),
         # A built-in vendor key with no host of its own: it must never appear on ANY fleet host.
-        "ANTHROPIC_API_KEY": f.key("vendor"),
+        "ANTHROPIC_TOKEN": f.key("vendor"),
     }
     return config, env
 
@@ -339,7 +339,6 @@ class Switch:
     host: str              # host this turn must land on, with its own key only
     ok: bool = True        # False: the turn is expected to fail (e.g. exhausted pool)
     keyless: bool = False  # the host may also see NO credential (withholding a key is not a leak)
-    refused: bool = False  # the switch itself is refused, so no turn runs and nothing leaves
 
 
 def _titled(gw: TuiGateway, sid: str, title: str) -> Callable[[dict[str, Any]], bool]:
@@ -355,7 +354,7 @@ def test_tui_gateway_model_switch_routing(tmp_path: Path, request: pytest.Fixtur
     trap = EgressTrap()
     home = tmp_path / "home"
     config, env = base_config(fleet)
-    # Built-in vendor label + foreign host, no key: ANTHROPIC_API_KEY must stay home (#28660).
+    # Built-in vendor label + foreign host, no key: the Anthropic token must stay home (#28660).
     config["model_aliases"]["builtin-label-lan"] = {
         "model": MODEL_ID, "provider": "anthropic", "base_url": fleet.url("alias")}  # id the host lists
     pool_state = {"fail": False}
@@ -375,9 +374,7 @@ def test_tui_gateway_model_switch_routing(tmp_path: Path, request: pytest.Fixtur
             Switch("model-alias --provider named-host", "named"),
             # PM keeps runtime extras out of the test env; without the SDK the switch is refused
             # before any request leaves, so there is no egress to route.
-            # Claude is OAuth only on this install: ANTHROPIC_API_KEY is never a credential, so with no
-            # login this switch is refused outright and no key can reach the foreign host.
-            *([Switch("builtin-label-lan", "alias", ok=False, keyless=True, refused=True)]
+            *([Switch("builtin-label-lan", "alias", ok=False, keyless=True)]
               if importlib.util.find_spec("anthropic") is not None else []),
             Switch("model-legacy --provider custom:legacy-host", "legacy"),
             Switch("model-pool --provider pool-host", "pool", ok=False),
@@ -387,10 +384,6 @@ def test_tui_gateway_model_switch_routing(tmp_path: Path, request: pytest.Fixtur
             marks = fleet.marks()
             if leg.value:
                 reply = gw.call("config.set", {"session_id": sid, "key": "model", "value": leg.value})
-                if leg.refused:
-                    assert "error" in reply and "OAuth only" in str(reply["error"]), f"leg {i}: {reply}"
-                    assert not any(fleet.since(marks).values()), f"leg {i} refused switch sent traffic: {describe(fleet.since(marks))}"
-                    continue
                 assert "result" in reply, f"leg {i} switch {leg.value!r} refused: {reply}"
             pool_state["fail"] = leg.host == "pool" and not leg.ok
             done = gw.turn(sid, f"turn {i}")

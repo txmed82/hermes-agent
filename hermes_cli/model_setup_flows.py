@@ -818,27 +818,16 @@ def _model_flow_api_key_provider(config, provider_id, current_model=""):
 
 
 def _anthropic_authenticate() -> bool:
-    """Interactive Anthropic auth (OAuth subscription or API key). False = flow must stop."""
+    """Interactive Anthropic auth. OAuth only on this install: no API-key option. False = flow must stop."""
     from hermes_cli.main_provider_setup import _run_anthropic_oauth_flow
-    from hermes_cli.config import save_env_value, save_anthropic_api_key
+    from hermes_cli.config import save_env_value
     _say("", "  Choose authentication method:", "", "    1. Claude Pro/Max subscription (OAuth login)",
-         "    2. Anthropic API key (pay-per-token)", "    3. Cancel", "")
-    choice = _ask("  Choice [1/2/3]: ", raw=True, cancel_msg="")
+         "    2. Cancel", "")
+    choice = _ask("  Choice [1/2]: ", raw=True, cancel_msg="")
     if choice is None:
         return False
     if choice == "1":
         return _run_anthropic_oauth_flow(save_env_value)
-    if choice == "2":
-        _say("", "  Get an API key at: https://platform.claude.com/settings/keys", "")
-        api_key = _ask("  API key (sk-ant-...): ", secret=True, cancel_msg="")
-        if api_key is None:
-            return False
-        if not api_key:
-            print("  Cancelled.")
-            return False
-        save_anthropic_api_key(api_key, save_fn=save_env_value)
-        print("  ✓ API key saved.")
-        return True
     print("  No change.")
     return False
 
