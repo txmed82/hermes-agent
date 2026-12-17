@@ -511,6 +511,12 @@ class _TurnRun:
     receipt_attempted: bool = False
 
 
+def _history_rows_active(history: list, active_ids) -> bool:
+    """True when every durable row the in-memory history was stamped with is still active."""
+    active = {int(i) for i in active_ids}
+    return all(rid in active for m in history if isinstance(m, dict) and (rid := _message_row_id(m)) is not None)
+
+
 def _adopt_out_of_band_turns(session: dict) -> None:
     """Fold turns another surface appended to this session (Telegram reply, cron run) into the model-facing
     history before the turn snapshots it. The desktop already repaints them from the DB (#86588); without
@@ -518,7 +524,9 @@ def _adopt_out_of_band_turns(session: dict) -> None:
     Foreign rows are the active rows between the highest ``_row_id`` the agent's own flushes stamped onto
     the in-memory messages (``sync_flushed_message_markers``; a local compaction re-stamps them too) and
     this turn's own user row, which ``_persist_submit_user_row`` already wrote (#111868). When a foreign
-    row is a compaction summary the other surface rewrote the transcript under us, so the in-memory history
+    row is a compaction summary, or a row the in-memory history holds is no longer active (an in-place
+    compaction re-inserts every row without a summary flag), the other surface rewrote the transcript
+    under us, so the in-memory history
     is stale from the root and is re-hydrated from the DB the way ``session.resume`` does. Nothing stamped
     yet (seeded branch before its first turn) means nothing to adopt; a cold resume arrives stamped — but a
     record whose list was rebuilt from provider-format messages carries no stamp at all, so the row-id
@@ -542,18 +550,29 @@ def _adopt_out_of_band_turns(session: dict) -> None:
     # holds none of the foreign rows (Telegram reply, cron) this function exists to adopt and the model
     # silently never sees them (#123545).
     from persistence.conversation.messages import TranscriptRead
+    target_key = _submit_row_target_key(session)
     with _session_db(session) as db, _persistence_for(db) as persistence:
         try:
             newer = persistence.messages.read_transcript(
-                _submit_row_target_key(session), TranscriptRead(after_id=seen)) if persistence is not None else ()
+                target_key, TranscriptRead(after_id=seen)) if persistence is not None else ()
+            newer = [row for row in newer if _foreign(row.id)]
+            # A row this history already holds that is no longer active means another surface
+            # rewrote the transcript under us. An in-place compaction (LCM) re-inserts the whole
+            # transcript above ``seen`` without flagging a summary row, so the summary check alone
+            # appended a second copy of the session: Bot Chat ran on 1,394 + 1,398 messages.
+            stale = bool(newer) and not _history_rows_active(history, persistence.messages.active_message_ids(target_key))
         except Exception:
             logger.debug("out-of-band history probe failed; turn runs on the in-memory history", exc_info=True)
             return
-    newer = [row for row in newer if _foreign(row.id)]
     if not newer:
         return
-    rewritten = any(row.compressed_summary for row in newer)
+    rewritten = stale or any(row.compressed_summary for row in newer)
     rows = _load_durable_truncation_history(session, repair_alternation=rewritten) or []
+    if not rewritten and not _history_rows_active(history, (rid for m in rows if (rid := _message_row_id(m)) is not None)):
+        # The rewrite landed between the probe and this load: the rows above ``seen`` are now its
+        # re-inserted copies, so appending them would double the history after all.
+        rewritten = True
+        rows = _load_durable_truncation_history(session, repair_alternation=True) or []
     keep = _below_ceiling if rewritten else _foreign
     tail = canonicalize_replay_history([m for m in rows if keep(_message_row_id(m))])
     if not tail:

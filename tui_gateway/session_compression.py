@@ -169,7 +169,11 @@ def _apply_live_compression_config(agent: Any, cfg: dict | None) -> None:
         # next access (construction's deferred resolution); re-applies the small-context floor too.
         set_config_context_length(agent, None)
         cc._resolved_context_length = None
-    cc.threshold_tokens_cap = cc._coerce_threshold_tokens_cap(
+    # A plugin engine (LCMEngine) has no coercer of its own and raised here on every TUI prompt;
+    # the built-in rule is a static method.
+    from agent.context_compressor import ContextCompressor
+    coerce = getattr(cc, "_coerce_threshold_tokens_cap", ContextCompressor._coerce_max_tokens)
+    cc.threshold_tokens_cap = coerce(
         compression.get("threshold_tokens", _default_threshold_tokens_cap())
     )
     # Invalidate the cached trigger so the next preflight re-derives from percent/window, then the cap.

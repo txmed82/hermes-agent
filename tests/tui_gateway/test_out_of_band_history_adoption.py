@@ -294,3 +294,76 @@ def test_unstamped_history_equal_to_the_store_is_untouched(tmp_path, monkeypatch
     server._adopt_out_of_band_turns(session)
 
     assert session["history"] == before and session["history_version"] == 0
+
+
+# ── Bot Chat 2026-12-17: an in-place compaction carries no summary flag ──────────
+
+def _in_place_compaction(db) -> None:
+    """LCM's in-place compaction on another surface: every row is archived and the transcript is
+    re-inserted above the live record's newest row id, the summary as an ordinary unflagged row."""
+    rows = conversation(db, "s1", ConversationRequest(repair_alternation=True))
+    rows[0] = {**rows[0], "content": "[Durable Summary] ask0 was answered"}
+    db.messages.compact("s1", [NewMessage.from_live({k: v for k, v in m.items() if not k.startswith("_")})
+                               for m in rows], carried_tail_count=0)
+
+
+def test_in_place_compaction_by_another_surface_is_rehydrated_not_appended(tmp_path, monkeypatch):
+    """The incident: the desktop compacted in place (1,394 rows re-inserted, none flagged as a summary),
+    then the TUI's next prompt appended the whole re-inserted transcript to its stale in-memory copy and
+    the model got 1,394 + 1,398 messages. The history handed to the model must equal the active rows."""
+    db = open_persistence(profile_scope(home=tmp_path))
+    seed_session(db, "s1", "desktop")
+    _seed_exchange(db, 0)
+    _seed_exchange(db, 1)
+    session = _hydrated_record(db, stamped=True)
+    _in_place_compaction(db)
+    _seed_exchange(db, 2)  # the desktop keeps talking on the compacted transcript
+    active = conversation(db, "s1", ConversationRequest(repair_alternation=True))
+    assert len(active) == 12 and len(session["history"]) == 8
+
+    contents = [m.get("content") for m in _desktop_prompt(db, session, monkeypatch, text="from the tui")]
+
+    assert len(contents) == len(active)
+    assert contents == [m.get("content") for m in active]
+    assert contents[0] == "[Durable Summary] ask0 was answered" and contents.count("answer1") == 1
+    # The live record moved onto the store's view (plus this turn's own two rows), not a second copy.
+    assert [m.get("content") for m in session["history"]] == [*contents, "from the tui", "ok"]
+
+
+def test_rows_appended_after_a_live_history_still_append(tmp_path, monkeypatch):
+    """The common case keeps its cheap append: every in-memory row is still active."""
+    db, session = _seed(tmp_path)
+    _bind_db(monkeypatch, db)
+    first = session["history"][0]
+    seed_messages(db, "s1", {"role": "user", "content": "KIWI", "timestamp": 3.0},
+                  {"role": "assistant", "content": "OK", "timestamp": 4.0})
+    server._adopt_out_of_band_turns(session)
+    assert [m["content"] for m in session["history"]] == ["My codeword is MANGO.", "OK", "KIWI", "OK"]
+    assert session["history"][0] is first
+
+
+def test_in_place_compaction_landing_between_probe_and_load_is_not_appended(tmp_path, monkeypatch):
+    """The probe saw ordinary foreign rows (every in-memory row still active), then the other surface's
+    in-place compaction committed before the transcript load: the load's rows above ``seen`` are the
+    re-inserted copies and must replace the history, not be appended to it."""
+    db = open_persistence(profile_scope(home=tmp_path))
+    seed_session(db, "s1", "desktop")
+    _seed_exchange(db, 0)
+    session = _hydrated_record(db, stamped=True)
+    _seed_exchange(db, 1)  # a gateway turn: a plain append the probe sees
+    _bind_db(monkeypatch, db)
+    real_load = server._load_durable_truncation_history
+    fired = []
+
+    def _compaction_lands_first(*args, **kwargs):
+        if not fired:
+            fired.append(1)
+            _in_place_compaction(db)
+        return real_load(*args, **kwargs)
+
+    monkeypatch.setattr(server, "_load_durable_truncation_history", _compaction_lands_first)
+    server._adopt_out_of_band_turns(session)
+
+    active = conversation(db, "s1", ConversationRequest(repair_alternation=True))
+    assert fired and [m.get("content") for m in session["history"]] == [m.get("content") for m in active]
+    assert len(session["history"]) == 8

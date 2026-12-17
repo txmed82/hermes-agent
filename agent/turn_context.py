@@ -1294,6 +1294,12 @@ def build_turn_context(
 
     # Copy so the caller's list is never mutated.
     messages = list(conversation_history) if conversation_history else []
+    # Earlier turns' screenshots past the vision.replay_recent_images window become text stubs before
+    # anything prices, compacts, persists or ingests this history (see stub_aged_history_images). It
+    # edits the shared dicts' content on purpose: the caller's cached history sheds the base64 too.
+    from tools.vision_tools_history_budget import stub_aged_history_images
+    if (_stubbed_images := stub_aged_history_images(messages)):
+        logger.info("history images: %d earlier image(s) replaced by text stubs", _stubbed_images)
     user_msg, pending_cli_message = _stage_turn_user_message(
         agent, user_message, persist_user_message, persist_user_timestamp,
         persist_user_platform_id, persist_user_display_kind, persist_user_display_metadata,
