@@ -529,6 +529,7 @@ class ConversationRequest:
     include_lineage: bool = False
     repair_alternation: bool = False
     include_row_ids: bool = False
+    include_summary_markers: bool = False  # retain the marker even if alternation repair is deferred
 
 
 # Replay dict keys after role, content and the born-durable marker, in emission order, with the record field each maps to.

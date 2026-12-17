@@ -132,7 +132,8 @@ class MessageReadsMixin(MessageBase):
         scope = self._backend.scope
         rows = self._conversation_rows(scope, session_id, request.view, request.include_lineage)
         return _messages(conversation_dicts(rows, include_lineage=request.include_lineage, repair_alternation=request.repair_alternation,
-                                            include_row_ids=request.include_row_ids, include_summary_markers=request.repair_alternation))
+                                            include_row_ids=request.include_row_ids,
+                                            include_summary_markers=request.repair_alternation or request.include_summary_markers))
 
     def read_resume_conversations(self, session_id: SessionId) -> ResumeConversations:
         scope = self._backend.scope

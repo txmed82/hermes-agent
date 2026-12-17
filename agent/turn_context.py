@@ -1294,6 +1294,12 @@ def build_turn_context(
 
     # Copy so the caller's list is never mutated.
     messages = list(conversation_history) if conversation_history else []
+    # Earlier tool screenshots outside the replay window become text before preflight estimation
+    # and compaction. Copy only edited rows so a failed turn cannot mutate the caller's history.
+    from tools.vision_tools_history_budget import stub_aged_history_images
+    if stub_aged_history_images(messages, copy_rows=True):
+        # The flush identifies its already-durable history prefix by dict identity.
+        conversation_history = list(messages)
     user_msg, pending_cli_message = _stage_turn_user_message(
         agent, user_message, persist_user_message, persist_user_timestamp,
         persist_user_platform_id, persist_user_display_kind, persist_user_display_metadata,
