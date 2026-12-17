@@ -96,9 +96,8 @@ def test_default_child_uses_own_declared_backup_once():
     assert resolved == 1 and entry["status"] == "completed" and entry["summary"] == "done"
 
 
-@pytest.mark.parametrize("chain, request_pin", [([], None), ([BACKUP], {"model": "primary"})])
-def test_hard_stop_without_reset_is_not_scheduled(chain, request_pin):
-    calls, resolved, entry = _run(chain, request=request_pin)
+def test_hard_stop_without_reset_is_not_scheduled():
+    calls, resolved, entry = _run([])
     assert calls == [(ULTRA, "primary")] and not resolved
     assert entry["failure_reason"] == "rate_limit"
     assert "failure_resets_at" not in entry
@@ -127,9 +126,22 @@ def test_unavailable_backup_does_not_borrow_from_parent():
     assert classify(entry, None) == ("resumable", "ON_FIX", None)
 
 
-@pytest.mark.parametrize("reason,pool", [("rate_limit", "other"), ("auth", None), ("billing", None),
-                                         ("content_policy_blocked", None)])
-def test_other_pool_and_policy_stops_never_switch(reason, pool):
+def test_task_pin_still_uses_the_routes_declared_backup():
+    # An operator-configured chain is explicit consent: a task pin does not turn the quota stop terminal.
+    calls, resolved, entry = _run([BACKUP], request={"model": "primary"})
+    assert calls == [(ULTRA, "primary"), ("deepseek", "deepseek-flash")]
+    assert resolved == 1 and entry["status"] == "completed"
+
+
+@pytest.mark.parametrize("reason,pool", [("rate_limit", "other"), ("billing", None)])
+def test_other_profile_quota_stops_use_the_declared_backup(reason, pool):
+    calls, resolved, entry = _run([BACKUP], reason=reason, pool=pool)
+    assert calls == [(ULTRA, "primary"), ("deepseek", "deepseek-flash")] and resolved == 1
+    assert not entry.get("monthly_allowance_exhausted")
+
+
+@pytest.mark.parametrize("reason,pool", [("auth", None), ("content_policy_blocked", None)])
+def test_auth_and_policy_stops_never_switch(reason, pool):
     calls, resolved, entry = _run([BACKUP], reason=reason, pool=pool)
     assert calls == [(ULTRA, "primary")] and not resolved
     assert not entry.get("monthly_allowance_exhausted")

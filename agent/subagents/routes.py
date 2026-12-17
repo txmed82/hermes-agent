@@ -201,7 +201,7 @@ def _profile_route(home: Path) -> TaskRoute:
     """The profile's own primary route, resolved inside its scope (its config.yaml + secrets). The
     child never borrows the launching profile's key, pool, fallback chain or reasoning level."""
     from hermes_cli.config import load_config_readonly
-    from hermes_cli.runtime_provider import resolve_runtime_provider
+    from hermes_cli.runtime_provider import resolve_runtime_with_fallback
     from hermes_constants import resolve_reasoning_config
     from agent.subagents.config import ResolvedReasoning, _credential_bundle, _require_pinned_command
     _refuse_under_worker_snapshot(home)
@@ -209,11 +209,18 @@ def _profile_route(home: Path) -> TaskRoute:
         cfg = load_config_readonly() or {}
         request = _profile_model_request(cfg)
         try:
-            rt = resolve_runtime_provider(**request)
+            # The profile's own chain answers when its primary has no usable credential (never OpenRouter).
+            rt, entry = resolve_runtime_with_fallback(cfg, **request)
         except Exception as exc:
             raise DelegationRouteError(f"Profile at {home} has no usable model provider: {exc}") from exc
-        model = request["target_model"] or rt.get("model") or None
         fallback = cfg.get("fallback_providers")
+        if entry is not None:
+            from hermes_cli.fallback_config import get_fallback_chain
+            chain = get_fallback_chain(cfg)
+            fallback = chain[chain.index(entry) + 1:] if entry in chain else []
+            model = str(entry.get("model") or "").strip() or None
+        else:
+            model = request["target_model"] or rt.get("model") or None
     # A named custom provider resolves to provider "custom": keep its name as the identity (as delegation.provider
     # does) so two named providers sharing one URL never lease each other's pool.
     requested = str(rt.get("requested_provider") or "").strip()
@@ -243,11 +250,47 @@ def _with_inherited_fallback(route: dict[str, Any], config: Mapping[str, Any]) -
 def _resolve_route(route: dict[str, Any], parent_agent: Any, backend: str) -> TaskRoute:
     if route.get("profile"):
         return replace(_profile_route(_profile_home(route["profile"])), backend=backend)
-    creds = _resolve_delegation_credentials(route, parent_agent)
+    creds, route = _credentials_or_declared_backup(route, parent_agent)
     if route.get("service_tier") not in (None, ""):
         from agent.subagents.tuning import task_service_tier
         creds = {**creds, **task_service_tier(str(route["service_tier"]), creds, parent_agent)}
     return TaskRoute(creds, route, route.get("reasoning_effort"), None, None, backend)
+
+
+# Keys a fallback entry replaces on a delegation route; everything else (reasoning, tier, limits) is the route's.
+_ENTRY_ROUTE_KEYS = ("provider", "model", "base_url", "api_key", "api_mode", "request_overrides")
+
+
+def _credentials_or_declared_backup(route: dict[str, Any], parent_agent: Any) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The route's credentials, or, when its provider has no usable credential (a typed ``AuthError``: signed
+    out, pool dead or benched), the first entry of the route's own ``fallback_providers`` that resolves. The
+    returned route carries that entry as its provider and the entries after it as its chain. Same walk as the
+    main agent's resolution-time fallback; a misconfiguration (no ``AuthError``) still fails the task."""
+    try:
+        return _resolve_delegation_credentials(route, parent_agent), route
+    except ValueError as primary_exc:
+        from hermes_cli.auth import AuthError
+        chain = route.get("fallback_providers")
+        if not isinstance(primary_exc.__cause__, AuthError) or not isinstance(chain, list):
+            raise
+        from hermes_cli.fallback_config import resolve_entry_api_key
+        for index, entry in enumerate(chain):
+            if not isinstance(entry, dict) or not entry.get("provider") or not entry.get("model"):
+                continue
+            backup = {k: v for k, v in route.items() if k not in _ENTRY_ROUTE_KEYS}
+            backup.update({k: entry[k] for k in _ENTRY_ROUTE_KEYS if entry.get(k) not in (None, "")})
+            if entry_key := resolve_entry_api_key(entry):
+                backup["api_key"] = entry_key
+            backup["fallback_providers"] = chain[index + 1:]
+            try:
+                creds = _resolve_delegation_credentials(backup, parent_agent)
+            except ValueError as fb_exc:
+                logger.debug("Delegation fallback entry %s/%s failed: %s", entry["provider"], entry["model"], fb_exc)
+                continue
+            logger.warning("Delegation provider %s has no usable credential (%s). Falling back to %s/%s",
+                           route.get("provider"), primary_exc.__cause__, entry["provider"], entry["model"])
+            return creds, backup
+        raise
 
 
 def _route_to_task_route(route: dict[str, Any], parent_agent: Any, cache: dict[str, TaskRoute],
@@ -346,4 +389,4 @@ def resolve_task_routes(task_list: list[dict[str, Any]], config: Mapping[str, An
 def route_for_config(routing_cfg: dict[str, Any], parent_agent: Any) -> TaskRoute:
     """The route an internal caller's explicit config block describes (``/review`` ->
     ``auxiliary.review``); bypasses the provider, as those callers own their route."""
-    return TaskRoute(_resolve_delegation_credentials(routing_cfg, parent_agent), routing_cfg)
+    return TaskRoute(*_credentials_or_declared_backup(routing_cfg, parent_agent))

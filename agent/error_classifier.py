@@ -98,6 +98,10 @@ class ClassifiedError:
     should_fallback: bool = False
     # Only the provider profile can attest an account allowance, never a text match or global hook.
     ultra_allowance: bool = False
+    # The provider's own profile hook declared a non-retryable rate-limit / billing stop: a quota that
+    # will not clear within the turn (Ultra monthly allowance, a plan billing wall). Its veto declines
+    # implicit failover only; an operator-configured fallback_providers chain still advances.
+    profile_quota_stop: bool = False
 
     @property
     def is_auth(self) -> bool:
@@ -1254,7 +1258,9 @@ def classify_api_error(
         delay = ctx.get("reset_after_s")
         reset = time.time() + delay if type(delay) in (int, float) and 0 < delay <= 366 * 86400 else None
         verdict = {**verdict, "error_context": {**ctx, "reset_at": reset}}
-    return ClassifiedError(**{**base, **verdict, "ultra_allowance": allowance})
+    quota_stop = (stage is _profile_verdict and verdict.get("reason") in (_R.rate_limit, _R.billing)
+                  and verdict.get("retryable") is False)
+    return ClassifiedError(**{**base, **verdict, "ultra_allowance": allowance, "profile_quota_stop": quota_stop})
 
 
 def _shape_context(c: _Ctx, verdict: Verdict, *, hooked: bool) -> dict[str, Any]:
