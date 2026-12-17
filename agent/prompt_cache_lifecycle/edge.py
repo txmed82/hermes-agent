@@ -3,11 +3,14 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Optional
 
 if TYPE_CHECKING:
     from agent.prompt_cache_lifecycle.warmer import PromptCacheWarmer
+
+logger = logging.getLogger(__name__)
 
 #: A chat is compacted only once its context is at least this share of the compaction threshold.
 COMPACT_CONTEXT_FRACTION = 0.5
@@ -67,6 +70,17 @@ def _compressor_blocked(agent: Any) -> Optional[str]:
     cooldown = getattr(compressor, "get_active_compression_failure_cooldown", None)
     if callable(cooldown) and cooldown():
         return "cooldown"
+    # A context engine's own automatic-compaction hold (LCM-X: a no-progress hold or the back-off after a
+    # repeated retained stop) blocks every automatic attempt in ``_compress_context`` anyway. Asking it here
+    # keeps the cache edge from claiming the stretch and showing a compaction that cannot run after every
+    # settled turn. Read on the type, as the host gate does; a failing read never blocks (today's behaviour).
+    engine_hold = getattr(type(compressor), "_automatic_compression_blocked", None)
+    if callable(engine_hold):
+        try:
+            if engine_hold(compressor) is True:
+                return "engine_hold"
+        except Exception:
+            logger.debug("cache edge: context engine hold read failed", exc_info=True)
     return None
 
 
