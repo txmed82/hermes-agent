@@ -180,6 +180,19 @@ def gateway_runtime(
     raw: Mapping[str, JsonValue] = model_config or {}
     nested = raw.get("gateway_runtime")
     runtime = nested if isinstance(nested, Mapping) else None
+    # An explicit pick (top-level model + provider) wins over a stale nested route.
+    # A fallback turn used to leave gateway_runtime on the old model, so a Pantheon
+    # pick in an ongoing Bot Chat was undone on the next open.
+    picked_model = str(raw.get("model") or "").strip()
+    picked_provider = str(raw.get("provider") or "").strip()
+    # Only a model-stamped nested route can disagree: a route from before the stamp is legacy
+    # and keeps its documented precedence.
+    if (runtime is not None and runtime.get("provider") and str(runtime.get("model") or "").strip()
+            and picked_model and picked_provider
+            and (picked_model, picked_provider.lower()) != (
+                str(runtime.get("model") or "").strip(), str(runtime.get("provider") or "").strip().lower())):
+        return _route({"provider": picked_provider, "model": picked_model,
+                        "base_url": raw.get("base_url"), "api_mode": raw.get("api_mode")}, keep_falsy=False)
     if runtime is not None and runtime.get("provider"):
         return _route(runtime, keep_falsy=True)
     top_level: dict[str, JsonValue] = {key: raw.get(key) for key in _ROUTE_KEYS if raw.get(key)}
@@ -220,8 +233,16 @@ def resume_route(
         config = model_config
     column = (model or "").strip()
     picked = str(config.get("model") or "").strip()
+    picked_provider = str(config.get("provider") or "").strip()
     nested, lock = config.get("gateway_runtime"), config.get("browser_model_lock")
-    if isinstance(nested, Mapping) and nested.get("provider"):
+    nested_disagrees = (
+        isinstance(nested, Mapping) and nested.get("provider") and str(nested.get("model") or "").strip()
+        and picked and picked_provider
+        and (picked, picked_provider.lower()) != (
+            str(nested.get("model") or "").strip(), str(nested.get("provider") or "").strip().lower()))
+    if nested_disagrees:
+        chosen = picked
+    elif isinstance(nested, Mapping) and nested.get("provider"):
         chosen = str(nested.get("model") or "").strip() or column or picked
     elif isinstance(lock, Mapping) and lock.get("confirmed") and str(lock.get("model") or "").strip() == column:
         chosen = column or picked

@@ -822,6 +822,25 @@ def test_resume_route_legacy_rows_written_with_the_column():
     assert resume_route(unconfirmed, model="claude-sonnet-5")[0] == "claude-opus-4"
 
 
+def test_explicit_pick_wins_over_a_stale_stamped_nested_route():
+    # CONTRACT: a pick (top-level model + provider) that disagrees with a model-stamped nested route
+    # wins on resume and in the projected route. A fallback turn used to leave the nested route on the
+    # old model, so a Pantheon pick in an ongoing Bot Chat was undone on the next open.
+    config = {"model": "gpt-6-sol", "provider": "openai-codex", "api_mode": "codex_responses",
+              "gateway_runtime": {"provider": "anthropic", "model": "claude-opus-5-5"}}
+    assert gateway_runtime(config) == GatewayRuntime(provider="openai-codex", api_mode="codex_responses")
+    assert resume_route(config, model="claude-opus-5-5", billing_provider="anthropic") == (
+        "gpt-6-sol", GatewayRuntime(provider="openai-codex", api_mode="codex_responses"))
+    # Provider casing alone is not a disagreement: the nested route keeps its members.
+    same = {"model": "claude-opus-5-5", "provider": "Anthropic",
+            "gateway_runtime": {"provider": "anthropic", "base_url": "", "model": "claude-opus-5-5"}}
+    assert gateway_runtime(same) == GatewayRuntime(provider="anthropic", base_url="")
+    assert resume_route(same, model="x")[0] == "claude-opus-5-5"
+    # A pick without a provider cannot override the nested route.
+    loose = {"model": "gpt-6-sol", "gateway_runtime": {"provider": "anthropic", "model": "claude-opus-5-5"}}
+    assert resume_route(loose, model="x") == ("claude-opus-5-5", GatewayRuntime(provider="anthropic"))
+
+
 def test_resume_route_falls_back_to_the_column_and_reads_a_json_config():
     # CONTRACT: the column is the model only when nothing else names one; model_config may arrive as its JSON text, and unparsable text reads as empty.
     assert resume_route(None, model="m1", billing_provider="nous") == ("m1", GatewayRuntime(provider="nous"))
