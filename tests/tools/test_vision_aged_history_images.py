@@ -143,7 +143,7 @@ def test_durable_rows_compared_by_content_are_left_alone():
     by_digest = {"role": "tool", "tool_call_id": "d1", "content": list(shot), "_db_persisted": True,
                  "_row_id": 8, "_db_row_snapshot": "abc123"}
     history = [by_content, by_digest, *_history(1)]
-    assert budget.stub_aged_history_images(history, keep=1) == 1
+    assert budget.stub_aged_history_images(history, keep=1) == 2
     assert isinstance(by_content["content"], list)
     assert by_digest["content"].startswith("saved to /tmp/s.png\n[image removed")
     assert by_digest["_db_persisted"] is True and by_digest["_row_id"] == 8
@@ -221,10 +221,14 @@ def test_sqlite_compaction_and_reload_keep_only_newest_tool_images(tmp_path, mon
     with open_persistence(profile_scope(home=tmp_path)) as db:
         seed_session(db, "images", "desktop")
         # Reproduce the legacy generation written from the live tool-result list.
-        db.messages.append_batch("images", [NewMessage.from_live(m) for m in _history(7)])
+        history = _history(7)
+        history[2]["content"] = {"_multimodal": True, "content": history[2]["content"]}
+        db.messages.append_batch("images", [NewMessage.from_live(m) for m in history])
         request = ConversationRequest(repair_alternation=True, include_row_ids=True)
         legacy = conversation(db, "images", request)
-        assert _inline(legacy) == [f"cu{n}" for n in range(7)]
+        assert _inline(legacy) == [f"cu{n}" for n in range(1, 7)]
+        assert legacy[2]["content"]["_multimodal"] is True
+        assert legacy[2]["_db_row_snapshot"]
         before = estimate_messages_tokens_rough(legacy)
 
         commit_compaction(None, db, "images", legacy)

@@ -1216,6 +1216,14 @@ _EPHEMERAL_SCAFFOLDING_FLAGS = (
 _IMAGE_PART_TYPES = {"image", "image_url", "input_image"}
 
 
+def tool_image_parts(content: Any) -> Optional[list]:
+    """Return image-bearing tool content parts, either bare or in a multimodal envelope."""
+    parts = content["content"] if _is_multimodal_tool_result(content) else content
+    if isinstance(parts, list) and any(isinstance(p, dict) and p.get("type") in _IMAGE_PART_TYPES for p in parts):
+        return parts
+    return None
+
+
 def _is_ephemeral_scaffolding(msg: Any) -> bool:
     """True when ``msg`` is internal recovery scaffolding that must never reach the durable transcript."""
     return isinstance(msg, dict) and any(msg.get(flag) for flag in _EPHEMERAL_SCAFFOLDING_FLAGS)

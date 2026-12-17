@@ -461,7 +461,12 @@ def _replay_dict(row: _StoredRow, *, include_row_ids: bool, include_summary_mark
     """One stored row as the replay dict (``SessionMessagesMixin._rows_to_conversation``): born durable, present keys only, reasoning on assistant rows."""
     m = copy.deepcopy(row.message)
     msg: dict[str, Any] = {"role": m.role, "content": policy.loaded_view(m.role, m.content), DB_PERSISTED_MARKER_KEY: True}
-    if stamp_snapshot:
+    parts = m.content
+    if isinstance(parts, dict) and parts.get("_multimodal") is True:
+        parts = parts.get("content")
+    image_tool = m.role == "tool" and isinstance(parts, list) and any(
+        isinstance(part, dict) and part.get("type") in {"image", "image_url", "input_image"} for part in parts)
+    if stamp_snapshot or image_tool:
         msg["_db_row_snapshot"] = _row_snapshot(m)
     if include_row_ids:
         msg["_row_id"] = row.id

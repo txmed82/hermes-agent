@@ -10,7 +10,7 @@ from session_rules.turns import (
     _DB_PERSISTED_MARKER as _DB_PERSISTED_MARKER_KEY, MODEL_ONLY_DISPLAY_METADATA_KEY, split_user_originated_turn,
     sanitize_context, MESSAGE_UID, TOOL_CALL_UIDS, index_tool_call_uids, message_uid_or_none, resolve_tool_call_uid,
     mint_uid, coalesce_tool_call_id, COMPRESSED_SUMMARY_METADATA_KEY, INFLIGHT_TASK_RESTATEMENT, _INFLIGHT_TASK_REPLAY_HEADER,
-    restates_inflight_request,
+    restates_inflight_request, tool_image_parts,
 )
 from persistence.sqlite._state.common import _ended_by_compression, _json_or
 from persistence.sqlite._holder import StoreHolder
@@ -1538,7 +1538,7 @@ def _display_set(holder: StoreHolder, sql: str, session_ids: list[str]) -> list[
 def get_messages_as_conversation(holder: StoreHolder, session_id: str, include_ancestors: bool = False,
                                  include_inactive: bool = False, repair_alternation: bool = False,
                                  include_row_ids: bool = False,
-                                 include_compacted: bool = False) -> list[dict[str, Any]]:
+                                 include_compacted: bool = False, include_summary_markers: bool = False) -> list[dict[str, Any]]:
     """Load messages in OpenAI format. ``include_compacted`` (deduped display history) is for DISPLAY reads
     only: the model-fed restore must not regrow what compaction summarized away. ``repair_alternation``
     repairs the loaded list for LIVE REPLAY callers (a durable ``user;user`` pair would re-trigger the
@@ -1552,7 +1552,7 @@ def get_messages_as_conversation(holder: StoreHolder, session_id: str, include_a
         rows = _dedupe_display_generations(holder, rows, drop_removed=display)
     return _rows_to_conversation(holder, rows, session_id=session_id, include_ancestors=include_ancestors,
         repair_alternation=repair_alternation, include_row_ids=include_row_ids,
-        include_summary_markers=repair_alternation or include_row_ids)
+        include_summary_markers=repair_alternation or include_summary_markers)
 
 
 def conversation_revision(holder: StoreHolder, session_id: str, include_ancestors: bool = False) -> tuple:
@@ -1620,13 +1620,9 @@ def _rows_to_conversation(holder: StoreHolder, rows, *, session_id: str, include
         # Underscore-prefixed like ``_row_id``: transports strip it before the wire; compression's
         # assembly copies strip it so rotated child handoffs still flush (_fresh_compaction_message_copy).
         msg = {"role": row["role"], "content": content, _DB_PERSISTED_MARKER_KEY: True}
-        if stamp_snapshot or (
-            # Older compactions persisted raw tool image parts. A model replay may project those
-            # to text while keeping the row address; CAS must still compare the stored bytes.
-            row["role"] == "tool" and isinstance(content, list)
-            and any(isinstance(part, dict) and part.get("type") in ("image", "image_url", "input_image")
-                    for part in content)
-        ):
+        # Older compactions persisted raw tool image parts. A model replay may project those
+        # to text while keeping the row address; CAS must still compare the stored bytes.
+        if stamp_snapshot or (row["role"] == "tool" and tool_image_parts(content) is not None):
             msg[DB_ROW_SNAPSHOT] = transcript_row_snapshot(row)
         # Born durable (#92231): this dict is materialized FROM a durable row, so stamp the persistence
         # marker at the source instead of relying on every restore caller to thread the loaded list back

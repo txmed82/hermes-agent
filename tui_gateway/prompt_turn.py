@@ -567,7 +567,7 @@ def _adopt_out_of_band_turns(session: dict) -> None:
     rewritten = stale or any(row.compressed_summary for row in newer)
     # Check the same set we are about to append: the other surface can commit between reads.
     # Filter before alternation repair so a cloned submit row cannot merge into older history.
-    rows = _load_durable_truncation_history(session, repair_alternation=False)
+    rows = _load_durable_truncation_history(session, repair_alternation=False, include_summary_markers=True)
     if rows is None:
         return
     row_ids = {rid for m in rows if (rid := _message_row_id(m)) is not None}

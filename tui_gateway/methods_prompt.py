@@ -71,7 +71,7 @@ def _find_user_turn_by_row_id(history: list, target_row_id: int):
 
 
 def _load_durable_truncation_history(
-    session: dict, fallback_sid: str = "", repair_alternation: bool = True):
+    session: dict, fallback_sid: str = "", repair_alternation: bool = True, *, include_summary_markers: bool = False):
     """Load the durable live-replay transcript, or None when it cannot be proven safe."""
     # Same stale-key hazard as the submit row and the out-of-band probe: a compression rotation moves the
     # live tip off session_key, and this is the load every adoption path replays from — reading the parent
@@ -85,7 +85,8 @@ def _load_durable_truncation_history(
             if persistence is None:
                 return None
             return [message.as_openai_message() for message in persistence.messages.read_conversation(
-                session_key, ConversationRequest(repair_alternation=repair_alternation, include_row_ids=True))]
+                session_key, ConversationRequest(repair_alternation=repair_alternation, include_row_ids=True,
+                                                 include_summary_markers=include_summary_markers))]
     except Exception:
         logger.debug(
             "prompt.submit: failed loading durable history for session %s", session_key,

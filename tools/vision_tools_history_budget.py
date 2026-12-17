@@ -184,15 +184,6 @@ def resolve_history_inline_images() -> int:
     return resolve_replay_recent_images({"vision": {"replay_recent_images": raw}})
 
 
-def _tool_image_parts(content: Any) -> Optional[list]:
-    """The part list of a tool result that still carries an inline image, else ``None``."""
-    from session_rules.turns import _IMAGE_PART_TYPES, _is_multimodal_tool_result
-    parts = content.get("content") if _is_multimodal_tool_result(content) else content
-    if isinstance(parts, list) and any(isinstance(p, dict) and p.get("type") in _IMAGE_PART_TYPES for p in parts):
-        return parts
-    return None
-
-
 def _call_image_sources(messages: list) -> dict[str, str]:
     """``tool_call_id`` -> image source named in the call's arguments (``vision_analyze(image_url=...)``
     keeps its path there, not in the result text). Any other argument counts only when it names an
@@ -265,14 +256,15 @@ def stub_aged_history_images(messages: list, keep: Optional[int] = None, *, copy
     fenced by its CAS digest, not its content. A durable dict without that digest is left as it is
     (see ``_held_by_content``). Returns the number of images stubbed.
     """
+    from session_rules.turns import _IMAGE_PART_TYPES, tool_image_parts
+
     if keep is None:
         keep = resolve_history_inline_images()
     slots = [(i, m, parts) for i, m in enumerate(messages)
              if isinstance(m, dict) and m.get("role") == "tool"
-             and (parts := _tool_image_parts(m.get("content"))) is not None]
+             and (parts := tool_image_parts(m.get("content"))) is not None]
     if not slots:
         return 0
-    from session_rules.turns import _IMAGE_PART_TYPES
 
     def is_image(part: Any) -> bool:
         return isinstance(part, dict) and part.get("type") in _IMAGE_PART_TYPES
@@ -286,9 +278,9 @@ def stub_aged_history_images(messages: list, keep: Optional[int] = None, *, copy
         if excess <= 0:
             break
         aged = min(excess, sum(is_image(p) for p in parts))
-        excess -= aged
         if _held_by_content(msg):
-            continue
+            continue  # this row keeps its images, so it still counts against the window
+        excess -= aged
         content = msg.get("content")
         text = "\n".join(str(p.get("text") or "") for p in parts
                          if isinstance(p, dict) and p.get("type") in _TEXT_PART_TYPES)
