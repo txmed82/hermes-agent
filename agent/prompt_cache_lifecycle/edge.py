@@ -73,15 +73,27 @@ def _compressor_blocked(agent: Any) -> Optional[str]:
     # A context engine's own automatic-compaction hold (LCM-X: a no-progress hold or the back-off after a
     # repeated retained stop) blocks every automatic attempt in ``_compress_context`` anyway. Asking it here
     # keeps the cache edge from claiming the stretch and showing a compaction that cannot run after every
-    # settled turn. Read on the type, as the host gate does; a failing read never blocks (today's behaviour).
+    # settled turn. Read on the type, as the host gate does, and only when a context engine overrides the
+    # stock ``ContextCompressor`` method: that one is not a pure predicate (it arms and expires the
+    # anti-thrash recovery window and persists it), so a 30 s idle poll must never call it. A failing read
+    # never blocks (today's behaviour).
     engine_hold = getattr(type(compressor), "_automatic_compression_blocked", None)
-    if callable(engine_hold):
+    if callable(engine_hold) and engine_hold is not _stock_compressor_gate():
         try:
             if engine_hold(compressor) is True:
                 return "engine_hold"
         except Exception:
             logger.debug("cache edge: context engine hold read failed", exc_info=True)
     return None
+
+
+def _stock_compressor_gate() -> Any:
+    """The built-in ``ContextCompressor._automatic_compression_blocked`` (None if it cannot be imported)."""
+    try:
+        from agent.context_compressor import ContextCompressor
+    except Exception:
+        return None
+    return getattr(ContextCompressor, "_automatic_compression_blocked", None)
 
 
 def _rough_tokens(agent: Any, messages: Optional[list] = None) -> int:

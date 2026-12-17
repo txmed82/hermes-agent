@@ -58,3 +58,26 @@ def test_an_engine_without_the_hook_compacts_as_before(monkeypatch):
     agent = _spend_budget(_idle_chat(monkeypatch))
     assert not hasattr(type(agent.context_compressor), "_automatic_compression_blocked")
     assert cache_expiry_compaction_due(agent, now=_SENT + 54 * 60) == (True, "due")
+
+
+def test_the_stock_compressor_gate_is_never_called_from_the_edge(monkeypatch):
+    """The built-in ``ContextCompressor`` gate arms and expires the anti-thrash recovery window as a side
+    effect, so the edge must not run it on an idle poll; a compressor that inherits it compacts as before."""
+    from agent.context_compressor import ContextCompressor
+
+    calls = []
+
+    def stock(self, *, ignore_cooldown=False):
+        calls.append(self)
+        return True
+
+    monkeypatch.setattr(ContextCompressor, "_automatic_compression_blocked", stock)
+
+    class _Stock(SimpleNamespace):
+        _automatic_compression_blocked = ContextCompressor._automatic_compression_blocked
+
+    agent = _idle_chat(monkeypatch)
+    agent.context_compressor = _Stock(**vars(agent.context_compressor))
+    _spend_budget(agent)
+    assert cache_expiry_compaction_due(agent, now=_SENT + 54 * 60) == (True, "due")
+    assert calls == []
