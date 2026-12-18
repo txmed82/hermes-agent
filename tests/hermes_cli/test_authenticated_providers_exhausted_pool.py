@@ -103,3 +103,93 @@ def test_picker_shows_exhausted_pool_provider(monkeypatch):
         "Picker must show exhausted-pool providers so the user can select "
         "a different model under the same provider"
     )
+
+
+def _write_auth(path, providers):
+    import json
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"version": 1, "providers": providers, "credential_pool": {}}))
+
+
+@pytest.fixture
+def _root_with_profile(tmp_path, monkeypatch):
+    """A real root + named-profile layout: HERMES_HOME=<root>/profiles/tng, whose own auth.json
+    holds no providers (OAuth logins live only in the root store)."""
+    from hermes_cli import auth
+
+    root = tmp_path / "hermes-root"
+    profile = root / "profiles" / "tng"
+    profile.mkdir(parents=True)
+    (root / "config.yaml").write_text("{}\n")
+    (profile / "config.yaml").write_text("{}\n")
+    _write_auth(profile / "auth.json", {})
+    monkeypatch.setenv("HERMES_HOME", str(profile))
+    monkeypatch.setattr(auth, "_global_auth_store_cache", None, raising=False)
+    yield root, profile
+    monkeypatch.setattr(auth, "_global_auth_store_cache", None, raising=False)
+
+
+def test_profile_store_falls_back_to_root_providers(_root_with_profile):
+    """A provider logged in only at the global root counts as held in a named profile, the same
+    per-provider fallback ``_load_provider_state`` gives the runtime. Without it the model picker
+    dropped Nous from every named profile whose pool entry was exhausted."""
+    from hermes_cli.auth import _global_auth_file_path
+    from hermes_cli.model_switch_providers import _auth_store_has_provider
+
+    root, _profile = _root_with_profile
+    assert _global_auth_file_path() == root / "auth.json"
+    _write_auth(root / "auth.json", {"nous": {"access_token": "t"}})
+
+    assert _auth_store_has_provider("nous") is True
+    assert _auth_store_has_provider("openai-codex") is False
+
+
+def test_profile_store_without_root_login_is_false(_root_with_profile):
+    """Neither the profile nor the root holds the provider: not authenticated (and a missing
+    root store reads as empty)."""
+    from hermes_cli.model_switch_providers import _auth_store_has_provider
+
+    root, _profile = _root_with_profile
+    assert _auth_store_has_provider("nous") is False
+    _write_auth(root / "auth.json", {})
+    assert _auth_store_has_provider("nous") is False
+
+
+def test_root_fallback_never_writes_root_store(_root_with_profile):
+    """The fallback is read-only: the root file's bytes are untouched by the check."""
+    from hermes_cli.model_switch_providers import _auth_store_has_provider
+
+    root, _profile = _root_with_profile
+    _write_auth(root / "auth.json", {"nous": {"access_token": "t"}})
+    before = (root / "auth.json").read_bytes()
+    assert _auth_store_has_provider("nous") is True
+    assert (root / "auth.json").read_bytes() == before
+
+
+def test_non_dict_profile_entry_is_a_miss(_root_with_profile):
+    """Same rule as ``_load_provider_state``: a non-dict profile value does not count as a login
+    and falls through to the root store."""
+    from hermes_cli.model_switch_providers import _auth_store_has_provider
+
+    root, profile = _root_with_profile
+    _write_auth(profile / "auth.json", {"nous": None})
+    _write_auth(root / "auth.json", {})
+    assert _auth_store_has_provider("nous") is False
+    _write_auth(root / "auth.json", {"nous": {"access_token": "t"}})
+    assert _auth_store_has_provider("nous") is True
+
+
+def test_default_mode_reads_only_its_own_store(_root_with_profile, monkeypatch):
+    """In default mode (HERMES_HOME is the root) there is no global fallback path."""
+    from hermes_cli.auth import _global_auth_file_path
+    from hermes_cli.model_switch_providers import _auth_store_has_provider
+
+    root, profile = _root_with_profile
+    monkeypatch.setenv("HERMES_HOME", str(root))
+    _write_auth(root / "auth.json", {})
+    _write_auth(profile / "auth.json", {"nous": {"access_token": "t"}})
+    assert _global_auth_file_path() is None
+    assert _auth_store_has_provider("nous") is False
+    _write_auth(root / "auth.json", {"nous": {"access_token": "t"}})
+    assert _auth_store_has_provider("nous") is True
