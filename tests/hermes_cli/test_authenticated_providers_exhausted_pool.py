@@ -167,6 +167,19 @@ def test_root_fallback_never_writes_root_store(_root_with_profile):
     assert (root / "auth.json").read_bytes() == before
 
 
+def test_non_dict_profile_entry_is_a_miss(_root_with_profile):
+    """Same rule as ``_load_provider_state``: a non-dict profile value does not count as a login
+    and falls through to the root store."""
+    from hermes_cli.model_switch_providers import _auth_store_has_provider
+
+    root, profile = _root_with_profile
+    _write_auth(profile / "auth.json", {"nous": None})
+    _write_auth(root / "auth.json", {})
+    assert _auth_store_has_provider("nous") is False
+    _write_auth(root / "auth.json", {"nous": {"access_token": "t"}})
+    assert _auth_store_has_provider("nous") is True
+
+
 def test_default_mode_reads_only_its_own_store(_root_with_profile, monkeypatch):
     """In default mode (HERMES_HOME is the root) there is no global fallback path."""
     from hermes_cli.auth import _global_auth_file_path

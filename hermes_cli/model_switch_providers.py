@@ -307,16 +307,16 @@ def _auth_store_has_provider(*keys: str) -> bool:
     In profile mode the global-root ``auth.json`` is consulted read-only when the profile store
     lacks the key, the same per-provider fallback ``_load_provider_state`` gives the runtime: an
     OAuth login held only at the root (the usual layout) must list the provider in a profile's
-    picker exactly as it does in the root's. In default mode there is no global path, so only
-    the one store is read."""
+    picker exactly as it does in the root's. Like ``_load_provider_state``, only a dict entry
+    counts as held: a non-dict profile value (null, string) is a miss that falls through to the
+    root. In default mode there is no global path, so only the one store is read."""
     try:
-        from hermes_cli.auth import _load_auth_store, _load_global_auth_store
+        from hermes_cli.auth import _load_auth_store, _load_global_auth_store, _provider_state_in
         store = _load_auth_store()
-        providers_store = store.get("providers", {}) if store else {}
-        if isinstance(providers_store, dict) and any(k in providers_store for k in keys):
+        if any(_provider_state_in(store, k) is not None for k in keys):
             return True
-        global_providers = _load_global_auth_store().get("providers")
-        return isinstance(global_providers, dict) and any(k in global_providers for k in keys)
+        global_store = _load_global_auth_store()
+        return any(_provider_state_in(global_store, k) is not None for k in keys)
     except Exception as exc:
         logger.debug("Auth store check failed for %s: %s", keys[0] if keys else "", exc)
         return False
