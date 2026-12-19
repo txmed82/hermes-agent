@@ -196,3 +196,63 @@ async def test_no_confirmation_without_exact_note_readback(chat, monkeypatch):
     assert await asyncio.to_thread(scheduler.drain_delivery_queue, {}, asyncio.get_running_loop()) == 0
     history = authority.persistence.messages.read_resume_conversations(ref.session_id)
     assert len(history.display) == 1 and not history.model
+
+
+@pytest.mark.asyncio
+async def test_observer_timeout_does_not_cancel_inflight_write(chat, monkeypatch):
+    import threading
+    from cron import scheduler_delivery
+    from hermes_constants import get_hermes_home
+
+    authority, ref, schedule, _ = chat
+    job = await _fire(authority, monkeypatch, 'Cloudy')
+    job['deliver'] = 'telegram:12345,bot-chat:weather'
+    monkeypatch.setattr('hermes_cli.profiles.profile_exists', lambda name: True)
+    monkeypatch.setattr('hermes_cli.profiles.get_profile_dir', lambda name: get_hermes_home())
+    phone = []
+    monkeypatch.setattr(scheduler_delivery, '_prepare_target_delivery',
+                        lambda job, target, **kw: phone.append((target['platform'], target['chat_id'])))
+    _queue(job, 'Cloudy')
+    monkeypatch.setattr(SessionAuthority, '_schedule', schedule)
+    entered, release = threading.Event(), threading.Event()
+    messages = type(authority.persistence.messages)
+    append = messages.append_completion_note
+
+    def hold(self, *args):
+        entered.set()
+        assert release.wait(10)
+        return append(self, *args)
+
+    monkeypatch.setattr(messages, 'append_completion_note', hold)
+    submit = asyncio.run_coroutine_threadsafe
+    observers = []
+
+    def timeout(coro, loop):
+        observer = submit(coro, loop)
+        observers.append(observer)
+
+        def expire(seconds):
+            assert entered.wait(5)
+            raise TimeoutError
+
+        patch.setattr(observer, 'result', expire)
+        return observer
+
+    with monkeypatch.context() as patch:
+        patch.setattr(asyncio, 'run_coroutine_threadsafe', timeout)
+        try:
+            await asyncio.to_thread(scheduler.drain_delivery_queue, {}, asyncio.get_running_loop())
+        finally:
+            release.set()
+    status = delivery_queue.get_status(job['execution_id'])
+    assert status and status['status'] == 'failed' and 'TimeoutError' in status['error']
+    assert phone == [('telegram', '12345')]
+    observer, = observers
+    assert not observer.cancelled()
+    await asyncio.wait_for(asyncio.wrap_future(observer), 5)
+    db = authority.persistence
+    row, = db.admissions.list(session_id=ref.session_id, pending_only=False)
+    assert row.outcome == 'completed' and not db.admissions.list(session_id=ref.session_id, pending_only=True)
+    saved = db.admissions.settled_result(admission_id=row.admission_id)
+    assert saved and saved.result and saved.result['result']['report_row']
+    assert len(db.messages.read_resume_conversations(ref.session_id).display) == 1

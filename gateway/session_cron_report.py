@@ -143,11 +143,8 @@ def deliver_report(job, content, profile):
         authority, loop = owner
         redacted = _redact_cron_payload(content, 'scheduled report')
         future = asyncio.run_coroutine_threadsafe(_deliver(authority, job['id'], key, redacted), loop)
-        try:
-            future.result(60)
-        except TimeoutError:
-            future.cancel()  # stop observing; a committed FIFO note still belongs to the owner
-            raise
+        # An observer deadline is not permission to interrupt the owner's FIFO write.
+        future.result(60)
     except Exception as exc:  # health: allow BLE001 -- never leak transport exception text or report content to the job ledger
         return f'Bot Chat report not confirmed ({type(exc).__name__})'
     return None
