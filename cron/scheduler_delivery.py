@@ -792,15 +792,15 @@ def bot_chat_message(job: dict, content: str) -> str:
 
 def _deliver_to_bot_chat(job: dict, content: str, profile: str, *,
                          for_failure: bool = False) -> Optional[str]:
-    """Admit job output to the target profile's authority as a real inbound Bot Chat turn.
+    """Admit an inbound Bot Chat turn, or confirm an opted-in display-only scheduler report.
 
-    None means the target's durable receipt is settled (or a failure notice was recorded as
-    ``suppressed`` — a durable disposition, never a send — and flagged on the job); anything
-    else is an explicit unverified status string so Optional[str] callers cannot misreport
-    admission as delivery. ``profile`` is ``""`` for the job's own profile. There is no
-    second-writer fallback: a target whose authority is not ready gets the payload parked under
-    the same delivery id (``cron.bot_chat_legacy.defer``) and admitted by a later tick.
+    ``profile=""`` means this profile. None means settled or durably suppressed, not just
+    queued. Ordinary turns can park under the same delivery id for a later tick; no second
+    writer ever takes over the transcript.
     """
+    if not for_failure and job.get("_bot_chat_report") is True:
+        from gateway.session_cron_report import deliver_report
+        return deliver_report(job, content, profile)
     import hashlib
     import json
     import uuid

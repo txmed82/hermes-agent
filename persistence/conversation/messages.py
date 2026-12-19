@@ -817,6 +817,7 @@ class TranscriptRead:
     latest: bool = False
     after_id: Optional[MessageId] = None
     include_lineage: bool = False
+    include_reports: bool = False  # UI only: retain passive notes even without earlier compacted turns
 
     def __post_init__(self) -> None:
         if self.after_id is not None and (self.latest or self.offset):
@@ -977,7 +978,7 @@ class MessageRepository(Protocol):
         ...
 
     def append_completion_note(self, session_id: SessionId, admission_id: str, content: str, display_kind: str, metadata: Mapping[str, JsonValue]) -> MessageId:
-        """Record an unviewed completion's note once as a ``user`` row, keyed by ``admission_id`` (stored as ``metadata.completion_admission``) over the compression lineage, with the guards of ``append_delegation_delivery``."""
+        """Record a completion once (a display-only archived system row for ``cron_report``, otherwise a user row), keyed by ``admission_id`` (stored as ``metadata.completion_admission``) over the compression lineage, with the guards of ``append_delegation_delivery``."""
         ...
 
     def replace_transcript(self, session_id: SessionId, messages: Sequence[NewMessage], mode: ReplaceMode, *, reject_active_turn_lease: bool = False) -> ReplaceResult:

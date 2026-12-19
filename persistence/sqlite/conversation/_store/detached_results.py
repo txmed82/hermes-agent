@@ -39,13 +39,15 @@ def append_completion_note(holder: StoreHolder, session_id: str, admission_id: s
 
 def _append_detached_result(holder: StoreHolder, session_id: str, content: str, display_kind: str, metadata: dict[str, Any],
                             match_sql: str, params: tuple) -> int:
-    """Record a result that arrived between turns as a user row once, including replay after rotation: a row
+    """Record a result that arrived between turns once, including replay after rotation: a row
     ``match_sql`` (a condition on ``m``) finds in the compression lineage is returned instead. Check and insert
     share the writer transaction, so independent gateway processes cannot duplicate it; a live turn refuses it."""
     from persistence.sqlite.conversation._store.messages_sql import _INSERT_MESSAGE_SQL
     msg = {"content": content, "display_kind": display_kind, "display_metadata": metadata}
     stamp_message_uid(msg)  # a fresh occurrence: mint its durable id
-    row = _message_row_params(holder, session_id, "user", msg, None, time.time(), keep_reasoning=True)
+    report = display_kind == "cron_report"
+    role = "system" if report else "user"
+    row = _message_row_params(holder, session_id, role, msg, None, time.time(), keep_reasoning=True)
 
     def _do(conn):
         existing = conn.execute(_LINEAGE_MATCH_SQL + match_sql + " LIMIT 1", (session_id, *params)).fetchone()
@@ -53,6 +55,10 @@ def _append_detached_result(holder: StoreHolder, session_id: str, content: str, 
             return existing[0]
         _check_transcript_write_guards(holder, conn, session_id, None, reject_active_turn_lease=True)
         msg_id = conn.execute(_INSERT_MESSAGE_SQL, row).lastrowid
+        if report:
+            # Archive in the insert transaction. Even the first resume after a crash must never
+            # see the report as model context. The display projection keeps archived rows.
+            conn.execute("UPDATE messages SET active=0, compacted=1 WHERE id=?", (msg_id,))
         _bump_session_counters(conn, session_id, 1, 0, unit=True)
         return msg_id
 
