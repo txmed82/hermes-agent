@@ -2995,6 +2995,13 @@ def _save_compose_deliver(
                 _delivery_lane_value(job, for_failure=not d.success)) == "local":
             return
         queued_job = dict(job)
+        # Freeze the opt-in with the successful send. A restart or config change must not
+        # turn an already queued passive report into an inbound agent instruction.
+        queued_job.pop('_bot_chat_report', None)
+        if d.success:
+            reports = (load_config_readonly().get('cron') or {}).get('bot_chat_reports')
+            if isinstance(reports, list) and job['id'] in reports:
+                queued_job['_bot_chat_report'] = True
         if d.failure_incident_id:
             queued_job["_failure_incident_id"] = d.failure_incident_id
         # The queue row IS the send: publish it under the same fence as a direct send, so a claim

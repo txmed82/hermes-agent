@@ -780,6 +780,25 @@ a reply from the CLI or TUI keeps the run read-only.
 - **Queued is not completed.** Cron records receipt IDs and `queued`/`claimed` statuses in `last_delivery_queued`, with delivery outcome `queued` (neither delivered nor failed). A successful job shows `delivery_queued`; genuine errors on other targets still take precedence as delivery failures. The bot may complete later. The durable receipt in the target profile's `runtime/bot_live_delivery/<receipt-id>.json` is authoritative for the turn itself. For an agent job the send rides the gateway delivery queue, and once the gateway has handed it to the bot the run settles to `ok` (accepted, not answered) while `last_delivery_queued` keeps the receipt; a refused hand-off settles to `delivery_failed`. Script-only (`no_agent`) Bot Chat deliveries stay `delivery_queued`: cron never rewrites that history when the bot's turn later completes.
 - Rechecking the same execution inspects its existing receipt, even if the owner has disappeared. It never falls back to another writer after acceptance. `failed`, `cancelled`, or `ambiguous` receipts are not automatically replayed; inspect the chat and receipt before intentionally starting new work. Each new cron execution has a distinct delivery ID.
 
+#### Display a scheduled report without a follow-up turn
+
+For an agent job already targeting its own `bot-chat`, list its job ID under
+`cron.bot_chat_reports` in the owning profile's `config.yaml` (default `[]`):
+
+```yaml
+cron:
+  bot_chat_reports: ["forecast-job"]
+```
+
+This mode requires a built-in scheduled fire and an existing, locally owned Bot Chat.
+The gateway checks the successful final against the scheduler receipt and posts a redacted
+system notice in history, outside model context. Reopen the chat to see the report. The
+receipt confirms a stored notice, not a push notification or a human read. If the owner,
+target or receipt cannot be verified the report fails closed, never as an agent turn.
+A busy chat may finish writing the note after confirmation times out; check history before
+retrying. Empty or silent responses stay silent. Failure notices and non-Bot Chat destinations
+keep their usual routing. Do not use this mode for manual or cross-profile delivery.
+
 ### Routing intent (`all`)
 
 `all` lets you ship one cron job to every messaging channel you have configured, without having to enumerate them by name. It is **resolved at fire time**, so a job created before you wired up Telegram will pick up Telegram on the next tick after you set `TELEGRAM_HOME_CHANNEL`.

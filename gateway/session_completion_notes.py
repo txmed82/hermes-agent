@@ -30,7 +30,7 @@ _NOTED_PRODUCERS = frozenset({'async_delegation', 'completion', 'watch_match', '
 # A cron result for a local chat (``session_cron.deliver_to_local_chat``) is finished text: a note
 # with or without a viewer, since a turn over it would only spend a model call (#143547 CRON-11).
 # A plugin card (``gateway/plugin_cards.py``) is never a turn either, on a local or a messaging route.
-_ALWAYS_NOTED = frozenset({'cron', 'plugin-card'})
+_ALWAYS_NOTED = frozenset({'cron', 'plugin-card', 'cron-report'})
 _NATIVE_NOTED = frozenset({'plugin-card'})
 # Failed-delegation wakes one session may run in a row with nobody watching. A woken parent that
 # re-dispatches into the same failure (billing, a usage limit) would otherwise wake itself forever; past
@@ -121,6 +121,11 @@ async def note_if_unviewed(authority, ref, row):
     if descriptor is None:
         return None
     from gateway.session_runtime_workers import tracked_write
+    if _producer(descriptor['identity']) == 'cron-report':
+        # Never fall through to a turn, even on missing live state or a refused readback.
+        from gateway.session_cron_report import write_report
+        await write_report(authority, ref, row)
+        return ''
     if (live is None or (live.subscribers and _producer(descriptor['identity']) not in _ALWAYS_NOTED)
             or _wakes_unviewed_parent(authority, ref.session_id, live, descriptor)):
         # The claim left a closed row closed for a note; the turn reopens it as any first turn does.

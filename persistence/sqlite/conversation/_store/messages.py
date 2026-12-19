@@ -1373,7 +1373,8 @@ def _active_clause(include_inactive: bool, include_compacted: bool) -> str:
 
 def get_messages(holder: StoreHolder, session_id: str, include_inactive: bool = False, include_compacted: bool = False,
                  limit: Optional[int] = None, offset: int = 0, latest: bool = False,
-                 after_id: Optional[int] = None, include_ancestors: bool = False) -> list[dict[str, Any]]:
+                 after_id: Optional[int] = None, include_ancestors: bool = False,
+                 include_reports: bool = False) -> list[dict[str, Any]]:
     """Load messages in insertion order (id, never timestamp: clocks regress). ``include_inactive``:
     rewind rows too; ``include_compacted``: compaction-archived display history (not rewind rows).
     ``latest`` pages back from the newest but returns chronological order; ``after_id``: keyset paging.
@@ -1387,6 +1388,8 @@ def get_messages(holder: StoreHolder, session_id: str, include_inactive: bool = 
     if after_id is not None and include_ancestors:
         raise ValueError("after_id is incompatible with include_ancestors (merged-lineage reads use offset paging)")
     active_clause = _active_clause(include_inactive, include_compacted)
+    if include_reports and not (include_compacted or include_inactive):
+        active_clause = " AND (active = 1 OR (compacted = 1 AND display_kind = 'cron_report' AND role = 'system'))"
     # Ancestor expansion uses the resume lineage (explicit /branch copies stay single-session).
     session_ids = _resume_lineage_ids(holder, session_id) if include_ancestors else [session_id]
     if len(session_ids) > 1:

@@ -830,7 +830,7 @@ async def get_session_messages(
         # (#51058).
         rows = store.messages.read_transcript(sid, TranscriptRead(
             view=TranscriptView.DISPLAY if include_compacted else TranscriptView.ACTIVE, limit=_limit,
-            offset=offset, latest=latest_page, include_lineage=True))
+            offset=offset, latest=latest_page, include_lineage=True, include_reports=True))
         return sid, _limit, [row.as_wire_row() for row in rows]
 
     result = await asyncio.to_thread(_with_db, profile, _read, read_only=True)

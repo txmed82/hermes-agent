@@ -499,7 +499,7 @@ class SQLiteMessageRepository:
                 session_id, include_inactive=request.view is TranscriptView.ALL,
                 include_compacted=request.view is TranscriptView.DISPLAY, limit=request.limit, offset=request.offset,
                 latest=request.latest, after_id=None if request.after_id is None else int(request.after_id),
-                include_ancestors=request.include_lineage)
+                include_ancestors=request.include_lineage, include_reports=request.include_reports)
         return tuple(_transcript_row(row) for row in rows)
 
     def active_message_ids(self, session_id: SessionId) -> tuple[MessageId, ...]:
