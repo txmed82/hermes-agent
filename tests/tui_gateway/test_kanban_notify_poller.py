@@ -142,6 +142,22 @@ class TestCollectKanbanNotifications:
         assert len(rows) == 1
         assert rows[0]["last_event_id"] > pre_cursor
 
+    def test_block_claim_respects_stamped_profile_for_same_key(self, tmp_path):
+        from gateway.warning_notifications import DiagnosticText
+
+        with closing(kbc.connect()) as conn:
+            tid = kb.create_task(conn, title="Build preview", assignee="worker")
+            kbn.add_notify_sub(conn, task_id=tid, platform="tui", chat_id=SESSION_KEY, notifier_profile="owner")
+            assert kb.block_task(conn, tid, kind="transient", reason="Waiting for test fixture")
+            assert kb.unblock_task(conn, tid)
+            assert kb.claim_task(conn, tid)
+            assert _collect_kanban_notifications(dict(_session(), profile_home=tmp_path / "profiles" / "other")) == []
+            origin = dict(_session(), profile_home=tmp_path / "profiles" / "owner")
+            (notice,) = _collect_kanban_notifications(origin)
+            assert isinstance(notice, DiagnosticText) and "was blocked" in notice
+            assert "Waiting for test fixture" in notice and "needs_input" not in notice
+            assert _collect_kanban_notifications(origin) == []
+
     def test_non_tui_subscription_does_not_open_board_writable(self):
         tid = _create_subscribed_task(platform="telegram", chat_id="chat-1")
         # New subs start caught up at creation time (issue #29905); record the
@@ -240,6 +256,28 @@ class TestFormatKanbanEventText:
     SUB = {"task_id": "t_abc123"}
     TASK = SimpleNamespace(title="build the thing", assignee="worker", result=None)
 
+    def test_block_reason_is_untrusted_single_line_or_recoverable(self):
+        def render(reason, kind="needs_input"):
+            ev = SimpleNamespace(kind="blocked", payload={"kind": kind, "reason": reason})
+            return _format_kanban_event_text(self.SUB, self.TASK, ev, "main")
+
+        url = "https://sample:" + "dummy" + "@example.org/"
+        text = render(f"\x1b[31mRésumé?\r\n\u202e /tmp/private.txt {url}\x00\u200b")
+        assert text and text.isprintable() and "Résumé?" in text
+        assert "untrusted" in text and "dummy" not in text and "private.txt" not in text
+        assert "界" * 160 in render("界" * 160)
+        for reason in (None, "\x00\t\u202e", "界" * 161, "Decision needed: " + "x" * 160,
+                       "Decision needed: A? " + "x" * 160 + " Decision needed: B?"):
+            text = render(reason)
+            assert "incomplete" in text and "Decision needed:" not in text
+            assert "kanban_show(board='main', task_id='t_abc123')" in text
+        diagnostic = render("Error " + "x" * 130 + " " + url + "tail" * 40, "transient")
+        assert "kanban_show" not in diagnostic and "needs_input" not in diagnostic
+        assert "dummy" not in diagnostic and "tail" * 10 not in diagnostic
+        assert 0 < len(diagnostic.split("(untrusted): ")[1]) <= 160
+        # Normalization must not pull previously hidden diagnostic details into the preview.
+        assert "hidden" not in render("Timeout" + " " * 160 + "hidden", "transient")
+
     def test_triage_reason_is_bounded_plain_text(self):
         reason = "missing\x1b[31m input\nhttps://user:dummy@example.org/ " + "x" * 200 + "tail"
         ev = SimpleNamespace(kind="block_loop_detected", payload={"reason": reason})
@@ -331,6 +369,56 @@ class TestNotificationPollerLoopKanbanWiring:
         task = kb.get_task(conn, tid)
         assert task and task.status == "triage"
         return tid, previous, stop.id
+
+    def test_long_block_receipt_recovers_exact_event_after_busy_turn(self):
+        import json
+
+        from gateway.warning_notifications import DiagnosticText
+        from tools.kanban_tools import _handle_show
+
+        kb.create_board("preview")
+        reason = "Awaiting scoped input. " + "Placeholder detail. " * 10 + "Decision needed: permit the test?"
+        with closing(kbc.connect(board="preview")) as conn:
+            tid = kb.create_task(conn, title="Build preview", assignee="worker")
+            kbn.add_notify_sub(conn, task_id=tid, platform="tui", chat_id=SESSION_KEY)
+            assert kb.claim_task(conn, tid)
+            assert kb.block_task(conn, tid, kind="needs_input", reason=reason)
+            (stop,) = [e for e in kb.list_events(conn, tid) if e.kind == "blocked"]
+            assert _collect_kanban_notifications(_session("other")) == []
+            session = self._poller_session(running=True)
+            with (
+                patch.object(server, "_emit") as emit,
+                patch.object(server, "_run_prompt_submit", return_value=True) as submit,
+            ):
+                server._notif_poll_kanban("origin", session)
+                submit.assert_not_called()
+                emit.assert_called_once()
+                event, sid, payload = emit.call_args.args
+                assert (event, sid) == ("status.update", "origin")
+                text = payload["text"]
+                assert not isinstance(text, DiagnosticText)
+                assert "[preview]" in text and tid in text
+                assert "incomplete" in text and "needs_input" in text and "untrusted" in text
+                assert "Placeholder" not in text and "permit" not in text
+                task = kb.get_task(conn, tid)
+                assert task and task.status == "blocked"
+                assert kb.unblock_task(conn, tid)
+                assert kb.claim_task(conn, tid)
+                session["running"] = False
+                server._notif_poll_kanban("origin", session)
+                assert submit.call_args.args[1:] == ("origin", session, text)
+                assert "was blocked" in text and "current status" in text
+                lookup = dict(board="preview", task_id=tid, event_before=stop.id + 1, event_limit=1)
+                assert f"kanban_show(board='preview', task_id='{tid}', event_before={stop.id + 1}, event_limit=1)" in text
+                state = json.loads(_handle_show(lookup))
+                assert state["task"]["status"] == "running"
+                (entry,) = state["events"]
+                assert entry["id"] == stop.id and entry["payload"]["reason"] == reason
+                session["running"] = False
+                server._notif_poll_kanban("origin", session)
+                submit.assert_called_once()
+                emit.assert_called_once()
+                assert not session["_kanban_pending"]
 
     def test_repeated_block_wakes_only_origin_once_when_idle(self):
         kb.create_board("preview")

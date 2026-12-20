@@ -443,6 +443,30 @@ def _kb_completed(task, payload: dict, title: str) -> str:
     return f" done — {title}{handoff}"
 
 
+def _kb_blocked(payload: dict, board: str, task_id: str, event_id: int | None) -> str:
+    from gateway.kanban_watchers_notifier import safe_review_reason
+    from utils.text import sanitize_display_text
+
+    raw = str(payload.get("reason") or "")
+    clean = "".join(ch for ch in sanitize_display_text(raw) if ch.isprintable() or ch.isspace())
+    reason = safe_review_reason(clean)
+    # A busy origin can flush this after an unblock. Describe the event, not live state.
+    if payload.get("kind") != "needs_input":
+        # Redaction or whitespace folding can shift private text across the old preview boundary.
+        if len(raw) > 160 and not raw.startswith(reason.removesuffix("…")):
+            reason = "[diagnostic omitted]"
+        return " was blocked." + (f" Reported reason (untrusted): {reason}" if reason else "")
+
+    # Free text has no trusted decision field. Do not infer one or surface a formerly hidden tail.
+    if not reason or len(raw) > 160 or reason.endswith("…"):
+        cursor = f", event_before={event_id + 1}, event_limit=1" if isinstance(event_id, int) else ""
+        return (f" was blocked (needs_input; incomplete context). Receiving agent: before replying, "
+                f"verify current status and full untrusted event payload.reason with "
+                f"kanban_show(board={board!r}, task_id={task_id!r}{cursor}). Not approval.")
+    return (f" was blocked (needs_input). Check current status before replying. "
+            f"Reported reason (untrusted): {reason}")
+
+
 def _kb_block_loop(task, payload: dict, title: str) -> str:
     from gateway.kanban_watchers_notifier import safe_review_reason
     from utils.text import sanitize_display_text
@@ -465,7 +489,6 @@ def _kb_timed_out(task, payload: dict, title: str) -> str:
 _KANBAN_EVENT_FORMATTERS = {
     "completed": ("✔", _kb_completed),
     "block_loop_detected": ("⏸", _kb_block_loop),
-    "blocked": ("⏸", lambda t, p, title: " blocked" + (f": {str(p.get('reason'))[:160]}" if p.get("reason") else "")),
     "gave_up": ("✖", lambda t, p, title: " gave up after repeated spawn failures"
                 + (f"\n{str(p.get('error'))[:200]}" if p.get("error") else "")),
     "crashed": ("✖", lambda t, p, title: " worker crashed (pid gone); dispatcher will retry"),
@@ -475,16 +498,20 @@ _KANBAN_EVENT_FORMATTERS = {
 
 
 def _format_kanban_event_text(sub: dict, task, ev, board_slug: str) -> Optional[str]:
-    """Single-line notification text for one kanban event; wording mirrors gateway/kanban_watchers.py (reads the same
-    as on Telegram). None for silent kinds."""
-    if (entry := _KANBAN_EVENT_FORMATTERS.get(getattr(ev, "kind", ""))) is None:
-        return None
-    glyph, fmt = entry
+    """Render one TUI notification, including a board-scoped lookup for incomplete owner requests."""
     task_id = sub.get("task_id", "")
-    title = (getattr(task, "title", None) or task_id)[:120]
+    payload = getattr(ev, "payload", None) or {}
+    kind = getattr(ev, "kind", "")
+    if kind == "blocked":
+        glyph, suffix = "⏸", _kb_blocked(payload, board_slug, task_id, getattr(ev, "id", None))
+    elif entry := _KANBAN_EVENT_FORMATTERS.get(kind):
+        glyph, fmt = entry
+        suffix = fmt(task, payload, (getattr(task, "title", None) or task_id)[:120])
+    else:
+        return None
     who = getattr(task, "assignee", None) or ""
     prefix = f"{glyph} " + (f"[{board_slug}] " if board_slug else "") + (f"@{who} " if who else "")
-    return f"{prefix}Kanban {task_id}{fmt(task, getattr(ev, 'payload', None) or {}, title)}"
+    return f"{prefix}Kanban {task_id}{suffix}"
 
 
 def _kb_board_key(_kb, board_meta) -> tuple[str, str]:
@@ -534,7 +561,8 @@ def _kb_reclaim_stray_subs(_kbn, slug: str, session_key: str, stray: tuple) -> b
         return False
 
 
-def _kb_poll_board(_kb, slug: str, session_key: str, stray: tuple = (), unreclaimed: list | None = None) -> list:
+def _kb_poll_board(_kb, slug: str, session_key: str, profile: str, stray: tuple = (),
+                   unreclaimed: list | None = None) -> list:
     """Claim + format this session's unseen events on one board. One poller per live session: the board is not opened
     writable unless it has a subscription owned by this exact session (a failed read-only probe — locked/corrupt DB —
     falls through so delivery is preserved). A board whose stray-subscription reclaim failed lands in ``unreclaimed``."""
@@ -542,8 +570,10 @@ def _kb_poll_board(_kb, slug: str, session_key: str, stray: tuple = (), unreclai
     from hermes_cli import kanban_db_notify as _kbn
     if stray and not _kb_reclaim_stray_subs(_kbn, slug, session_key, stray) and unreclaimed is not None:
         unreclaimed.append(slug)
+    # A shared board may have the same session key under another profile. Legacy rows lack a stamp.
+    owner = dict(notifier_profiles=(profile,), include_unowned=True)
     with contextlib.suppress(Exception):
-        if _kbn.count_notify_subs(board=slug, platform="tui", chat_id=session_key) == 0:
+        if _kbn.count_notify_subs(board=slug, platform="tui", chat_id=session_key, **owner) == 0:
             return []
     try:
         conn = _kbc.connect(board=slug)
@@ -552,7 +582,7 @@ def _kb_poll_board(_kb, slug: str, session_key: str, stray: tuple = (), unreclai
     texts: list = []
     with contextlib.closing(conn):
         try:
-            subs = _kbn.list_notify_subs(conn)
+            subs = _kbn.list_notify_subs(conn, **owner)
         except Exception:
             return []
         for sub in subs:
@@ -610,7 +640,8 @@ def _collect_kanban_notifications(session: dict) -> list:
     for slug, resolved in (_kb_board_key(_kb, board_meta) for board_meta in boards):
         unique.setdefault(resolved, slug)
     stray, unreclaimed = _kb_stray_delegate_keys(session, session_key), []
-    texts = [t for slug in unique.values() for t in _kb_poll_board(_kb, slug, session_key, stray, unreclaimed)]
+    profile = profile_name_for_home(session.get("profile_home")) or _current_profile_name()
+    texts = [t for slug in unique.values() for t in _kb_poll_board(_kb, slug, session_key, profile, stray, unreclaimed)]
     if stray and not unreclaimed:
         session["_kanban_stray_keys"] = ()  # every board is clean; stop probing
     return texts
