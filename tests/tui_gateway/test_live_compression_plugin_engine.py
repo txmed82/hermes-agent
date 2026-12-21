@@ -111,6 +111,46 @@ def test_plugin_engine_context_pin_edit_reaches_the_engine(monkeypatch):
     assert len(engine.update_calls) == 1
 
 
+def test_plugin_engine_pin_removal_reinfers_the_window(monkeypatch):
+    """Removing model.context_length hands the engine the window re-inferred from model metadata."""
+    agent, engine = _engine_session(config_context_length=200_000)
+    from agent import agent_init, model_metadata
+
+    seen = {}
+
+    def _fake_ctx(model, **kwargs):
+        seen.update(kwargs)
+        return 512_000
+
+    monkeypatch.setattr(agent_init, "config_context_length_for_runtime", lambda _agent, _cfg=None: None)
+    monkeypatch.setattr(model_metadata, "get_model_context_length", _fake_ctx)
+    _apply_live_compression_config(agent, {"compression": {}})
+
+    assert seen["config_context_length"] is None
+    assert agent._config_context_length is None
+    assert [call["context_length"] for call in engine.update_calls] == [512_000]
+
+
+def test_plugin_engine_failed_update_keeps_pin_and_thresholds(monkeypatch):
+    """A failed update_model must not leave the cached pin or thresholds ahead of the engine's window."""
+    agent, engine = _engine_session(config_context_length=600_000)
+    from agent import agent_init
+
+    def _boom(*_a, **_k):
+        raise RuntimeError("engine refused")
+
+    monkeypatch.setattr(agent_init, "config_context_length_for_runtime", lambda _agent, _cfg=None: 200_000)
+    monkeypatch.setattr(engine, "update_model", _boom)
+    with pytest.raises(RuntimeError, match="engine refused"):
+        _apply_live_compression_config(
+            agent, {"model": {"context_length": 200_000},
+                    "compression": {"model_thresholds": {"unset-test-model": 0.6}}})
+
+    assert agent._config_context_length == 600_000
+    assert "model_thresholds" not in vars(engine)
+    assert engine.context_length == 600_000
+
+
 def test_plugin_engine_model_thresholds_edit_re_resolves(monkeypatch):
     agent, engine = _engine_session()
 

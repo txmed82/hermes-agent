@@ -115,24 +115,19 @@ def _apply_live_engine_config(agent: Any, cc: Any, cfg: dict, compression: dict)
     if ignored:
         import logging  # local: direct (non-rebound) calls have no server ``logger`` global (#115572)
         logging.getLogger("tui_gateway.server").info(
-            "compression.%s apply to the built-in compressor only; context engine %r keeps its own settings",
-            ", compression.".join(ignored), getattr(cc, "name", type(cc).__name__),
+            "Context engine %s keeps its own settings; these compression keys apply to the built-in compressor only: %s",
+            getattr(cc, "name", type(cc).__name__), ", ".join(ignored),
         )
-    needs_update = False
     raw_thresholds = compression.get("model_thresholds")
     thresholds = {
         str(k): float(v) for k, v in raw_thresholds.items() if isinstance(v, (int, float)) and not isinstance(v, bool)
     } if isinstance(raw_thresholds, dict) else {}
     current = getattr(cc, "model_thresholds", None)
     # Construction hands over non-empty overrides only; an emptied section must stop steering too.
-    if thresholds != (current or {}) and (thresholds or current):
-        cc.model_thresholds = thresholds
-        needs_update = True
+    thresholds_changed = thresholds != (current or {}) and bool(thresholds or current)
     new_ctx = config_context_length_for_runtime(agent, cfg)
-    if new_ctx != getattr(agent, "_config_context_length", None):
-        set_config_context_length(agent, new_ctx)
-        needs_update = True
-    if not needs_update:
+    pin_changed = new_ctx != getattr(agent, "_config_context_length", None)
+    if not (thresholds_changed or pin_changed):
         return
     # Same resolution as construction and the model-switch path: the engine re-derives its trigger
     # from the window (an absent pin re-infers it from model metadata).
@@ -148,11 +143,27 @@ def _apply_live_engine_config(agent: Any, cc: Any, cfg: dict, compression: dict)
         api_key=api_key if isinstance(api_key, str) else "", config_context_length=new_ctx,
         provider=getattr(agent, "provider", "") or "", custom_providers=custom_providers,
     )
-    cc.update_model(
-        model=getattr(agent, "model", "") or "", context_length=context_length,
-        base_url=getattr(agent, "base_url", "") or "", api_key=api_key,
-        provider=getattr(agent, "provider", "") or "", api_mode=getattr(agent, "api_mode", "") or "",
-    )
+    # Thresholds go on before update_model (construction's order: its first resolution sees them);
+    # the pin mirror is written only once the engine took the new window, so a failed update leaves
+    # the session's cached pin and the engine's window in agreement.
+    had_thresholds = "model_thresholds" in vars(cc)
+    if thresholds_changed:
+        cc.model_thresholds = thresholds
+    try:
+        cc.update_model(
+            model=getattr(agent, "model", "") or "", context_length=context_length,
+            base_url=getattr(agent, "base_url", "") or "", api_key=api_key,
+            provider=getattr(agent, "provider", "") or "", api_mode=getattr(agent, "api_mode", "") or "",
+        )
+    except Exception:
+        if thresholds_changed:
+            if had_thresholds:
+                cc.model_thresholds = current
+            else:
+                vars(cc).pop("model_thresholds", None)
+        raise
+    if pin_changed:
+        set_config_context_length(agent, new_ctx)
 
 
 def _apply_live_compression_config(agent: Any, cfg: dict | None) -> None:
