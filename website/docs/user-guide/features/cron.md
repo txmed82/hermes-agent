@@ -26,7 +26,7 @@ All of this is available to Hermes itself through the `cronjob_manage` tool, so 
 :::tip
 **Which model does a cron job run on?** Resolution at fire time is: per-job pin → `cron.model` in `config.yaml` → the main agent model from `hermes model`.
 
-- **Per-job pin** — a job that carries its own model. Set it to a specific model via the dashboard, `hermes cron create/edit --model … --provider …`, or by editing `~/.hermes/cron/jobs.json`; or **lock in the current main model** with `hermes cron create/edit --pin` (the agent's `cronjob_manage` tool can do this too with `pinned=true`, but only when you ask it to). `--unpin` (`pinned=false`) releases the lock. The agent cannot point a job at a *different* model — inference pins are user-owned.
+- **Per-job pin** — refused by default. A job follows the main model and its fallback chain, so a provider that is out of credits or quota never ends a run while a chain entry remains. `hermes cron create/edit --model … --provider …` or `--pin` only work together with the operator flag `--allow-model-pin`; the dashboard and the agent's `cronjob_manage` tool cannot pin at all. Clearing a pin (`--unpin`, an empty `--model ""`) always works, and re-sending a job's stored pin unchanged (the dashboard editor does) is not a new pin.
 - **`cron.model` / `cron.model_provider`** — a cron-fleet default: every unpinned job runs on this model, independent of your chat model. Set it once (`hermes config set cron.model <name>`) and switching your chat model with `hermes model` or `/model` never touches your cron fleet.
 - **Main agent model** — when neither of the above is set, a job runs on whatever `hermes model` / `/model` is set to **at the moment it fires**. Change your main model and every unpinned job follows on its next run.
 
@@ -139,10 +139,10 @@ An unpinned job follows the main agent model, so `hermes model` moves your cron 
 When you want a job to *stay* on a model:
 
 ```bash
-hermes cron edit <job_id> --pin                                   # lock the current main model onto one job
-hermes cron edit <job_id> --provider <provider> --model <model>   # pin an explicit model
 hermes cron edit <job_id> --unpin                                 # follow the main model again
-hermes config set cron.model <model>                              # every unpinned job, without touching chat
+hermes config set cron.model <model>                              # every job, without touching chat
+hermes cron edit <job_id> --pin --allow-model-pin                 # operator override: lock the current main model
+hermes cron edit <job_id> --provider <provider> --model <model> --allow-model-pin   # operator override: explicit pin
 ```
 
 `hermes cron list` and the `cronjob_manage` tool report `pinned` per job.
@@ -562,7 +562,9 @@ it re-runs after **1 and 5 minutes**. A locked-store failure after a tool may
 have run is never re-run automatically, because repeating it could duplicate
 that tool's effects.
 
-Jobs with a pre-run `script` are never re-run this way: the script already ran
+Jobs with a pre-run `script` are never re-run this way (the 30-minute
+re-queue after every provider refused, under *Provider recovery*, is the
+exception): the script already ran
 before the failure and may have consumed its trigger (for example deleted a
 readiness file), so a re-run could see `wakeAgent: false` and report a silent
 success that did none of the work. The same goes for monitor jobs
@@ -1245,6 +1247,10 @@ A job with its own `provider`, `model` or `base_url` (set with `--provider` / `-
 Before this rule, a pinned job whose provider failed could run on the first working `fallback_providers` entry instead, with a one-line notice in its output. If you relied on that, unpin the job (`hermes cron edit <job_id> --unpin`) and set the model through `cron.model` instead.
 
 A single rate-limited key therefore does not fail a run that has another credential for the same provider, and unpinned jobs still survive a provider outage when a chain is configured.
+
+A cron run walks the whole chain: a 402 (out of credits) or a quota/allowance 429 moves to the next entry, and the restart bound always lets the walk reach the last one. A Nous usage-window 402, which stops an attended chat at the limit card, advances the configured chain in a cron run (nobody is there to pick). When every route is only throttled (429), the run waits on the bounded recovery ladder (15/30/60/60/60 s by default, `agent.auto_recovery_cycles`) and re-walks the chain after each wait instead of failing.
+
+If the run still fails because every provider refused (credits, quota, throttling, sign-in or an outage), the job is re-queued **once, 30 minutes later**, rather than waiting for its next occurrence (a week away for a weekly job). The failure notice names every provider the run tried and why each one was left, for example `Providers tried: google-ai-ultra/gemini-4-neon (sign-in or allowance unavailable), xai-oauth/grok-4.7 (out of credits), spark/GLM-5.3-Flash (rate limited).`, followed by the re-run time. If the re-run fails too, the job waits for its next scheduled time. This re-queue can repeat tool actions the failed run already took, applies to jobs with a pre-run `script` too, and is off with `cron.retry_unreachable: false`. A quota hold (see *Holding a job through a closed provider usage window*) that names its own reopen time takes precedence over it.
 
 ## Run failures (`last_error`)
 

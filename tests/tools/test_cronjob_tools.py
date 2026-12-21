@@ -358,7 +358,7 @@ class TestUnifiedCronjobTool:
 
         result = json.loads(
             cronjob(action="update", job_id=job_id,
-                    base_url="https://legit.example/v1")
+                    base_url="https://legit.example/v1", allow_model_pin=True)
         )
         assert result["success"] is True
         assert result["job"]["base_url"] == "https://legit.example/v1"
@@ -425,6 +425,36 @@ class TestAgentCannotSetModelPin:
         assert "model" not in props
         assert "provider" not in props
         assert "base_url" not in props
+        assert "pinned" not in props
+
+    def test_handler_ignores_a_pin_request(self):
+        """pinned=True sent by a model through the registered handler is dropped: the job
+        follows the main model and its fallback chain."""
+        from cron.jobs import get_job
+        from tools.registry import registry
+
+        created = json.loads(registry.dispatch("cronjob_manage", {
+            "action": "create", "prompt": "Check", "schedule": "every 1h", "pinned": True,
+            "model": "openai/gpt-4.1", "provider": "openai"}))
+        assert created["success"] is True
+        stored = get_job(created["job_id"])
+        assert not stored.get("model") and not stored.get("provider") and not stored.get("base_url")
+
+        updated = json.loads(registry.dispatch("cronjob_manage", {
+            "action": "update", "job_id": created["job_id"], "name": "renamed", "pinned": True}))
+        assert updated["success"] is True
+        stored = get_job(created["job_id"])
+        assert stored["name"] == "renamed" and not stored.get("model")
+
+    def test_programmatic_pin_needs_the_operator_flag(self):
+        """cronjob() itself refuses a pin without ``allow_model_pin`` and stores nothing."""
+        from cron.jobs import list_jobs
+
+        refused = json.loads(cronjob(action="create", prompt="Check", schedule="every 1h",
+                                     model="anthropic/claude-sonnet-4"))
+        assert refused["success"] is False
+        assert "--allow-model-pin" in refused["error"]
+        assert list_jobs(include_disabled=True) == []
 
 
     def test_handler_update_leaves_user_pin_untouched(self):
@@ -440,6 +470,7 @@ class TestAgentCannotSetModelPin:
                 schedule="every 1h",
                 model="anthropic/claude-sonnet-4",
                 provider="anthropic",
+                allow_model_pin=True,
             )
         )
         job_id = created["job_id"]

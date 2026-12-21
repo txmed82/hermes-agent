@@ -43,7 +43,7 @@ def main():
                     except Exception as exc:
                         raise RuntimeError("Connection error.") from exc
 
-            job = jobs.create_job(prompt="Check status", schedule="every 1h", model="local-probe", deliver="local")
+            job = jobs.create_job(prompt="Check status", schedule="every 1h", model="local-probe", deliver="local", allow_model_pin=True)
             with patch.object(scheduler, "_resolve_cron_agent_setup", connection_failure):
                 success, output, response, error = scheduler.run_job(job)
             path = jobs.save_job_output(job["id"], output)

@@ -24,6 +24,29 @@ def tmp_cron_dir(tmp_path, monkeypatch):
 
 class TestCronCommandLifecycle:
 
+    def test_edit_refuses_a_model_pin_without_the_operator_flag(self, tmp_cron_dir, capsys):
+        job = create_job(prompt="Daily report", schedule="every 1h")
+        parser = argparse.ArgumentParser(prog="hermes")
+        subparsers = parser.add_subparsers(dest="command")
+        build_cron_parser(subparsers, cmd_cron=cron_command)
+
+        args = parser.parse_args(["cron", "edit", job["id"], "--model", "new-model", "--provider", "nous"])
+        assert cron_command(args) == 1
+
+        unchanged = get_job(job["id"])
+        assert not unchanged.get("model") and not unchanged.get("provider")
+        assert "--allow-model-pin" in capsys.readouterr().out
+
+    def test_create_refuses_a_model_pin_without_the_operator_flag(self, tmp_cron_dir, capsys):
+        parser = argparse.ArgumentParser(prog="hermes")
+        subparsers = parser.add_subparsers(dest="command")
+        build_cron_parser(subparsers, cmd_cron=cron_command)
+
+        args = parser.parse_args(["cron", "create", "every 1h", "Daily report", "--pin"])
+        assert cron_command(args) == 1
+        assert list_jobs(include_disabled=True) == []
+        assert "--allow-model-pin" in capsys.readouterr().out
+
     def test_edit_persists_user_owned_inference_pins(self, tmp_cron_dir, capsys):
         job = create_job(prompt="Daily report", schedule="every 1h")
         parser = argparse.ArgumentParser(prog="hermes")
@@ -39,6 +62,7 @@ class TestCronCommandLifecycle:
                 "new-model",
                 "--provider",
                 "nous",
+                "--allow-model-pin",
             ]
         )
         cron_command(args)

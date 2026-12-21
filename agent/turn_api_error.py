@@ -276,8 +276,17 @@ def _configured_quota_backup(agent: Any, classified: Any) -> bool:
     *implicit* failover. An operator-configured ``fallback_providers`` chain is explicit, so it
     advances for every caller that carries one (main agent, cron job, delegated child). Only the
     provider's own profile verdict qualifies: an independent plugin hook veto, and auth or policy
-    stops, stay closed (#132337)."""
-    return getattr(classified, "profile_quota_stop", False) is True and agent._has_pending_fallback()
+    stops, stay closed (#132337).
+
+    A cron run also advances on a usage-window refusal (the Nous plan-limit 402, which declines
+    fallback so an attended user can pick from the limit card): an unattended run has no card
+    and no one to ask, so the configured chain is its only way to finish."""
+    if not agent._has_pending_fallback():
+        return False
+    if getattr(classified, "profile_quota_stop", False) is True:
+        return True
+    return (getattr(agent, "platform", None) == "cron"
+            and bool((getattr(classified, "error_context", None) or {}).get("usage_window")))
 
 
 def _bench_quota_stopped_credential(agent: Any, classified: Any, reset_at: Any) -> None:

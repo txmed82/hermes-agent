@@ -1870,23 +1870,31 @@ def _candidate_pool_exhausted(agent, fb_provider: str, fb_model: str) -> bool:
 def _should_skip_fallback_candidate(agent, fb: dict, fb_key: tuple, fb_provider: str, fb_model: str, unavailable: set) -> bool:
     """True when the entry is already unavailable, malformed, locally unusable, or resolves
     to the backend that just failed (falling back to it would loop the failure)."""
+    return _fallback_candidate_skip_reason(agent, fb, fb_key, fb_provider, fb_model, unavailable) is not None
+
+
+def _fallback_candidate_skip_reason(
+    agent, fb: dict, fb_key: tuple, fb_provider: str, fb_model: str, unavailable: set,
+) -> Optional[str]:
+    """Why the walk passes over this entry, ``None`` when it is a candidate. ``""`` = skipped
+    without being a provider the run tried (malformed, or the very route that just failed)."""
     if fb_key in unavailable:
         logger.debug("Fallback skip: %s previously marked unavailable", fb_key)
-        return True
+        return "unavailable earlier in this run"
     if not fb_provider or not fb_model:
-        return True
+        return ""
     from agent.fallback_cooldown import _is_entitlement_rejected
     if _is_entitlement_rejected(agent, fb_provider, fb_model):
         logger.info("Fallback skip: %s/%s was rejected as unentitled for this account", fb_provider, fb_model)
-        return True
+        return "model not included in the plan"
     if _candidate_pool_exhausted(agent, fb_provider, fb_model):
         logger.warning("Fallback skip: %s/%s credential pool is exhausted (every entry in cooldown)", fb_provider, fb_model)
-        return True
+        return "every login out of credits or cooling down"
     local_skip_reason = _fallback_entry_unavailable_without_network(agent, fb)
     if local_skip_reason:
         unavailable.add(fb_key)
         logger.warning("Fallback skip: %s/%s is not locally usable (%s); suppressing for this session", fb_provider, fb_model, local_skip_reason)
-        return True
+        return f"not usable here: {local_skip_reason}"
     # Identity semantics (axes, shim aliases, credential surfaces, multi-endpoint pools)
     # are owned by agent.backend_identity — do not re-implement comparisons here.
     # Skip entries that resolve to the same backend that just failed — falling back to it loops the failure.
@@ -1899,8 +1907,8 @@ def _should_skip_fallback_candidate(agent, fb: dict, fb_key: tuple, fb_provider:
         logger.warning(
             "Fallback skip: chain entry %s/%s resolves to the same backend as the current one (%s)",
             fb_provider, fb_model, current_ident.base_url or current_ident.provider)
-        return True
-    return False
+        return ""
+    return None
 
 
 def _update_fallback_context_compressor(agent) -> None:
@@ -1977,6 +1985,9 @@ def try_activate_fallback(agent, reason: FailoverReason | None = None, reset_at=
     from agent.fallback_notice import announce_fallback_switch, fallback_trigger_text
     if switch_deferred_by_reset(agent, reason, reset_at):
         return False
+    from agent.route_attempts import record_route_attempt
+    # The route being left, then every entry passed over: a failed cron run names them all.
+    record_route_attempt(agent, getattr(agent, "provider", ""), getattr(agent, "model", ""), reason or "failed")
     cooldown_seconds = _arm_rate_limit_cooldown(agent, reason, reset_at=reset_at)
     while True:
         if agent._fallback_index >= len(agent._fallback_chain):
@@ -1989,7 +2000,10 @@ def try_activate_fallback(agent, reason: FailoverReason | None = None, reset_at=
         unavailable = agent._unavailable_fallback_keys
         fb_provider = (fb.get("provider") or "").strip().lower()
         fb_model = (fb.get("model") or "").strip()
-        if _should_skip_fallback_candidate(agent, fb, fb_key, fb_provider, fb_model, unavailable):
+        skip_reason = _fallback_candidate_skip_reason(agent, fb, fb_key, fb_provider, fb_model, unavailable)
+        if skip_reason is not None:
+            if skip_reason:
+                record_route_attempt(agent, fb_provider, fb_model, skip_reason)
             continue
 
         try:
@@ -1998,6 +2012,7 @@ def try_activate_fallback(agent, reason: FailoverReason | None = None, reset_at=
             if bound is None:
                 logger.warning("Fallback to %s failed: provider not configured", fb_provider)
                 unavailable.add(fb_key)
+                record_route_attempt(agent, fb_provider, fb_model, "not configured")
                 continue
             old_model, old_provider = bound
             fb_model = agent.model  # normalized by the binder
@@ -2028,6 +2043,7 @@ def try_activate_fallback(agent, reason: FailoverReason | None = None, reset_at=
             if fb_provider == "nous":
                 unavailable.add(fb_key)
             logger.error("Failed to activate fallback %s: %s", fb_model, e)
+            record_route_attempt(agent, fb_provider, fb_model, "could not start")
             continue  # try next in chain
 
 

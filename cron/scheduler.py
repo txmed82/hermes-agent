@@ -261,6 +261,54 @@ def _should_yield_tick_to_fresh_gateway() -> tuple[str, str] | None:
     return skew
 
 
+def _seed_route_attempts(agent: Any, attempts: Any) -> None:
+    """Hand the routes pre-agent resolution passed over to the agent's ledger, so a later
+    failure names them ahead of the ones the agent's own fallback walk tried."""
+    try:
+        from agent.route_attempts import record_route_attempt
+        for entry in attempts or ():
+            if isinstance(entry, dict):
+                record_route_attempt(agent, entry.get("provider"), entry.get("model"), entry.get("outcome"))
+    except Exception:
+        logger.debug("route attempts not seeded", exc_info=True)
+
+
+def _record_providers_tried(job: dict, exc: BaseException, agent: Any, result: Any) -> None:
+    """On a provider-exhaustion failure, stamp ``job["_providers_tried"]`` (never persisted; the
+    bookkeeping tail pops it) with every route the run tried, ending with the route that failed
+    last, for the owner's notice."""
+    from agent.route_attempts import describe_route_attempts, last_route, record_route_attempt, route_attempts
+    from cron.unreachable_retry import providers_exhausted_reason
+
+    reason = providers_exhausted_reason(exc, result)
+    if not reason:
+        return
+    if agent is not None:
+        current = (str(getattr(agent, "provider", "") or ""), str(getattr(agent, "model", "") or ""))
+        if last_route(route_attempts(agent)) != current:
+            record_route_attempt(agent, current[0], current[1], reason)
+        attempts = route_attempts(agent)
+    else:
+        attempts, cur = [], exc
+        seen: set[int] = set()
+        while cur is not None and id(cur) not in seen and not attempts:
+            seen.add(id(cur))
+            attempts = list(getattr(cur, "route_attempts", None) or [])
+            cur = cur.__cause__ or cur.__context__
+    tried = describe_route_attempts(attempts)
+    if tried:
+        job["_providers_tried"] = tried
+
+
+def _providers_exhausted_lines(job: dict) -> str:
+    """``Providers tried: ...`` plus, when one is planned, the 30-minute re-queue time."""
+    tried = job.get("_providers_tried") or ""
+    if job.get("_providers_exhausted"):
+        from cron.unreachable_retry import providers_exhausted_notice
+        return providers_exhausted_notice(job, tried)
+    return f"\nProviders tried: {tried}." if tried else ""
+
+
 def _summarize_cron_failure_for_delivery(job: dict, error: str | None) -> str:
     """One-line failure notice for chat delivery (full details stay in the run output).
 
@@ -1706,6 +1754,14 @@ def _resolve_job_runtime(job: dict, job_id: str, jc: _CronJobConfig) -> tuple[di
             raise RuntimeError(format_runtime_provider_error(resolve_exc)) from resolve_exc
 
         chain = _job_fallback_chain(job, jc.cfg) or []
+        from agent.route_attempts import outcome_words
+        # Routes this resolution passed over, for the failure notice (agent/route_attempts.py).
+        attempts = [{
+            "provider": str(requested or (jc.model_cfg.get("provider") if isinstance(jc.model_cfg, dict) else "")
+                            or ""),
+            "model": str(model or ""),
+            "outcome": "sign-in or allowance unavailable" if is_auth else outcome_words("timeout"),
+        }]
         logger.warning(
             "Job '%s': primary provider resolve failed (%s: %s), %s",
             job_id, "auth" if is_auth else "transient network", resolve_exc,
@@ -1734,10 +1790,14 @@ def _resolve_job_runtime(job: dict, job_id: str, jc: _CronJobConfig) -> tuple[di
                 runtime["_fallback_notice"] = pre_agent_fallback_notice(
                     requested or (jc.model_cfg.get("provider") if isinstance(jc.model_cfg, dict) else ""),
                     model, runtime.get("provider"), fb_model)
+                runtime["_route_attempts"] = attempts
                 return runtime, fb_model
             except Exception as fb_exc:
                 logger.debug("Job '%s': fallback %s failed: %s", job_id, fb_provider, fb_exc)
-        raise RuntimeError(format_runtime_provider_error(resolve_exc)) from resolve_exc
+                attempts.append({"provider": fb_provider, "model": fb_model, "outcome": "could not start"})
+        unresolved = RuntimeError(format_runtime_provider_error(resolve_exc))
+        unresolved.route_attempts = attempts  # type: ignore[attr-defined]
+        raise unresolved from resolve_exc
 
 
 def _load_credential_pool(runtime: dict, job_id: str):
@@ -2322,6 +2382,7 @@ class _CronAgentSetup:
     fallback_model: Any = None
     credential_pool: Any = None
     fallback_notice: Optional[str] = None
+    route_attempts: Any = None
 
 
 def _resolve_cron_agent_setup(job: dict, job_id: str, job_name: str, jc) -> _CronAgentSetup:
@@ -2348,6 +2409,7 @@ def _resolve_cron_agent_setup(job: dict, job_id: str, job_name: str, jc) -> _Cro
 
     setup.runtime, setup.model = _resolve_job_runtime(job, job_id, jc)
     setup.fallback_notice = setup.runtime.pop("_fallback_notice", None)
+    setup.route_attempts = setup.runtime.pop("_route_attempts", None) or []
     setup.reasoning_config = _resolve_job_reasoning_config(
         job, _cfg if isinstance(_cfg, dict) else {}, str(setup.model)
     )
@@ -2491,6 +2553,7 @@ def run_job(
         _session_db = _open_cron_session_db(job)
         agent = _construct_cron_agent(AIAgent, job, _cfg, setup, workdir=scope.workdir, session_id=_cron_session_id,
                                       session_db=_session_db, persistence=_session_db)
+        _seed_route_attempts(agent, setup.route_attempts)
         _audit = _FireAudit(job, job_id, model)
 
         result = _run_agent_with_watchdog(
@@ -2537,6 +2600,10 @@ def run_job(
             _hold_s = hold_seconds_from_failure(e)
             if _hold_s:
                 job["_quota_hold_seconds"] = _hold_s
+                # The provider named when its window reopens: that hold, not a blind 30-minute
+                # re-queue, decides the next fire.
+                job.pop("_providers_exhausted", None)
+            _record_providers_tried(job, e, agent, result)
         except Exception:  # classification must never mask the real failure
             logger.debug("Job '%s': unreachable-failure classification failed", job_id)
         # No audit row when we failed before the agent existed; the audit write must never raise.
@@ -2839,6 +2906,8 @@ def _compose_run_delivery(
                 _summarize_cron_failure_for_delivery(job, error) + _failure_streak_nudge(job)
                 # The one alert on entering a provider-window hold says so (#89376).
                 + hold_notice(job, job.get("_quota_hold_seconds"))
+                # Every provider the run tried, and the one 30-minute re-queue when it is planned.
+                + _providers_exhausted_lines(job)
             )
     return deliver_content, blocked_config, blocked_config_silent, incident_acked, failure_incident_id
 

@@ -36,7 +36,7 @@ from cron.constants import CLAIM_TTL_INACTIVITY_HEADROOM, FIRE_CLAIM_SKEW_SECOND
 from cron.env_settings import cron_env_setting
 from cron.jobs_invariants import _validate_job_mode_invariants, validate_schedule_knobs
 from cron.jobs_tristate import normalize_catch_up as _normalize_catch_up, normalize_wrap_response
-from cron.jobs_model_pin import _main_model_pin
+from cron.jobs_model_pin import _main_model_pin, pin_changes, refuse_model_pin
 from cron.jobs_normalize import (
     _normalize_base_url, _normalize_context_from, _normalize_failure_deliver, _normalize_job_optional_text,
 )
@@ -1802,6 +1802,7 @@ def create_job(
     timezone: Optional[str] = None,
     grace_minutes: Optional[int] = None,
     wrap_response: Optional[bool] = None,
+    allow_model_pin: bool = False,
 ) -> dict[str, Any]:
     """Create a new cron job and return the stored record.
 
@@ -1814,7 +1815,11 @@ def create_job(
     interpreter: absolute/``~`` Python for ``.py`` script/monitor_script, validated at run time
     (a venv can be rebuilt or moved after creation). timezone: IANA key pinning the schedule's
     wall clock (None/'' = inherit the profile zone). grace_minutes: catch-up window override
-    (0 = never catch up). wrap_response: None inherits cron.wrap_response, a bool overrides it."""
+    (0 = never catch up). wrap_response: None inherits cron.wrap_response, a bool overrides it.
+    model/provider/base_url/pinned: refused unless ``allow_model_pin`` (cron/jobs_model_pin.py):
+    a job follows the main model and its fallback chain."""
+    refuse_model_pin({"model": model, "provider": provider, "base_url": base_url, "pinned": pinned},
+                     allow_model_pin=allow_model_pin)
     if not isinstance(paused, bool):
         raise ValueError("paused must be a boolean.")
     if paused_reason is not None and not isinstance(paused_reason, str):
@@ -1998,7 +2003,8 @@ def _apply_pin_update(job: dict[str, Any], updates: dict[str, Any]) -> None:
         if not _normalize_job_optional_text(job.get("model")):
             updates["provider"], updates["model"] = _main_model_pin()
     else:
-        updates["provider"], updates["model"] = None, None
+        # A bare endpoint is part of the same route: releasing the pin releases it too.
+        updates["provider"], updates["model"], updates["base_url"] = None, None, None
 
 
 def _normalize_job_updates(job: dict[str, Any], updates: dict[str, Any]) -> None:
@@ -2083,14 +2089,20 @@ def _fill_missing_next_run(updated: dict[str, Any]) -> None:
     updated["next_run_at"] = next_run
 
 
-def update_job(job_id: str, updates: dict[str, Any]) -> Optional[dict[str, Any]]:
-    """Update a job by ID, refreshing derived schedule fields when needed."""
+def update_job(
+    job_id: str, updates: dict[str, Any], *, allow_model_pin: bool = False,
+) -> Optional[dict[str, Any]]:
+    """Update a job by ID, refreshing derived schedule fields when needed. Setting a new per-job
+    model/provider/base_url or ``pinned=True`` is refused unless ``allow_model_pin``; clearing one
+    (empty value, ``pinned=False``) or re-sending the stored value is always allowed
+    (cron/jobs_model_pin.py)."""
     # ``id`` is a path component under OUTPUT_DIR — changing it would leak path-escape values.
     bad_fields = _IMMUTABLE_JOB_FIELDS.intersection(updates or {})
     if bad_fields:
         raise ValueError(f"Cron job field(s) cannot be updated: {', '.join(sorted(bad_fields))}")
 
     def apply(jobs, i, job):
+        refuse_model_pin(pin_changes(job, updates or {}), allow_model_pin=allow_model_pin)
         _rederive_repeat_for_schedule_change(job, updates)
         _normalize_job_updates(job, updates)
         _apply_pin_update(job, updates)
@@ -2459,6 +2471,7 @@ def mark_job_run(
     execution_id: Optional[str] = None,
     model_unreachable: bool = False,
     storage_busy: bool = False,
+    providers_exhausted: bool = False,
     ladder_rung: bool = False,
     quota_hold_seconds: Optional[float] = None,
     recover_consumed_fire: bool = False,
@@ -2478,6 +2491,10 @@ def mark_job_run(
     cron/unreachable_retry.py — instead of waiting a full period. ``ladder_rung``: this run IS
     one of those re-runs (``is_retry_run``); its occurrence already counted, so
     ``repeat.completed`` is not bumped again.
+
+    ``providers_exhausted``: the run reached the model and every route in its fallback chain
+    refused (credits, quota, throttling, outage). Recurring jobs are re-queued once, 30 minutes
+    later, instead of waiting for the next occurrence (cron/unreachable_retry.py).
 
     ``quota_hold_seconds``: the provider said it stays closed for this long (a quota 429 with
     ``retry after <N>s``). Recurring jobs are parked through the window instead of re-firing into
@@ -2510,8 +2527,9 @@ def mark_job_run(
         from cron import quota_hold
         from cron.unreachable_retry import clear_state, plan_retry
 
-        if not success and (model_unreachable or storage_busy) and not is_terminal_job(job):
-            plan_retry(job, cause="storage_busy" if storage_busy else "model_unreachable")
+        if not success and (model_unreachable or storage_busy or providers_exhausted) and not is_terminal_job(job):
+            plan_retry(job, cause=("storage_busy" if storage_busy else "model_unreachable"
+                                   if model_unreachable else "providers_exhausted"))
         else:
             # Any run past the transient gate (either outcome) resets the re-run ladder.
             clear_state(job)

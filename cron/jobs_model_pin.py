@@ -1,11 +1,61 @@
-"""The main agent's current ``(provider, model)``, which ``pinned=True`` locks onto a cron job."""
+"""Per-job model pins: refused by default, and the main model that an allowed ``pinned=True`` locks.
+
+A cron job runs on the profile's current main model and walks its fallback chain at fire time.
+A per-job ``model`` / ``provider`` / ``base_url`` (or ``pinned=True``) takes the job off that chain:
+when the pinned provider is out of credits or quota the run has nowhere to go. So every write
+path refuses a pin unless the caller passes ``allow_model_pin=True`` (the CLI's
+``--allow-model-pin``, an operator-only lane; the agent tool never sets it). Clearing a pin is
+always allowed."""
 
 from __future__ import annotations
 
 import contextlib
-from typing import Optional
+from typing import Any, Mapping, Optional
 
 from hermes_constants import get_hermes_home
+
+PIN_FIELDS = ("model", "provider", "base_url")
+
+MODEL_PIN_REFUSED = (
+    "Cron jobs do not take a per-job model, provider or endpoint: every job runs on the "
+    "profile's main model and falls back through its configured chain when a provider is out "
+    "of credits or quota. Leave model/provider/base_url unset (an empty value clears an "
+    "existing pin). An operator who really needs a pin can pass --allow-model-pin to "
+    "`hermes cron create`/`hermes cron edit`."
+)
+
+
+def _has_value(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def requests_model_pin(fields: Mapping[str, Any]) -> bool:
+    """True when *fields* would set (not clear) a per-job route: a non-empty model, provider or
+    base_url, or ``pinned=True``. ``pinned=False`` and empty values clear a pin and never count."""
+    return any(_has_value(fields.get(key)) for key in PIN_FIELDS) or bool(fields.get("pinned"))
+
+
+def pin_changes(stored: Mapping[str, Any], updates: Mapping[str, Any]) -> dict[str, Any]:
+    """The pin fields *updates* would actually change on the *stored* job. Re-sending a stored
+    value (a dashboard form PUTs every field) changes nothing and is not a new pin, so an
+    unrelated edit of a legacy pinned job still saves."""
+    def norm(value: Any) -> str:
+        return str(value).strip().rstrip("/") if isinstance(value, str) else ""
+
+    changed: dict[str, Any] = {
+        key: updates[key] for key in PIN_FIELDS
+        if key in updates and norm(updates[key]) != norm(stored.get(key))
+    }
+    # ``pinned=True`` on a job that already carries a model is a no-op (cron.jobs._apply_pin_update).
+    if "pinned" in updates and not (updates["pinned"] and norm(stored.get("model"))):
+        changed["pinned"] = updates["pinned"]
+    return changed
+
+
+def refuse_model_pin(fields: Mapping[str, Any], *, allow_model_pin: bool) -> None:
+    """Raise ``ValueError(MODEL_PIN_REFUSED)`` when *fields* set a pin the caller may not set."""
+    if not allow_model_pin and requests_model_pin(fields):
+        raise ValueError(MODEL_PIN_REFUSED)
 
 
 def _main_model_pin() -> tuple[Optional[str], Optional[str]]:

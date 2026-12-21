@@ -96,7 +96,7 @@ def _jobs(home):
     _script(home, 'gate.py', 'print(\'{"wakeAgent": false}\')')
     _script(home, 'wake.py', 'print(\'{"wakeAgent": true, "data": "report"}\')')
     _script(home, 'report.py', 'print("no-agent report")')
-    common = dict(schedule='every 1h', deliver='local', model='fake-model')
+    common = dict(schedule='every 1h', deliver='local', model='fake-model', allow_model_pin=True)
     return {
         'monitor': jobs.create_job(prompt='summarise the change', name='monitor', monitor_script='monitor.py', **common),
         'gate': jobs.create_job(prompt='only when woken', name='gate', script='gate.py', **common),

@@ -19,7 +19,7 @@ def test_cron_submit_creation_commit_waits_off_the_owner_loop(tmp_path, monkeypa
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
     monkeypatch.setattr(run, '_load_gateway_config', lambda: {'model': {}, 'platform_toolsets': {'cli': []}})
     with jobs.use_cron_store(tmp_path / 'cron'):
-        job = jobs.create_job(prompt='report', schedule='every 1h', deliver='local', model='fixture')
+        job = jobs.create_job(prompt='report', schedule='every 1h', deliver='local', model='fixture', allow_model_pin=True)
         db = storage_handle(tmp_path)
         runner = SimpleNamespace(_draining=False, session_store=SessionStore(tmp_path / 'sessions', GatewayConfig()),
                                  adapters={})

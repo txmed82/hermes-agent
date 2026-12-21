@@ -9,6 +9,13 @@ jittered 15/30/60/60/60 s schedule; a provider ``Retry-After`` wins up to 120 s.
 classes (auth, format, content policy, billing, entitlement) never enter, and an interrupt
 cancels the wait cleanly. Overload-class errors use this same schedule — there is no separate
 overload backoff path.
+
+A cron run also enters on a rate-limit verdict (429 / upstream 429): nobody is waiting on an
+unattended run, a short provider throttle reopens within the ladder's few minutes, and ending the
+run there hands the job to the 30-minute re-queue for a limit that clears in seconds. Each cron
+cycle also rewinds the fallback chain, so the next quota failure walks every configured entry
+again and takes the first one whose cooldown has ended (entries still benched past the retry
+window keep being skipped by the walk). Billing stays out: a 402 does not heal in minutes.
 """
 
 from __future__ import annotations
@@ -16,7 +23,7 @@ from __future__ import annotations
 import logging
 from typing import Any, Dict, Optional
 
-from agent.error_classifier import TRANSIENT_REASONS
+from agent.error_classifier import TRANSIENT_REASONS, FailoverReason
 
 logger = logging.getLogger("agent.conversation_loop")
 
@@ -51,11 +58,23 @@ def ladder_wait_seconds(cycle: int, api_error: Any) -> float:
     return jittered_backoff(cycle, base_delay=_LADDER_BASE_DELAY_S, max_delay=_LADDER_CAP_S, jitter_ratio=0.2)
 
 
+# Rate-limit verdicts an unattended (cron) run waits out instead of failing.
+_UNATTENDED_THROTTLE_REASONS = frozenset({FailoverReason.rate_limit, FailoverReason.upstream_rate_limit})
+
+
+def _is_unattended_run(agent: Any) -> bool:
+    return str(getattr(agent, "platform", "") or "").lower() == "cron"
+
+
 def ladder_eligible(agent: Any, classified: Any) -> bool:
     """True when the ladder may engage: cycles configured, a transient transport verdict (auth, format,
-    policy, billing, overflow ... are deterministic for this request), and no answer text streamed to
-    the user yet (delivered text is never replayed by this path)."""
-    if auto_recovery_cycles(agent) <= 0 or classified.reason not in TRANSIENT_REASONS:
+    policy, billing, overflow ... are deterministic for this request) or, on a cron run, a rate-limit
+    verdict, and no answer text streamed to the user yet (delivered text is never replayed by this
+    path)."""
+    if auto_recovery_cycles(agent) <= 0:
+        return False
+    if classified.reason not in TRANSIENT_REASONS and not (
+            _is_unattended_run(agent) and classified.reason in _UNATTENDED_THROTTLE_REASONS):
         return False
     streamed = getattr(agent, "_current_streamed_assistant_text", "") or ""
     return not agent._has_content_after_think_block(streamed)
@@ -109,4 +128,8 @@ def auto_recover_after_exhaustion(
         return {"action": "return", "result": interrupted}
     if _retry.restart_with_redirected_messages:
         return {"action": "break"}
+    if _is_unattended_run(agent) and getattr(agent, "_fallback_chain", None):
+        # Re-open the configured chain: an entry whose short cooldown ended during the wait is a
+        # way forward again (the walk still skips the current route and long-benched entries).
+        agent._fallback_index = 0
     return {"action": "continue"}

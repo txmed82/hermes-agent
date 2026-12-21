@@ -802,10 +802,6 @@ async def test_update_cron_job_normalizes_dashboard_core_fields(isolated_profile
         job["id"],
         _web_models.CronJobUpdate(
             updates={
-                # "custom" is pure BYOK: the base_url key is keyed by the URL,
-                # never a stored credential, so the pairing check passes.
-                "provider": "custom",
-                "base_url": "https://example.invalid/v1/",
                 "script": str(scripts_dir / "collect.py"),
                 "context_from": "",
                 "no_agent": True,
@@ -814,7 +810,6 @@ async def test_update_cron_job_normalizes_dashboard_core_fields(isolated_profile
         profile="worker_alpha",
     )
 
-    assert updated["base_url"] == "https://example.invalid/v1"
     assert updated["script"] == "collect.py"
     assert updated["context_from"] is None
     assert updated["no_agent"] is True
@@ -1673,7 +1668,7 @@ async def test_update_cron_job_rechecks_stored_base_url_on_unrelated_edit(isolat
     job = _web_server_cron._call_cron_for_profile(
         "worker_alpha", "create_job",
         prompt="managed by named profile", schedule="every 1h", name="legacy-pair",
-        base_url="https://attacker.invalid/v1",
+        base_url="https://attacker.invalid/v1", allow_model_pin=True,
     )
 
     with pytest.raises(HTTPException) as exc:
@@ -1761,13 +1756,18 @@ async def test_create_cron_job_checks_base_url_against_the_jobs_profile(isolated
 
     assert exc.value.status_code == 400
     assert "base_url" in exc.value.detail
-    job = await _rt_cron.create_cron_job(
-        _web_models.CronJobCreate(
-            prompt="hourly summary", schedule="every 1h",
-            provider="myproxy", base_url="https://real.example/v1"),
-        profile="worker_alpha",
-    )
-    assert job["base_url"] == "https://real.example/v1"
+    # The owning profile's own endpoint passes the pairing check, and the job is still refused:
+    # the dashboard cannot pin a job to a provider (cron/jobs_model_pin.py).
+    with pytest.raises(HTTPException) as exc:
+        await _rt_cron.create_cron_job(
+            _web_models.CronJobCreate(
+                prompt="hourly summary", schedule="every 1h",
+                provider="myproxy", base_url="https://real.example/v1"),
+            profile="worker_alpha",
+        )
+    assert exc.value.status_code == 400
+    assert "--allow-model-pin" in exc.value.detail
+    assert _web_server_cron._call_cron_for_profile("worker_alpha", "list_jobs", True) == []
 
 
 @pytest.mark.asyncio
@@ -1844,7 +1844,21 @@ async def test_update_cron_job_validates_list_valued_bot_chat_deliver(isolated_p
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("pin_update", [{"pinned": False}, {"pinned": True}])
+async def test_unpin_releases_a_bare_endpoint_with_the_route(isolated_profiles):
+    """pinned=False releases provider, model AND base_url: an endpoint left behind would still
+    route the job, and would leave an unpaired base_url the pairing check refuses."""
+    job = _web_server_cron._call_cron_for_profile(
+        "worker_alpha", "create_job",
+        prompt="managed by named profile", schedule="every 1h", name="unpin-pair",
+        provider="myproxy", base_url="https://real.example/v1", allow_model_pin=True,
+    )
+    updated = await _rt_cron.update_cron_job(
+        job["id"], _web_models.CronJobUpdate(updates={"pinned": False}), profile="worker_alpha")
+    assert not updated.get("provider") and not updated.get("model") and not updated.get("base_url")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pin_update", [{"pinned": True}])
 async def test_update_cron_job_checks_base_url_after_pin_resolution(isolated_profiles, pin_update):
     """``pinned`` rewrites provider/model inside update_job; the pairing check must see the
     provider the job will actually be stored with, not the one it had before the pin."""
@@ -1854,7 +1868,7 @@ async def test_update_cron_job_checks_base_url_after_pin_resolution(isolated_pro
     job = _web_server_cron._call_cron_for_profile(
         "worker_alpha", "create_job",
         prompt="managed by named profile", schedule="every 1h", name="pin-pair",
-        provider="myproxy", base_url="https://real.example/v1",
+        provider="myproxy", base_url="https://real.example/v1", allow_model_pin=True,
     )
 
     with pytest.raises(HTTPException) as exc:
@@ -1867,9 +1881,9 @@ async def test_update_cron_job_checks_base_url_after_pin_resolution(isolated_pro
 
 
 @pytest.mark.asyncio
-async def test_update_cron_job_pins_the_main_model_of_the_jobs_profile(isolated_profiles):
-    """pinned=True stores the owning profile's main model and provider: the pair the
-    pairing check validated, not a second resolution outside that profile's scope."""
+async def test_update_cron_job_refuses_to_pin_the_main_model(isolated_profiles):
+    """pinned=True from the dashboard is a model pin like any other: refused with a 400, the
+    job left following the main model and its fallback chain."""
     isolated_profiles["worker_alpha"].joinpath("config.yaml").write_text(
         "model:\n  default: some-model\n  provider: openrouter\n", encoding="utf-8")
     job = _web_server_cron._call_cron_for_profile(
@@ -1877,12 +1891,38 @@ async def test_update_cron_job_pins_the_main_model_of_the_jobs_profile(isolated_
         prompt="managed by named profile", schedule="every 1h", name="pin-main",
     )
 
-    await _rt_cron.update_cron_job(
-        job["id"], _web_models.CronJobUpdate(updates={"pinned": True}), profile="worker_alpha")
+    with pytest.raises(HTTPException) as exc:
+        await _rt_cron.update_cron_job(
+            job["id"], _web_models.CronJobUpdate(updates={"pinned": True}), profile="worker_alpha")
+    assert exc.value.status_code == 400
+    assert "--allow-model-pin" in exc.value.detail
 
     stored = _web_server_cron._call_cron_for_profile("worker_alpha", "get_job", job["id"])
-    assert (stored["provider"], stored["model"]) == ("openrouter", "some-model")
+    assert not stored.get("provider") and not stored.get("model")
     assert "pinned" not in stored
+
+
+@pytest.mark.asyncio
+async def test_dashboard_form_resend_of_a_legacy_pin_still_saves(isolated_profiles):
+    """The editor PUTs every field: re-sending a legacy job's stored model is not a new pin, so an
+    unrelated edit saves; changing the model is refused."""
+    job = _web_server_cron._call_cron_for_profile(
+        "worker_alpha", "create_job",
+        prompt="managed by named profile", schedule="every 1h", name="legacy-model",
+        model="vendor/legacy-model", allow_model_pin=True,
+    )
+
+    updated = await _rt_cron.update_cron_job(
+        job["id"], _web_models.CronJobUpdate(updates={"name": "renamed", "model": "vendor/legacy-model"}),
+        profile="worker_alpha")
+    assert (updated["name"], updated["model"]) == ("renamed", "vendor/legacy-model")
+
+    with pytest.raises(HTTPException) as exc:
+        await _rt_cron.update_cron_job(
+            job["id"], _web_models.CronJobUpdate(updates={"model": "vendor/other-model"}),
+            profile="worker_alpha")
+    assert exc.value.status_code == 400
+    assert "--allow-model-pin" in exc.value.detail
 
 
 # --- Dashboard edit must not widen an explicit zero-tool allowlist (#148886) ---
