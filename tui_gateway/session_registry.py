@@ -414,6 +414,38 @@ def _is_server_minted_key(value: str | None) -> bool:
     return bool(value and _MINTED_SESSION_KEY_RE.fullmatch(value))
 
 
+def _other_profile_store_holding_key(target: str, profile_home) -> str:
+    """Name of another local profile whose state.db already holds a row with id ``target``, else "".
+
+    Session ids are unique across profiles. Materializing a minted key in this store while another
+    profile owns it creates a duplicate id, and a client that resolves a chat's owner by probing its
+    active profile first then runs the other profile's chat here, in a separate runtime that never sees
+    the owner's turns (aetna's Bot Chat ran on default's model, skills and store, 2026-12-21). Read-only
+    probe of each store; an unreadable store is skipped."""
+    import sqlite3
+    from hermes_constants import get_default_hermes_root, get_hermes_home
+    root = Path(get_default_hermes_root())
+    here = Path(profile_home or get_hermes_home()).resolve()
+    homes = [("default", root)]
+    with contextlib.suppress(OSError):
+        homes += sorted((p.name, p) for p in (root / "profiles").iterdir() if (p / "config.yaml").is_file())
+    for name, home in homes:
+        db = home / "state.db"
+        if home.resolve() == here or not db.is_file():
+            continue
+        try:
+            con = sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=2)  # as_uri escapes ?, #, %
+            try:
+                hit = con.execute("SELECT 1 FROM sessions WHERE id = ? LIMIT 1", (target,)).fetchone()
+            finally:
+                con.close()
+        except sqlite3.Error:
+            continue
+        if hit:
+            return name
+    return ""
+
+
 def _any_live_session_claims_key(target: str) -> bool:
     """True if any live registry record claims this stored key (any profile).
 
