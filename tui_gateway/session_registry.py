@@ -434,7 +434,7 @@ def _other_profile_store_holding_key(target: str, profile_home) -> str:
         if home.resolve() == here or not db.is_file():
             continue
         try:
-            con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=2)
+            con = sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=2)  # as_uri escapes ?, #, %
             try:
                 hit = con.execute("SELECT 1 FROM sessions WHERE id = ? LIMIT 1", (target,)).fetchone()
             finally:

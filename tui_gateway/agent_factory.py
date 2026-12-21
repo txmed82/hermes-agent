@@ -125,9 +125,10 @@ def _profile_chain_providers() -> set[str]:
     primary = _config_model_target()[1]
     if not primary:
         return set()
+    from hermes_cli.fallback_config import _normalize_provider_id
     chain = {primary} | {str(e.get("provider") or "").strip() for e in (_load_fallback_model() or [])
                          if isinstance(e, dict)}
-    return {p.lower() for p in chain if p}
+    return {_normalize_provider_id(p) for p in chain if p}
 
 
 def _route_outside_profile_chain(provider: str) -> bool:
@@ -136,16 +137,20 @@ def _route_outside_profile_chain(provider: str) -> bool:
     ``custom_providers`` entries, their ``custom``/``custom:<name>`` identities, a local llama.cpp
     runtime): those are the user's own servers, not a billed route left over from an earlier default."""
     allowed = _profile_chain_providers()
-    prov = str(provider or "").strip().lower()
-    if not prov or not allowed or prov in allowed or prov == "custom" or prov.startswith("custom:"):
+    raw = str(provider or "").strip().lower()
+    if not raw or not allowed or raw == "custom" or raw.startswith("custom:"):
+        return False
+    from hermes_cli.fallback_config import _normalize_provider_id
+    prov = _normalize_provider_id(raw)  # aliases (claude -> anthropic) name the same chain entry
+    if prov in allowed or prov == "custom" or prov.startswith("custom:"):
         return False
     from hermes_cli.local_runtime.endpoint import LLAMACPP_ALIASES
     if prov in LLAMACPP_ALIASES:
         return False
     cfg = _load_cfg()
-    defined = set(cfg.get("providers") or {}) if isinstance(cfg.get("providers"), dict) else set()
+    defined = set(cfg.get("providers") or {}) if isinstance(cfg.get("providers"), dict) else set()  # entry keys
     defined |= {str(e.get("name") or "") for e in (cfg.get("custom_providers") or []) if isinstance(e, dict)}
-    return prov not in {n.strip().lower() for n in defined if n}
+    return not {raw, prov} & {n.strip().lower() for n in defined if n}
 
 
 def _stored_session_runtime_overrides(row: dict | None) -> dict:
@@ -200,10 +205,10 @@ def _stored_session_runtime_overrides(row: dict | None) -> dict:
     if not composer_profile_matches and _route_outside_profile_chain(provider):
         # An old chat's route (an earlier profile default, or a pick on a provider the profile no
         # longer configures) must not come back on resume: it ran aetna's Bot Chat on Nous DeepSeek with
-        # no credits. The session follows the profile's own chain instead.
+        # no credits. The session follows the profile's own chain; its reasoning/tier preferences stay.
         logger.info("resume: stored route %s/%s is outside this profile's model chain; using the profile's chain",
                     provider, model)
-        return {}
+        model = provider = base_url = api_mode = ""
     if model:
         # Same dict-shaped override live /model switches use, so a DB-restored session keeps custom endpoint
         # metadata across resume and rebuilds (/new). Raw api_key is never persisted/restored.

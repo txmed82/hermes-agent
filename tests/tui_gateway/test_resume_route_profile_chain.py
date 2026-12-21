@@ -32,10 +32,13 @@ def test_route_outside_the_profile_chain_is_dropped(aetna_cfg):
            "model_config": {"model": "deepseek/deepseek-v4.1-flash-1017", "provider": "nous",
                             "base_url": "https://inference-api.nousresearch.com/v1",
                             "api_mode": "chat_completions", "reasoning_config": {"enabled": True, "effort": "high"}}}
-    assert server._stored_session_runtime_overrides(row) == {}
-    # Same for any hosted provider the chain does not name (Aetna never runs on Claude).
-    assert server._stored_session_runtime_overrides(
-        {"model": "claude-opus-5-5", "model_config": {"model": "claude-opus-5-5", "provider": "anthropic"}}) == {}
+    # The route goes; the chat's own reasoning preference stays.
+    assert server._stored_session_runtime_overrides(row) == {
+        "reasoning_config_override": {"enabled": True, "effort": "high"}}
+    # Same for any hosted provider the chain does not name (Aetna never runs on Claude), alias or not.
+    for stored in ("anthropic", "claude"):
+        assert server._stored_session_runtime_overrides(
+            {"model": "claude-opus-5-5", "model_config": {"model": "claude-opus-5-5", "provider": stored}}) == {}
 
 
 def test_route_on_a_chain_provider_is_restored(aetna_cfg):
@@ -50,6 +53,15 @@ def test_route_on_a_chain_provider_is_restored(aetna_cfg):
         ov = server._stored_session_runtime_overrides(
             {"model": "GLM-5.3-Flash", "model_config": {"model": "GLM-5.3-Flash", "provider": stored}})
         assert ov["model_override"]["model"] == "GLM-5.3-Flash", stored
+
+
+def test_provider_alias_of_a_chain_entry_is_restored(monkeypatch):
+    cfg = {"model": {"provider": "anthropic", "default": "claude-opus-5-5"}}
+    monkeypatch.setattr(server, "_load_cfg", lambda: cfg)
+    monkeypatch.setattr(server, "_is_routable_provider", lambda _p: True)
+    ov = server._stored_session_runtime_overrides(
+        {"model": "claude-fable-5-2", "model_config": {"model": "claude-fable-5-2", "provider": "claude"}})
+    assert ov["model_override"]["model"] == "claude-fable-5-2"
 
 
 def test_no_configured_provider_keeps_the_stored_route(monkeypatch):
@@ -96,6 +108,17 @@ def three_profiles(tmp_path, monkeypatch):
     monkeypatch.setattr(hermes_constants, "get_default_hermes_root", lambda: root)
     monkeypatch.setattr(hermes_constants, "get_hermes_home", lambda: root)
     return root
+
+
+def test_store_path_with_uri_metacharacters_is_probed(tmp_path, monkeypatch):
+    import hermes_constants
+    root = tmp_path / "odd?#%root"
+    _store(root, "20261102_000000_cccccc")
+    (root / "profiles" / "aetna").mkdir(parents=True)
+    (root / "profiles" / "aetna" / "config.yaml").write_text("model: {}\n")
+    monkeypatch.setattr(hermes_constants, "get_default_hermes_root", lambda: root)
+    monkeypatch.setattr(hermes_constants, "get_hermes_home", lambda: root)
+    assert server._other_profile_store_holding_key("20261102_000000_cccccc", root / "profiles" / "aetna") == "default"
 
 
 def test_other_profile_store_holding_key(three_profiles):
