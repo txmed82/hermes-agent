@@ -66,7 +66,7 @@ def _add_job(schedule, *, timezone=None, grace_minutes=None, next_run_at):
     """Create a real job through the public door, then park its instant where the test needs it."""
     job = jobs.create_job(
         prompt="probe", schedule=schedule, model="fixture", deliver="local",
-        timezone=timezone, grace_minutes=grace_minutes)
+        timezone=timezone, grace_minutes=grace_minutes, allow_model_pin=True)
     stored = jobs.load_jobs()
     row = next(r for r in stored if r["id"] == job["id"])
     row["next_run_at"] = next_run_at.isoformat()
@@ -163,9 +163,9 @@ class TestInheritanceAndDegradation:
     def test_null_and_absent_are_the_same_job(self, la_profile, cron_store):
         explicit = jobs.create_job(
             prompt="null", schedule=WEEKDAY_9AM, model="fixture", deliver="local",
-            timezone=None)
+            timezone=None, allow_model_pin=True)
         absent = jobs.create_job(
-            prompt="absent", schedule=WEEKDAY_9AM, model="fixture", deliver="local")
+            prompt="absent", schedule=WEEKDAY_9AM, model="fixture", deliver="local", allow_model_pin=True)
         rows = {r["prompt"]: r for r in jobs.load_jobs()}
         assert "timezone" not in rows["null"] and "timezone" not in rows["absent"]
         assert explicit["next_run_at"] == absent["next_run_at"]
@@ -173,14 +173,14 @@ class TestInheritanceAndDegradation:
     def test_clearing_the_pin_through_update_drops_the_key(self, la_profile, cron_store):
         job = jobs.create_job(
             prompt="p", schedule=WEEKDAY_9AM, model="fixture", deliver="local",
-            timezone="Asia/Hong_Kong")
+            timezone="Asia/Hong_Kong", allow_model_pin=True)
         jobs.update_job(job["id"], {"timezone": ""})
         assert "timezone" not in jobs.load_jobs()[0]
 
     def test_changing_the_pin_recomputes_the_stored_instant(self, la_profile, cron_store):
         job = jobs.create_job(
             prompt="p", schedule=WEEKDAY_9AM, model="fixture", deliver="local",
-            timezone="America/New_York")
+            timezone="America/New_York", allow_model_pin=True)
         before = jobs.load_jobs()[0]["next_run_at"]
 
         jobs.update_job(job["id"], {"timezone": "Asia/Hong_Kong"})
@@ -257,13 +257,13 @@ class TestGraceMinutesOverride:
         with pytest.raises(ValueError, match="grace_minutes only applies to cron"):
             jobs.create_job(
                 prompt="p", schedule="every 5m", model="fixture", deliver="local",
-                grace_minutes=30)
+                grace_minutes=30, allow_model_pin=True)
 
     @pytest.mark.parametrize("minutes, expected", [(0, 120), (45, 45 * 60)])  # 0 floors at tick tolerance
     def test_stored_grace_round_trips(self, la_profile, cron_store, minutes, expected):
         job = jobs.create_job(
             prompt="p", schedule=WEEKDAY_9AM, model="fixture", deliver="local",
-            grace_minutes=minutes)
+            grace_minutes=minutes, allow_model_pin=True)
         stored = next(r for r in jobs.load_jobs() if r["id"] == job["id"])
         assert stored["grace_minutes"] == minutes, "0 must not be dropped as falsy"
         assert jobs._compute_grace_seconds(stored["schedule"], stored["grace_minutes"]) == expected
@@ -286,7 +286,7 @@ class TestSlotMovesFollowThePin:
 
         cron_store.set(datetime(2026, 10, 22, 12, 0, tzinfo=NY))
         local = jobs.create_job(prompt="p", schedule=DAILY_9AM, model="fixture",
-                                deliver="local", timezone="Asia/Hong_Kong")
+                                deliver="local", timezone="Asia/Hong_Kong", allow_model_pin=True)
         authored = {"prompt": "p", "schedule": local["schedule"], "timezone": "America/New_York"}
         merged = merge_job_definition(dict(local), authored)
         assert datetime.fromisoformat(merged["next_run_at"]) == datetime(2026, 10, 23, 9, 0, tzinfo=NY)

@@ -16,7 +16,7 @@ def test_run_error_persists_redacted_cause_but_returns_summary(tmp_path, monkeyp
 
     monkeypatch.setattr(scheduler, "_resolve_cron_agent_setup", fail_setup)
     with jobs.use_cron_store(tmp_path):
-        job = jobs.create_job(prompt="Check status", schedule="every 1h", model="local-probe", deliver="local")
+        job = jobs.create_job(prompt="Check status", schedule="every 1h", model="local-probe", deliver="local", allow_model_pin=True)
         store = storage_handle(tmp_path)
         seed_session(store, "diagnostic-session", "cron")
         owner = SimpleNamespace(persistence=store)
@@ -38,7 +38,7 @@ def test_list_exposes_run_error_and_clears_it_after_success(tmp_path, capsys):
     from cron.job_args import _format_job
 
     with jobs.use_cron_store(tmp_path):
-        job = jobs.create_job(prompt="Check status", schedule="every 1h", model="local-probe", deliver="local")
+        job = jobs.create_job(prompt="Check status", schedule="every 1h", model="local-probe", deliver="local", allow_model_pin=True)
         reason = "RuntimeError: https://user:password@localhost/api?token=secret-token"
         jobs.mark_job_run(job["id"], False, error=reason)
         displayed = _format_job(jobs.get_job(job["id"]))

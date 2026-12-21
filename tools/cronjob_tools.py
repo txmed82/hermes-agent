@@ -738,7 +738,7 @@ def _action_create(a: dict[str, Any]) -> str:
             reasoning_effort=a["reasoning_effort"], interpreter=a["interpreter"],
             timezone=_normalize_optional_job_value(a["timezone"]),
             grace_minutes=a["grace_minutes"],
-            pinned=bool(a["pinned"]),
+            pinned=bool(a["pinned"]), allow_model_pin=bool(a["allow_model_pin"]),
             failure_deliver=_resolve_cron_context_deliver(_normalize_deliver_param(a["failure_deliver"])),
             catch_up=a["catch_up"], wrap_response=_wrap_response_override(a["wrap_response"]),
             **({"paused": a["paused"], "paused_reason": a["paused_reason"]}
@@ -1023,7 +1023,7 @@ def _action_update(job: dict[str, Any], a: dict[str, Any]) -> str:
                                           _pick(updates, job, "deliver"), _pick(updates, job, "failure_deliver"))
     if inbox_error:
         return tool_error(inbox_error, success=False)
-    updated = update_job(job["id"], updates)
+    updated = update_job(job["id"], updates, allow_model_pin=bool(a["allow_model_pin"]))
     _notify_provider_jobs_changed_safe()
     # An update can switch modes or delivery — echo the same guidance as create.
     return _dumps(_with_guidance(
@@ -1104,8 +1104,11 @@ def cronjob(
     pinned: Optional[bool] = None,
     interpreter: Optional[str] = None,
     timezone: Optional[str] = None,
-    grace_minutes: Optional[int | str] = None) -> str:
-    """Unified cron job management tool."""
+    grace_minutes: Optional[int | str] = None,
+    allow_model_pin: bool = False) -> str:
+    """Unified cron job management tool. ``model``/``provider``/``base_url``/``pinned=True`` are
+    refused unless ``allow_model_pin`` (the CLI's ``--allow-model-pin``); the model-tool dispatch
+    never forwards any of them, so an agent cannot pin a job."""
     a = dict(locals())
     try:
         normalized = (action or "").strip().lower()
@@ -1146,7 +1149,7 @@ CRONJOB_SCHEMA = {
     "name": "cronjob_manage",
     "description": """Schedule recurring or one-off agent tasks (cron jobs): create, list, edit, run. action='create' schedules a job from a prompt and/or skills; 'list' inspects jobs; 'update'/'pause'/'resume'/'remove' manage one by job_id (always list first — never guess job IDs); 'run' fires a job immediately in the BACKGROUND (returns a handle at once, outcome re-enters the conversation when done — do not wait or poll; optional 'prompt' adds transient context for that fire only); 'cancel' stops a job's LIVE run without touching its schedule (a no-op when nothing is in flight).
 
-Jobs run in a fresh session with no current-chat context, so prompts must be self-contained, and the agent's FINAL RESPONSE is what gets delivered — cron runs are autonomous and cannot ask questions. Jobs run on the main agent model (whatever `hermes model` is set to when they fire) unless the user pins one. Prefer updating an existing job over creating near-duplicates.""",
+Jobs run in a fresh session with no current-chat context, so prompts must be self-contained, and the agent's FINAL RESPONSE is what gets delivered — cron runs are autonomous and cannot ask questions. Jobs always run on the main agent model (whatever `hermes model` is set to when they fire) and fall back through its configured chain when a provider is out of credits or quota; a job cannot be pinned to a model. Prefer updating an existing job over creating near-duplicates.""",
     "parameters": {
         "type": "object",
         "properties": {
@@ -1159,10 +1162,6 @@ Jobs run in a fresh session with no current-chat context, so prompts must be sel
             "job_id": {
                 "type": "string",
                 "description": "Required for update/pause/resume/remove/run/cancel."
-            },
-            "pinned": {
-                "type": "boolean",
-                "description": "For create/update. ONLY set when the user explicitly asks to pin (or unpin) a job's model. pinned=true locks the CURRENT main agent model (and its provider) onto the job so later `hermes model` / `/model` changes never touch it; pinned=false releases the lock so the job follows the main agent model again. Never set it on your own initiative: by default jobs follow the main model."
             },
             "prompt": {
                 "type": "string",
@@ -1263,14 +1262,14 @@ def check_cronjob_requirements() -> bool:
     )
 
 
-# Agent-facing arguments forwarded verbatim to cronjob(). model / provider / base_url are
-# intentionally NOT here: per-job inference pins are user-owned (dashboard, `hermes cron
-# create/edit --model`, hand-edited jobs) — the agent must not point unattended spend at a
-# different model. Programmatic callers of cronjob() itself retain the parameters.
+# Agent-facing arguments forwarded verbatim to cronjob(). model / provider / base_url / pinned are
+# intentionally NOT here: a job follows the main model and its fallback chain, and a per-job pin
+# is an operator-only lane (`hermes cron create/edit --allow-model-pin`). Programmatic callers of
+# cronjob() itself retain the parameters, refused unless they pass ``allow_model_pin``.
 _HANDLER_FORWARDED_ARGS = (
     "job_id", "prompt", "schedule", "name", "repeat", "deliver", "failure_deliver", "skill", "skills", "reason",
     "script", "context_from", "continuity", "enabled_toolsets", "workdir", "no_agent", "attach_to_session",
-    "paused_reason", "pinned", "timezone", "grace_minutes", "catch_up", "wrap_response")
+    "paused_reason", "timezone", "grace_minutes", "catch_up", "wrap_response")
 
 
 def _cronjob_handler(args, **kw):

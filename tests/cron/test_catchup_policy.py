@@ -13,7 +13,7 @@ def test_missed_policy_preserves_grace_and_manual(tmp_path, monkeypatch, catch_u
     with jobs.use_cron_store(tmp_path / "cron"):
         now = jobs._hermes_now()
         for name, lag in [("stale", 14400), ("grace", 30), ("manual", 14400)]:
-            job = jobs.create_job(prompt=name, schedule="every 1h", model="fixture", deliver="local")
+            job = jobs.create_job(prompt=name, schedule="every 1h", model="fixture", deliver="local", allow_model_pin=True)
             stored = jobs.load_jobs()
             row = next(row for row in stored if row["id"] == job["id"])
             row["next_run_at"] = (now - timedelta(seconds=lag)).isoformat()
@@ -32,7 +32,7 @@ def test_default_and_uncomputable_still_catch_up(tmp_path, monkeypatch, uncomput
     if uncomputable:
         (tmp_path / "config.yaml").write_text("cron:\n  catch_up_missed: false\n", encoding="utf-8")
     with jobs.use_cron_store(tmp_path / "cron"):
-        job = jobs.create_job(prompt="default", schedule="every 1h", model="fixture", deliver="local")
+        job = jobs.create_job(prompt="default", schedule="every 1h", model="fixture", deliver="local", allow_model_pin=True)
         stored = jobs.load_jobs()
         stored[0]["next_run_at"] = (jobs._hermes_now() - timedelta(hours=4)).isoformat()
         jobs.save_jobs(stored)

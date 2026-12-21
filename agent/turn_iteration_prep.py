@@ -434,6 +434,19 @@ class RetryRestartVerdict:
     _turn_exit_reason: Any
 
 
+def _rebuilt_restart_limit(agent: Any, max_retries: int) -> int:
+    """Back-to-back rebuilt restarts allowed before the turn stops. Each fallback activation is
+    one restart, so the bound must let the walk reach every configured chain entry: a run never
+    ends on a provider error while an entry remains. A cron run's recovery ladder re-walks the
+    chain once per cycle (agent/turn_recovery_autorecover.py), so it gets one walk per cycle.
+    Still finite: the chain and the ladder are both bounded."""
+    chain = len(getattr(agent, "_fallback_chain", None) or ())
+    walks = 1
+    if str(getattr(agent, "platform", "") or "").lower() == "cron":
+        walks += max(int(getattr(agent, "_auto_recovery_cycles", 0) or 0), 0)
+    return max_retries + chain * walks
+
+
 def apply_retry_restarts(
     agent: Any, *, _retry: Any, response: Any, interrupted: Any, messages: Any,
     conversation_history: Any, user_message: Any, api_kwargs: Any, current_turn_user_idx: Any,
@@ -524,7 +537,7 @@ def apply_retry_restarts(
 
     if _retry.restart_with_rebuilt_messages:
         restart_count += 1
-        if restart_count > max_retries:
+        if restart_count > _rebuilt_restart_limit(agent, max_retries):
             # A stall/failure keeps re-escalating to the fallback chain: stop refunding the
             # iteration budget and re-issuing, or a runaway turn holds the turn lease
             # indefinitely (rebuilt restarts previously had no bound).

@@ -36,7 +36,7 @@ async def _finished_cron_run(authority, db, tmp_path):
     from cron import jobs
     from gateway import session_cron
     with jobs.use_cron_store(tmp_path / 'cron'):
-        job = jobs.create_job(prompt='report', schedule='every 1h', deliver='local', model='m')
+        job = jobs.create_job(prompt='report', schedule='every 1h', deliver='local', model='m', allow_model_pin=True)
         receipt = await session_cron.operation(authority, 'submit', {'job_id': job['id'], 'request_id': 'fire',
                                                                      'extra_prompt': None})
     db.admissions.cancel(epoch=authority.epoch, admission_id=receipt['admission_id'])

@@ -75,6 +75,11 @@ def finish_completed_run(d, fire_owner: Optional[str], execution_id: str, *, rec
         # Locked session store before any tool ran (#138160): same bounded
         # re-run machinery, shorter ladder, same fenced store write.
         mark_kwargs["storage_busy"] = True
+    job.pop("_providers_tried", None)  # notice-only stamp (cron/scheduler.py); never stored
+    if not d.success and job.pop("_providers_exhausted", False):
+        # Every route in the fallback chain refused: one re-run 30 minutes later
+        # (cron/unreachable_retry.py), same fenced store write.
+        mark_kwargs["providers_exhausted"] = True
     from cron.unreachable_retry import is_retry_run
     if is_retry_run(job):
         # A re-run of an occurrence that already counted: must not spend another repeat slot.

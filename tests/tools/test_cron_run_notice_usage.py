@@ -79,7 +79,7 @@ def test_notice_omits_fields_no_run_session_recorded(owner):
 
 def test_refused_fire_of_a_pinned_job_prints_no_model(owner):
     """The job's model pin is not what ran: a fire with no run session reports no model at all."""
-    job = jobs.create_job(prompt="report", schedule="every 1h", deliver="local", model="vendor/pinned-model")
+    job = jobs.create_job(prompt="report", schedule="every 1h", deliver="local", model="vendor/pinned-model", allow_model_pin=True)
 
     def run_one_job(claimed, **kw):  # refused before any run session existed
         jobs.mark_job_run(claimed["id"], False, "refused")

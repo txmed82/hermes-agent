@@ -52,7 +52,7 @@ def test_each_terminal_execution_is_one_row_classified_without_job_details(cron_
 def test_an_occurrence_dropped_after_downtime_is_one_missed_row(tmp_path, cron_rows):
     (tmp_path / "config.yaml").write_text("cron:\n  catch_up_missed: false\n", encoding="utf-8")
     with jobs.use_cron_store(tmp_path / "cron"):
-        jobs.create_job(prompt="secret prompt", schedule="every 1h", model="fixture", deliver="local")
+        jobs.create_job(prompt="secret prompt", schedule="every 1h", model="fixture", deliver="local", allow_model_pin=True)
         stored = jobs.load_jobs()
         stored[0]["next_run_at"] = (jobs._hermes_now() - timedelta(hours=4)).isoformat()
         jobs.save_jobs(stored)

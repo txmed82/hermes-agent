@@ -15,9 +15,17 @@ retry (see PR #16512), which has to answer for one-shot dispatch accounting and 
 side effects. Recurring jobs only: finite one-shots are pre-claimed by
 ``claim_dispatch`` (at-most-times, #38758) and must not regain a consumed dispatch here.
 
-While a retry is pending the failure notice is suppressed (Cowork re-runs silently); a
-run that gets past the transient gate — success or not — resets the ladder. Disable with
-``cron.retry_unreachable: false`` in config.yaml.
+* providers-exhausted: the run reached the model, but every route it could use (the main
+  model and each fallback-chain entry) refused for credits, quota, rate limits or an outage.
+  One re-run 30 minutes later (not the schedule's next occurrence, which for a weekly job is a
+  week away): allowances refill, cooldowns end, a local model comes back. This one can repeat
+  tool side effects of the failed run, which the owner accepted in exchange for the job
+  finishing; its failure notice is delivered (naming every provider tried and the re-run time)
+  rather than held.
+
+While a model-unreachable or storage-busy retry is pending the failure notice is suppressed
+(Cowork re-runs silently); a run that gets past the transient gate — success or not — resets
+the ladder. Disable with ``cron.retry_unreachable: false`` in config.yaml.
 """
 
 from __future__ import annotations
@@ -38,16 +46,30 @@ RETRY_DELAYS_SECONDS: tuple[int, ...] = (300, 900, 1800)
 
 MODEL_UNREACHABLE_CAUSE = "model_unreachable"
 STORAGE_BUSY_CAUSE = "storage_busy"
+PROVIDERS_EXHAUSTED_CAUSE = "providers_exhausted"
 
 # A locked session store has already outwaited the store's own write patience by
 # the time the turn fails closed, so its ladder is shorter: two re-runs, then the
 # schedule's own next occurrence.
 STORAGE_BUSY_RETRY_DELAYS_SECONDS: tuple[int, ...] = (60, 300)
 
+# Whole fallback chain refused: re-queue once, 30 minutes later, then the schedule's own next
+# occurrence.
+PROVIDERS_EXHAUSTED_RETRY_DELAYS_SECONDS: tuple[int, ...] = (1800,)
+
 _RETRY_DELAYS_BY_CAUSE: dict[str, tuple[int, ...]] = {
     MODEL_UNREACHABLE_CAUSE: RETRY_DELAYS_SECONDS,
     STORAGE_BUSY_CAUSE: STORAGE_BUSY_RETRY_DELAYS_SECONDS,
+    PROVIDERS_EXHAUSTED_CAUSE: PROVIDERS_EXHAUSTED_RETRY_DELAYS_SECONDS,
 }
+
+# Classified failure reasons that mean "no provider would serve this run right now": credits,
+# quota, throttling, sign-in and outages. Deterministic request failures (content policy, a
+# malformed request, context overflow) fail the same way 30 minutes later and are not re-queued.
+PROVIDER_EXHAUSTION_REASONS = frozenset({
+    "billing", "rate_limit", "upstream_rate_limit", "overloaded", "server_error", "timeout",
+    "auth", "auth_permanent", "model_entitlement",
+})
 
 # Persisted on the job while a retry cycle is active: {"attempt": <1-based count of
 # retries already scheduled>, "at": <ISO instant of the pending retry>, "expr": <the cron
@@ -97,10 +119,52 @@ def is_session_storage_busy_failure(result: Any) -> bool:
             and not result.get("tool_calls_attempted"))
 
 
+def providers_exhausted_reason(
+    exc: BaseException, result: Any = None, *, classify_text: bool = True,
+) -> Optional[str]:
+    """The provider-exhaustion reason this failure carries, else None.
+
+    The agent's own classified ``failure_reason`` decides whenever the run produced one. Without
+    it, pre-agent resolution that walked the whole chain without a usable route (it raises with
+    the routes it tried attached as ``route_attempts``) is exhaustion. Only then, and only when
+    *classify_text* (the caller knows a model was reached, or nothing ran before the model), is
+    the exception text classified: a context script's own "HTTP 429" is not a provider's."""
+    reason = result.get("failure_reason") if isinstance(result, dict) else None
+    if reason:
+        return reason if str(reason) in PROVIDER_EXHAUSTION_REASONS else None
+    seen: set[int] = set()
+    cur: Optional[BaseException] = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if getattr(cur, "route_attempts", None):
+            return "auth"
+        cur = cur.__cause__
+    if not classify_text:
+        return None
+    try:
+        from cron.scheduler_failure_copy import classify_cron_failure_reason
+        reason = classify_cron_failure_reason(str(exc))
+    except Exception:
+        return None
+    return reason if reason in PROVIDER_EXHAUSTION_REASONS else None
+
+
+def exhaustion_text_classifiable(job: dict[str, Any], agent: Any = None) -> bool:
+    """May an unclassified failure's text decide provider exhaustion? Not for a job whose pre-run
+    script ran unless the agent then reached the model: the text may be the script's own."""
+    return not job.get("script") or int(getattr(agent, "session_api_calls", 0) or 0) > 0
+
+
 def flag_transient_retry_failure(
     job: dict[str, Any], exc: BaseException, agent: Any = None, result: Any = None,
 ) -> Optional[str]:
     """Flag a failed run for the bounded ladder; returns its cause or ``None``.
+
+    A failure past the model whose classified reason is provider exhaustion
+    (``PROVIDER_EXHAUSTION_REASONS``) is flagged ``providers_exhausted``: by the time the run
+    fails the agent has already walked the whole fallback chain. Pre-run ``script`` jobs qualify
+    for this cause (a re-run whose script now says ``wakeAgent: false`` records an empty success,
+    which double-sends nothing), unlike the two zero-side-effect causes below.
 
     A run the re-run cannot repeat is never flagged; its failure alerts and the job waits
     for its own next occurrence:
@@ -112,16 +176,43 @@ def flag_transient_retry_failure(
     * a manual run-now (``extra_fire``) or a run scoped by a one-fire ``manual_run_prompt``:
       completion consumes that prompt and keeps the pending slot, so a re-run would move
       the slot and run the base prompt instead."""
-    if (job.get("script") or job.get("monitor_script") or job.get("monitor_url")
+    if (job.get("monitor_script") or job.get("monitor_url")
             or job.get("manual_run_prompt") or extra_fire.is_extra(job)):
         return None
-    if is_model_unreachable_failure(exc, agent):
-        job["_model_unreachable"] = True
-        return MODEL_UNREACHABLE_CAUSE
-    if is_session_storage_busy_failure(result):
-        job["_session_storage_busy"] = True
-        return STORAGE_BUSY_CAUSE
+    if job.get("no_agent"):
+        return None  # a script-only job never reaches a model: no provider can be exhausted
+    if not job.get("script"):
+        if is_model_unreachable_failure(exc, agent):
+            job["_model_unreachable"] = True
+            return MODEL_UNREACHABLE_CAUSE
+        if is_session_storage_busy_failure(result):
+            job["_session_storage_busy"] = True
+            return STORAGE_BUSY_CAUSE
+    if providers_exhausted_reason(exc, result, classify_text=exhaustion_text_classifiable(job, agent)):
+        job["_providers_exhausted"] = True
+        return PROVIDERS_EXHAUSTED_CAUSE
     return None
+
+
+_CAUSE_LOG_PHRASE = {
+    MODEL_UNREACHABLE_CAUSE: "model unreachable",
+    STORAGE_BUSY_CAUSE: "session storage still busy",
+    PROVIDERS_EXHAUSTED_CAUSE: "every provider still refusing",
+}
+
+
+def providers_exhausted_notice(job: dict[str, Any], tried: str) -> str:
+    """Lines appended to a providers-exhausted failure notice: which providers were tried and
+    when the job runs again. Called before ``mark_job_run`` parks the re-run."""
+    from hermes_time import safe_strftime
+
+    lines = [f"Providers tried: {tried}." if tried else ""]
+    retry_at = planned_retry_at(job)
+    if retry_at is not None:
+        lines.append(f"Hermes will run this job again once at {safe_strftime(retry_at, '%H:%M %Z').strip()}.")
+    elif _ladder_applies(job) and is_retry_run(job):
+        lines.append("That was the automatic re-run; the job waits for its next scheduled time.")
+    return "".join(f"\n{line}" for line in lines if line)
 
 
 def _normalize_cause(cause: Any) -> str:
@@ -133,11 +224,21 @@ def _retry_cause(job: dict[str, Any]) -> str:
         return STORAGE_BUSY_CAUSE
     if job.get("_model_unreachable"):
         return MODEL_UNREACHABLE_CAUSE
+    if job.get("_providers_exhausted"):
+        return PROVIDERS_EXHAUSTED_CAUSE
     return _normalize_cause((job.get(STATE_KEY) or {}).get("cause"))
 
 
 def _retry_delays(cause: Any) -> tuple[int, ...]:
     return _RETRY_DELAYS_BY_CAUSE[_normalize_cause(cause)]
+
+
+def _attempts_spent(job: dict[str, Any], cause: Any) -> int:
+    """Re-runs already scheduled in the active cycle. Shared across causes on purpose: a cycle
+    that switches cause (a providers-exhausted re-run that then cannot reach the model) keeps
+    counting, so alternating causes can never chain re-runs without end."""
+    del cause
+    return int((job.get(STATE_KEY) or {}).get("attempt") or 0)
 
 
 def _ladder_applies(job: dict[str, Any]) -> bool:
@@ -151,8 +252,9 @@ def _ladder_instant(job: dict[str, Any], natural_next: Optional[datetime],
     parks nothing: not recurring, paused, disabled, ladder exhausted, or the schedule's
     own *natural_next* fires at or before the rung. The single source of that decision
     for ``plan_retry`` and ``will_retry``."""
-    delays = _retry_delays(_retry_cause(job) if cause is None else cause)
-    attempt = int((job.get(STATE_KEY) or {}).get("attempt") or 0)
+    cause = _retry_cause(job) if cause is None else cause
+    delays = _retry_delays(cause)
+    attempt = _attempts_spent(job, cause)
     if attempt >= len(delays) or not _ladder_applies(job):
         return None
     # late: jobs imports this module's helpers
@@ -164,14 +266,14 @@ def _ladder_instant(job: dict[str, Any], natural_next: Optional[datetime],
     return retry_dt
 
 
-def will_retry(job: dict[str, Any]) -> bool:
-    """True iff ``plan_retry`` will park a re-run for this flagged failure, so the scheduler
-    may hold the interim notice. Called before ``mark_job_run``."""
+def planned_retry_at(job: dict[str, Any]) -> Optional[datetime]:
+    """The instant ``plan_retry`` will park a re-run at for this flagged failure, else None.
+    Called before ``mark_job_run`` (the notice is composed first)."""
     repeat = job.get("repeat") or {}
     times = repeat.get("times")
     counted = 0 if is_retry_run(job) else 1  # a ladder re-run does not count (``ladder_rung``)
     if times is not None and times > 0 and int(repeat.get("completed") or 0) + counted >= times:
-        return False  # _advance_after_run completes the job; plan_retry never runs
+        return None  # _advance_after_run completes the job; plan_retry never runs
     from cron.jobs import _parse_aware, compute_next_run
 
     now = _hermes_now()
@@ -180,8 +282,14 @@ def will_retry(job: dict[str, Any]) -> bool:
     if natural_next is None:
         # The natural occurrence is uncomputable (e.g. croniter missing): _advance_after_run
         # leaves the record state=error — terminal — so plan_retry never runs either.
-        return False
-    return _ladder_instant(job, natural_next, now) is not None
+        return None
+    return _ladder_instant(job, natural_next, now)
+
+
+def will_retry(job: dict[str, Any]) -> bool:
+    """True iff ``plan_retry`` will park a re-run for this flagged failure, so the scheduler
+    may hold the interim notice. Called before ``mark_job_run``."""
+    return planned_retry_at(job) is not None
 
 
 def clear_state(job: dict[str, Any]) -> None:
@@ -220,7 +328,7 @@ def plan_retry(job: dict[str, Any], *, cause: Any = MODEL_UNREACHABLE_CAUSE) -> 
     cause = _normalize_cause(cause)
     delays = _retry_delays(cause)
     retry_dt = _ladder_instant(job, _parse_aware(job.get("next_run_at")), _hermes_now(), cause)
-    attempt = int((job.get(STATE_KEY) or {}).get("attempt") or 0)
+    attempt = _attempts_spent(job, cause)
     if retry_dt is None:
         if attempt >= len(delays) and _ladder_applies(job):
             # Ladder exhausted: fall back to the natural schedule and reset so the NEXT
@@ -228,8 +336,7 @@ def plan_retry(job: dict[str, Any], *, cause: Any = MODEL_UNREACHABLE_CAUSE) -> 
             logger.warning(
                 "Job '%s': %s after %d automatic re-runs — waiting for the "
                 "scheduled occurrence at %s",
-                job.get("name", job.get("id", "?")),
-                "session storage still busy" if cause == STORAGE_BUSY_CAUSE else "model unreachable",
+                job.get("name", job.get("id", "?")), _CAUSE_LOG_PHRASE[cause],
                 attempt, job.get("next_run_at"))
         clear_state(job)
         return False
@@ -247,6 +354,10 @@ def plan_retry(job: dict[str, Any], *, cause: Any = MODEL_UNREACHABLE_CAUSE) -> 
             "Job '%s': session storage busy before any tool ran — automatic re-run %d/%d "
             "in %ds (at %s)",
             job.get("name", job.get("id", "?")), attempt + 1, len(delays), delay, retry_at)
+    elif cause == PROVIDERS_EXHAUSTED_CAUSE:
+        logger.warning(
+            "Job '%s': every provider in the fallback chain refused — re-queued once in %ds "
+            "(at %s)", job.get("name", job.get("id", "?")), delay, retry_at)
     else:
         logger.info(
             "Job '%s': model unreachable with zero API calls — automatic re-run %d/%d in %ds "

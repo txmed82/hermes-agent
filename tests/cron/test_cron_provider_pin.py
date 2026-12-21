@@ -4,7 +4,7 @@ Contract:
   - run_job() resolves per-job pin > cron.model / cron.model_provider > the main agent model
     (config ``model:``). There is no creation-time snapshot axis any more: a record that still
     carries legacy ``provider_snapshot`` / ``model_snapshot`` keys follows the main model.
-  - create_job(pinned=True) / update_job({"pinned": True}) lock the CURRENT main provider+model
+  - create_job(pinned=True, allow_model_pin=True) / update_job({"pinned": True}, allow_model_pin=True) lock the CURRENT main provider+model
     onto the job as an ordinary per-job pin; ``pinned=False`` releases both.
 
 These tests exercise the full run_job path (real imports, mocked AIAgent +
@@ -191,7 +191,7 @@ class TestPinnedLocksTheMainModel:
         assert (unpinned["model"], unpinned["provider"]) == (None, None)
         assert _format_job(unpinned)["pinned"] is False
 
-        locked = jobs.update_job(unpinned["id"], {"pinned": True})
+        locked = jobs.update_job(unpinned["id"], {"pinned": True}, allow_model_pin=True)
         assert (locked["model"], locked["provider"]) == ("main-model", "openrouter")
         assert _format_job(locked)["pinned"] is True
         assert "pinned" not in jobs.load_jobs()[0]  # derived, never stored
@@ -207,11 +207,11 @@ class TestPinnedLocksTheMainModel:
         jobs, resolver = self._store(monkeypatch, tmp_path)
 
         job = jobs.create_job(prompt="do a thing", schedule="every 1 hour", model="my-model",
-                              provider="nous", pinned=True)
+                              provider="nous", pinned=True, allow_model_pin=True)
         assert (job["model"], job["provider"]) == ("my-model", "nous")
         resolver.assert_not_called()
 
-        still = jobs.update_job(job["id"], {"pinned": True, "model": "other-model"})
+        still = jobs.update_job(job["id"], {"pinned": True, "model": "other-model"}, allow_model_pin=True)
         assert still["model"] == "other-model"
 
 
@@ -245,7 +245,7 @@ class TestPinnedCustomRouteReplays:
         for name in ("OPENROUTER_API_KEY", "OPENAI_API_KEY", "OPENAI_BASE_URL", "HERMES_INFERENCE_PROVIDER"):
             monkeypatch.delenv(name, raising=False)
         (Path(os.environ["HERMES_HOME"]) / "config.yaml").write_text(json.dumps(cfg))
-        job = jobs.create_job(prompt="ping", schedule="every 1 hour", pinned=True)
+        job = jobs.create_job(prompt="ping", schedule="every 1 hour", pinned=True, allow_model_pin=True)
         saved = next(j for j in jobs.load_jobs() if j["id"] == job["id"])
         runtime, _model = _resolve_job_runtime(saved, saved["id"], _load_cron_job_config(saved, saved["id"], ""))
         return saved["provider"], runtime

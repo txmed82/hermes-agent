@@ -98,7 +98,7 @@ def test_cron_pin_refuses_instead_of_dropping_the_lock(monkeypatch, tmp_path):
         _main_model_pin()
     with jobs.use_cron_store(tmp_path / "cron"):
         with pytest.raises(ValueError, match="cannot pin"):
-            jobs.create_job(prompt="report", schedule="every 1h", deliver="local", pinned=True)
+            jobs.create_job(prompt="report", schedule="every 1h", deliver="local", pinned=True, allow_model_pin=True)
         assert jobs.load_jobs() == []
 
 
