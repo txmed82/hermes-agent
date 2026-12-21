@@ -119,6 +119,35 @@ def _row_follows_profile(row: dict | None) -> bool:
     return bool(model_config.get("follow_profile_config") or str(row.get("title") or "").strip() == "Bot Chat")
 
 
+def _profile_chain_providers() -> set[str]:
+    """Lowercased providers of this profile's configured chain: ``model.provider`` plus every
+    ``fallback_providers`` entry. Empty when the primary names no provider (auto), so no rule applies."""
+    primary = _config_model_target()[1]
+    if not primary:
+        return set()
+    chain = {primary} | {str(e.get("provider") or "").strip() for e in (_load_fallback_model() or [])
+                         if isinstance(e, dict)}
+    return {p.lower() for p in chain if p}
+
+
+def _route_outside_profile_chain(provider: str) -> bool:
+    """Whether a stored session route names a hosted provider this profile's chain does not configure.
+    False when either side is unknown, and for endpoints the profile defines itself (``providers:`` /
+    ``custom_providers`` entries, their ``custom``/``custom:<name>`` identities, a local llama.cpp
+    runtime): those are the user's own servers, not a billed route left over from an earlier default."""
+    allowed = _profile_chain_providers()
+    prov = str(provider or "").strip().lower()
+    if not prov or not allowed or prov in allowed or prov == "custom" or prov.startswith("custom:"):
+        return False
+    from hermes_cli.local_runtime.endpoint import LLAMACPP_ALIASES
+    if prov in LLAMACPP_ALIASES:
+        return False
+    cfg = _load_cfg()
+    defined = set(cfg.get("providers") or {}) if isinstance(cfg.get("providers"), dict) else set()
+    defined |= {str(e.get("name") or "") for e in (cfg.get("custom_providers") or []) if isinstance(e, dict)}
+    return prov not in {n.strip().lower() for n in defined if n}
+
+
 def _stored_session_runtime_overrides(row: dict | None) -> dict:
     """Runtime fields persisted with a stored session (model column, ``billing_provider``, JSON ``model_config``):
     resume restores the model/provider/reasoning THAT chat used, not the global pick. Plugin-owned Bot-Mode
@@ -168,6 +197,13 @@ def _stored_session_runtime_overrides(row: dict | None) -> dict:
             # The route is gone with its endpoint and wire: on the default provider they would send
             # that provider's credentials to the stored URL.
             provider = base_url = api_mode = ""
+    if not composer_profile_matches and _route_outside_profile_chain(provider):
+        # An old chat's route (an earlier profile default, or a pick on a provider the profile no
+        # longer configures) must not come back on resume: it ran aetna's Bot Chat on Nous DeepSeek with
+        # no credits. The session follows the profile's own chain instead.
+        logger.info("resume: stored route %s/%s is outside this profile's model chain; using the profile's chain",
+                    provider, model)
+        return {}
     if model:
         # Same dict-shaped override live /model switches use, so a DB-restored session keeps custom endpoint
         # metadata across resume and rebuilds (/new). Raw api_key is never persisted/restored.

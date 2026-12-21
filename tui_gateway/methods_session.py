@@ -715,6 +715,11 @@ def _resume_locate(ctx: _Resume) -> dict | None:
         _resume_adopt_stranded(ctx)
     if not ctx.found and not ctx.lazy and _is_server_minted_key(ctx.target) \
             and not _any_live_session_claims_key(ctx.target):
+        if owner := _other_profile_store_holding_key(ctx.target, ctx.profile_home):
+            # Another profile owns this id: a row here would split the chat across two stores.
+            logger.warning("session.resume %s: not in this profile's store but in profile %r; not minting a "
+                           "duplicate row (resume it with profile=%r)", ctx.target, owner, owner)
+            return _err(ctx.rid, 4007, "session not found")
         _resume_materialize_minted(ctx)
     return None if ctx.found else _err(ctx.rid, 4007, "session not found")
 
