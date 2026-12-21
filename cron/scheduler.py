@@ -278,9 +278,9 @@ def _record_providers_tried(job: dict, exc: BaseException, agent: Any, result: A
     bookkeeping tail pops it) with every route the run tried, ending with the route that failed
     last, for the owner's notice."""
     from agent.route_attempts import describe_route_attempts, last_route, record_route_attempt, route_attempts
-    from cron.unreachable_retry import providers_exhausted_reason
+    from cron.unreachable_retry import exhaustion_text_classifiable, providers_exhausted_reason
 
-    reason = providers_exhausted_reason(exc, result)
+    reason = providers_exhausted_reason(exc, result, classify_text=exhaustion_text_classifiable(job, agent))
     if not reason:
         return
     if agent is not None:
@@ -294,7 +294,7 @@ def _record_providers_tried(job: dict, exc: BaseException, agent: Any, result: A
         while cur is not None and id(cur) not in seen and not attempts:
             seen.add(id(cur))
             attempts = list(getattr(cur, "route_attempts", None) or [])
-            cur = cur.__cause__ or cur.__context__
+            cur = cur.__cause__
     tried = describe_route_attempts(attempts)
     if tried:
         job["_providers_tried"] = tried

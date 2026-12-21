@@ -99,6 +99,32 @@ def test_only_provider_exhaustion_is_flagged(result, error, expected):
     assert bool(job.get("_providers_exhausted")) is (expected is not None)
 
 
+@pytest.mark.parametrize("reason", ["content_policy_blocked", "context_overflow"])
+def test_the_agents_own_reason_outranks_text_and_resolution_stamps(reason):
+    """A classified non-exhaustion verdict is final, whatever the exception text or a wrapped
+    pre-agent resolution error says."""
+    resolve = RuntimeError("No usable credentials")
+    resolve.route_attempts = [{"provider": "spark", "model": "GLM-5.3-Flash", "outcome": "could not start"}]
+    wrapped = RuntimeError("HTTP 429 rate limit; timed out")
+    wrapped.__cause__ = resolve
+    job = {"id": "s", "script": "collect.py"}
+    agent = SimpleNamespace(session_api_calls=4)
+    assert ur.flag_transient_retry_failure(job, wrapped, agent, {"failure_reason": reason}) is None
+    assert "_providers_exhausted" not in job
+
+
+def test_a_context_scripts_own_429_text_is_not_provider_exhaustion():
+    """Unclassified failure of a script job that never reached the model: its "HTTP 429" may be
+    the script's, so it is not re-queued."""
+    job = {"id": "s", "script": "collect.py"}
+    agent = SimpleNamespace(session_api_calls=0)
+    assert ur.flag_transient_retry_failure(job, RuntimeError("Script failed: HTTP 429"), agent, None) is None
+    reached = {"id": "r", "script": "collect.py"}
+    assert ur.flag_transient_retry_failure(
+        reached, RuntimeError("HTTP 429: rate limit exceeded"), SimpleNamespace(session_api_calls=2), None,
+    ) == ur.PROVIDERS_EXHAUSTED_CAUSE
+
+
 def test_a_context_script_job_is_still_requeued_but_a_monitor_job_is_not():
     agent = SimpleNamespace(session_api_calls=3)
     scripted = {"id": "s", "script": "collect.py"}

@@ -119,27 +119,40 @@ def is_session_storage_busy_failure(result: Any) -> bool:
             and not result.get("tool_calls_attempted"))
 
 
-def providers_exhausted_reason(exc: BaseException, result: Any = None) -> Optional[str]:
-    """The provider-exhaustion reason this failure carries, else None. Prefers the agent's own
-    classified ``failure_reason``. Pre-agent resolution that walked the whole chain without a
-    usable route raises with the routes it tried attached (``route_attempts``): that is
-    exhaustion too. Anything else raised outside the agent is classified from its text."""
+def providers_exhausted_reason(
+    exc: BaseException, result: Any = None, *, classify_text: bool = True,
+) -> Optional[str]:
+    """The provider-exhaustion reason this failure carries, else None.
+
+    The agent's own classified ``failure_reason`` decides whenever the run produced one. Without
+    it, pre-agent resolution that walked the whole chain without a usable route (it raises with
+    the routes it tried attached as ``route_attempts``) is exhaustion. Only then, and only when
+    *classify_text* (the caller knows a model was reached, or nothing ran before the model), is
+    the exception text classified: a context script's own "HTTP 429" is not a provider's."""
+    reason = result.get("failure_reason") if isinstance(result, dict) else None
+    if reason:
+        return reason if str(reason) in PROVIDER_EXHAUSTION_REASONS else None
     seen: set[int] = set()
     cur: Optional[BaseException] = exc
     while cur is not None and id(cur) not in seen:
         seen.add(id(cur))
         if getattr(cur, "route_attempts", None):
             return "auth"
-        cur = cur.__cause__ or cur.__context__
-    reason = result.get("failure_reason") if isinstance(result, dict) else None
-    if not reason:
-        try:
-            from cron.scheduler_failure_copy import classify_cron_failure_reason
-            reason = classify_cron_failure_reason(str(exc))
-        except Exception:
-            return None
-    reason = str(reason or "")
+        cur = cur.__cause__
+    if not classify_text:
+        return None
+    try:
+        from cron.scheduler_failure_copy import classify_cron_failure_reason
+        reason = classify_cron_failure_reason(str(exc))
+    except Exception:
+        return None
     return reason if reason in PROVIDER_EXHAUSTION_REASONS else None
+
+
+def exhaustion_text_classifiable(job: dict[str, Any], agent: Any = None) -> bool:
+    """May an unclassified failure's text decide provider exhaustion? Not for a job whose pre-run
+    script ran unless the agent then reached the model: the text may be the script's own."""
+    return not job.get("script") or int(getattr(agent, "session_api_calls", 0) or 0) > 0
 
 
 def flag_transient_retry_failure(
@@ -175,7 +188,7 @@ def flag_transient_retry_failure(
         if is_session_storage_busy_failure(result):
             job["_session_storage_busy"] = True
             return STORAGE_BUSY_CAUSE
-    if providers_exhausted_reason(exc, result):
+    if providers_exhausted_reason(exc, result, classify_text=exhaustion_text_classifiable(job, agent)):
         job["_providers_exhausted"] = True
         return PROVIDERS_EXHAUSTED_CAUSE
     return None
