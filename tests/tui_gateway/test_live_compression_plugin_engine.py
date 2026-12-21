@@ -151,6 +151,40 @@ def test_plugin_engine_failed_update_keeps_pin_and_thresholds(monkeypatch):
     assert engine.context_length == 600_000
 
 
+def test_plugin_engine_lmstudio_pin_uses_the_loaded_window(monkeypatch):
+    """Construction and the model switch cap the pin by the LM Studio loaded window; so must the live apply."""
+    from run_agent import AIAgent
+    from agent import agent_init
+
+    agent, engine = _engine_session()
+    loads = []
+    agent._ensure_lmstudio_runtime_loaded = lambda ctx=None: loads.append(ctx) or 32_768
+    agent._effective_lmstudio_context_length = AIAgent._effective_lmstudio_context_length
+    monkeypatch.setattr(agent_init, "config_context_length_for_runtime", lambda _agent, _cfg=None: 200_000)
+
+    _apply_live_compression_config(agent, {"model": {"context_length": 200_000}, "compression": {}})
+
+    assert loads == [200_000]
+    assert [call["context_length"] for call in engine.update_calls] == [32_768]
+    assert agent._config_context_length == 200_000
+
+
+def test_plugin_engine_custom_provider_window_is_not_a_pin_change(monkeypatch):
+    """Construction caches a custom_providers per-model context_length as the pin; an unrelated save
+    must not read its absence from model.context_length as a removal."""
+    import hermes_cli.config as hermes_config
+    from agent import agent_init
+
+    agent, engine = _engine_session(config_context_length=128_000)
+    monkeypatch.setattr(agent_init, "config_context_length_for_runtime", lambda _agent, _cfg=None: None)
+    monkeypatch.setattr(hermes_config, "get_custom_provider_context_length", lambda **_k: 128_000)
+
+    _apply_live_compression_config(agent, {"compression": {"threshold": 0.3}})
+
+    assert engine.update_calls == []
+    assert agent._config_context_length == 128_000
+
+
 def test_plugin_engine_model_thresholds_edit_re_resolves(monkeypatch):
     agent, engine = _engine_session()
 

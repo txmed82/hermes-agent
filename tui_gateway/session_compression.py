@@ -103,7 +103,8 @@ def _is_plugin_context_engine(cc: Any) -> bool:
 def _apply_live_engine_config(agent: Any, cc: Any, cfg: dict, compression: dict) -> None:
     """Live config apply for a plugin context engine, mirroring what agent_init gives one at
     construction: ``compression.model_thresholds`` plus ``update_model()`` on the window resolved
-    with the ``model.context_length`` pin. Nothing else.
+    the way construction and the model switch resolve it (scoped ``model.context_length`` pin, else
+    the custom_providers per-model length, capped by an LM Studio loaded window). Nothing else.
 
     The compressor-only keys (threshold, threshold_tokens, target_ratio, tail_mode, protect_last_n,
     proactive_prune_*, min_tail_user_messages) are not written: a fresh build never hands them to the
@@ -125,45 +126,61 @@ def _apply_live_engine_config(agent: Any, cc: Any, cfg: dict, compression: dict)
     current = getattr(cc, "model_thresholds", None)
     # Construction hands over non-empty overrides only; an emptied section must stop steering too.
     thresholds_changed = thresholds != (current or {}) and bool(thresholds or current)
-    new_ctx = config_context_length_for_runtime(agent, cfg)
-    pin_changed = new_ctx != getattr(agent, "_config_context_length", None)
+    # The cached pin as construction and the model-switch path store it: the scoped
+    # ``model.context_length`` pin, else the route's custom_providers per-model context_length.
+    custom_providers = None
+    intent = config_context_length_for_runtime(agent, cfg)
+    try:
+        from hermes_cli.config import get_compatible_custom_providers, get_custom_provider_context_length
+        custom_providers = get_compatible_custom_providers(cfg)
+        if intent is None:
+            intent = get_custom_provider_context_length(
+                model=getattr(agent, "model", "") or "", base_url=getattr(agent, "base_url", "") or "",
+                custom_providers=custom_providers,
+            )
+    except Exception:
+        pass
+    old_pin = getattr(agent, "_config_context_length", None)
+    pin_changed = intent != old_pin
     if not (thresholds_changed or pin_changed):
         return
-    # Same resolution as construction and the model-switch path: the engine re-derives its trigger
-    # from the window (an absent pin re-infers it from model metadata).
-    from agent.model_metadata import get_model_context_length
-    try:
-        from hermes_cli.config import get_compatible_custom_providers
-        custom_providers = get_compatible_custom_providers(cfg)
-    except Exception:
-        custom_providers = None
-    api_key = getattr(agent, "api_key", "")
-    context_length = get_model_context_length(
-        getattr(agent, "model", "") or "", base_url=getattr(agent, "base_url", "") or "",
-        api_key=api_key if isinstance(api_key, str) else "", config_context_length=new_ctx,
-        provider=getattr(agent, "provider", "") or "", custom_providers=custom_providers,
-    )
-    # Thresholds go on before update_model (construction's order: its first resolution sees them);
-    # the pin mirror is written only once the engine took the new window, so a failed update leaves
-    # the session's cached pin and the engine's window in agreement.
     had_thresholds = "model_thresholds" in vars(cc)
+    # Same order as the model-switch path (_resolve_switch_context_length): pin mirror first (the LM
+    # Studio preload falls back to it), thresholds before update_model (construction's first resolution
+    # sees them), and both rolled back if the engine never takes the new window.
+    if pin_changed:
+        set_config_context_length(agent, intent)
     if thresholds_changed:
         cc.model_thresholds = thresholds
     try:
+        # LM Studio: preload, then the loaded window caps the pin, exactly as construction and switch do.
+        runtime_len = None
+        if hasattr(agent, "_ensure_lmstudio_runtime_loaded"):
+            runtime_len = agent._ensure_lmstudio_runtime_loaded(intent)
+        effective = intent
+        if hasattr(agent, "_effective_lmstudio_context_length"):
+            effective = agent._effective_lmstudio_context_length(intent, runtime_len)
+        from agent.model_metadata import get_model_context_length
+        api_key = getattr(agent, "api_key", "")
+        context_length = get_model_context_length(
+            getattr(agent, "model", "") or "", base_url=getattr(agent, "base_url", "") or "",
+            api_key=api_key if isinstance(api_key, str) else "", config_context_length=effective,
+            provider=getattr(agent, "provider", "") or "", custom_providers=custom_providers,
+        )
         cc.update_model(
             model=getattr(agent, "model", "") or "", context_length=context_length,
             base_url=getattr(agent, "base_url", "") or "", api_key=api_key,
             provider=getattr(agent, "provider", "") or "", api_mode=getattr(agent, "api_mode", "") or "",
         )
     except Exception:
+        if pin_changed:
+            set_config_context_length(agent, old_pin)
         if thresholds_changed:
             if had_thresholds:
                 cc.model_thresholds = current
             else:
                 vars(cc).pop("model_thresholds", None)
         raise
-    if pin_changed:
-        set_config_context_length(agent, new_ctx)
 
 
 def _apply_live_compression_config(agent: Any, cfg: dict | None) -> None:
