@@ -83,6 +83,78 @@ _COMPRESSION_INT_KEYS = (
 )
 
 
+# compression.* keys the live apply writes onto the built-in ContextCompressor only. A plugin context
+# engine never receives them at construction (agent_init hands it model_thresholds and update_model()
+# alone), so writing them live made an open chat diverge from a rebuilt one.
+_COMPRESSOR_ONLY_KEYS = (
+    "threshold", "threshold_tokens", "target_ratio", "tail_mode",
+    *(key for key, _fallback, _min in _COMPRESSION_INT_KEYS),
+)
+
+
+def _is_plugin_context_engine(cc: Any) -> bool:
+    """True for a plugin context engine (e.g. hermes-lcm-x's LCMEngine): a ContextEngine that is not
+    the built-in ContextCompressor. Such an engine owns its compaction policy."""
+    from agent.context_compressor import ContextCompressor
+    from agent.context_engine import ContextEngine
+    return isinstance(cc, ContextEngine) and not isinstance(cc, ContextCompressor)
+
+
+def _apply_live_engine_config(agent: Any, cc: Any, cfg: dict, compression: dict) -> None:
+    """Live config apply for a plugin context engine, mirroring what agent_init gives one at
+    construction: ``compression.model_thresholds`` plus ``update_model()`` on the window resolved
+    with the ``model.context_length`` pin. Nothing else.
+
+    The compressor-only keys (threshold, threshold_tokens, target_ratio, tail_mode, protect_last_n,
+    proactive_prune_*, min_tail_user_messages) are not written: a fresh build never hands them to the
+    engine, and writing them clobbered engine-owned state (LCM's protect_last_n is its fresh tail
+    count) and then raised on ``_coerce_threshold_tokens_cap``, which only ContextCompressor has.
+    LCM's own trigger is ``lcm.context_threshold_tokens`` / ``lcm.context_threshold``."""
+    from agent.agent_init import config_context_length_for_runtime, set_config_context_length
+    ignored = [key for key in _COMPRESSOR_ONLY_KEYS if key in compression]
+    if ignored:
+        import logging  # local: direct (non-rebound) calls have no server ``logger`` global (#115572)
+        logging.getLogger("tui_gateway.server").info(
+            "compression.%s apply to the built-in compressor only; context engine %r keeps its own settings",
+            ", compression.".join(ignored), getattr(cc, "name", type(cc).__name__),
+        )
+    needs_update = False
+    raw_thresholds = compression.get("model_thresholds")
+    thresholds = {
+        str(k): float(v) for k, v in raw_thresholds.items() if isinstance(v, (int, float)) and not isinstance(v, bool)
+    } if isinstance(raw_thresholds, dict) else {}
+    current = getattr(cc, "model_thresholds", None)
+    # Construction hands over non-empty overrides only; an emptied section must stop steering too.
+    if thresholds != (current or {}) and (thresholds or current):
+        cc.model_thresholds = thresholds
+        needs_update = True
+    new_ctx = config_context_length_for_runtime(agent, cfg)
+    if new_ctx != getattr(agent, "_config_context_length", None):
+        set_config_context_length(agent, new_ctx)
+        needs_update = True
+    if not needs_update:
+        return
+    # Same resolution as construction and the model-switch path: the engine re-derives its trigger
+    # from the window (an absent pin re-infers it from model metadata).
+    from agent.model_metadata import get_model_context_length
+    try:
+        from hermes_cli.config import get_compatible_custom_providers
+        custom_providers = get_compatible_custom_providers(cfg)
+    except Exception:
+        custom_providers = None
+    api_key = getattr(agent, "api_key", "")
+    context_length = get_model_context_length(
+        getattr(agent, "model", "") or "", base_url=getattr(agent, "base_url", "") or "",
+        api_key=api_key if isinstance(api_key, str) else "", config_context_length=new_ctx,
+        provider=getattr(agent, "provider", "") or "", custom_providers=custom_providers,
+    )
+    cc.update_model(
+        model=getattr(agent, "model", "") or "", context_length=context_length,
+        base_url=getattr(agent, "base_url", "") or "", api_key=api_key,
+        provider=getattr(agent, "provider", "") or "", api_mode=getattr(agent, "api_mode", "") or "",
+    )
+
+
 def _apply_live_compression_config(agent: Any, cfg: dict | None) -> None:
     """Update a live session's compressor in place from config.yaml. Every adopted key has UNSET semantics:
     a removed key restores the normalized default (or model-derived value) through the construction
@@ -114,6 +186,9 @@ def _apply_live_compression_config(agent: Any, cfg: dict | None) -> None:
         agent.compression_idle_compact_after_seconds = max(0, int(compression.get("idle_compact_after_seconds", 0) or 0))
     cc = getattr(agent, "context_compressor", None)
     if cc is None:
+        return
+    if _is_plugin_context_engine(cc):
+        _apply_live_engine_config(agent, cc, cfg, compression)
         return
     # tail_mode: unknown/absent values land on the ctor default ("lean"), matching agent_init.
     default_tail = str(_compressor_ctor_default("tail_mode", "lean"))
@@ -169,9 +244,9 @@ def _apply_live_compression_config(agent: Any, cfg: dict | None) -> None:
         # next access (construction's deferred resolution); re-applies the small-context floor too.
         set_config_context_length(agent, None)
         cc._resolved_context_length = None
-    cc.threshold_tokens_cap = cc._coerce_threshold_tokens_cap(
-        compression.get("threshold_tokens", _default_threshold_tokens_cap())
-    )
+    from agent.context_compressor import ContextCompressor
+    coerce = getattr(cc, "_coerce_threshold_tokens_cap", ContextCompressor._coerce_threshold_tokens_cap)
+    cc.threshold_tokens_cap = coerce(compression.get("threshold_tokens", _default_threshold_tokens_cap()))
     # Invalidate the cached trigger so the next preflight re-derives from percent/window, then the cap.
     cc._threshold_tokens = cc._tail_token_budget = None
 
