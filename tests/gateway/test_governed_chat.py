@@ -1,11 +1,78 @@
 """Normal gateway chat over a real loopback provider. All inputs are fabricated."""
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import subprocess
 import sys
+from threading import get_ident
+from time import monotonic
+from types import SimpleNamespace
+
+import pytest
 
 from tests.gateway.fixtures.local_recovery_probe import child_env
 from tests.gateway.test_session_llm_oneshot import _gateway
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('copy_context', [True, False])
+async def test_gateway_worker_enforces_governance_inside_executor(monkeypatch, copy_context):
+    from agent.governed_turn import (
+        WITHHELD_REPLY, GovernedTurn, current_governed_turn, governed_turn_scope,
+    )
+    from agent.turn_finalizer import apply_llm_output_transform
+    from gateway.run import GatewayRunner
+    from gateway.session_runtime_workers import start_turn_worker
+    from tools.registry import registry
+
+    seen = []
+    loop_thread = get_ident()
+
+    def lookup(_args, **kwargs):
+        seen.append(('tool', current_governed_turn()))
+        return '{"value":"synthetic"}'
+
+    def validate(_text):
+        seen.append(('validator', current_governed_turn()))
+        return False
+
+    def execute():
+        assert get_ident() != loop_thread
+        assert current_governed_turn() is policy
+        assert 'not authorized' in registry.dispatch('fixture_unlisted', {})
+        assert not seen
+        assert 'synthetic' in registry.dispatch('fixture_lookup', {})
+        return apply_llm_output_transform(
+            SimpleNamespace(session_id='fixture', model='fixture'), 'raw candidate', turn_id='fixture',
+        )[0]
+
+    monkeypatch.setattr('gateway.session_authorities.active_authority', lambda _runner: None)
+    registry.register(name='fixture_lookup', toolset='fixture', schema={}, handler=lookup)
+    registry.register(name='fixture_unlisted', toolset='fixture', schema={}, handler=lookup)
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            runner = SimpleNamespace(_get_executor=lambda: pool)
+
+            async def submit(call):
+                if copy_context:
+                    return await GatewayRunner._run_in_executor_with_context(runner, call)
+                return await asyncio.get_running_loop().run_in_executor(pool, call)
+
+            runner._run_in_executor_with_context = submit
+            policy = GovernedTurn(validate=validate, deadline=monotonic() + 20,
+                                  allowed_tools={'fixture_lookup'})
+            worker = GatewayRunner._RunAgentWorker()
+            with governed_turn_scope(policy):
+                start_turn_worker(runner, worker, [], execute)
+            assert await worker.executor_task == WITHHELD_REPLY
+            assert len(seen) == 2 and all(bound is policy for _, bound in seen)
+            worker = GatewayRunner._RunAgentWorker()
+            start_turn_worker(runner, worker, [], current_governed_turn)
+            assert await worker.executor_task is None
+    finally:
+        registry.deregister('fixture_lookup')
+        registry.deregister('fixture_unlisted')
 
 
 PLUGIN = """\

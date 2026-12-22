@@ -255,8 +255,7 @@ def _snapshot_native(runner, event, provenance, fresh_roles=False, encoded_sourc
     envelope = {'source': encoded_source,
                 'route': runner.session_store._generate_session_key(event.source),
                 'event': deepcopy({name: getattr(event, name) for name in _EVENT_FIELDS}),
-                'timestamp': event.timestamp.isoformat(),
-                'received_at': _encode_arrival(event._received_monotonic)}
+                'timestamp': event.timestamp.isoformat()}
     if event.source.platform.value == 'webhook':
         from gateway.platforms.webhook_delivery import route_digest, snapshot_destination
         adapter = runner._adapter_for_source(event.source)
@@ -299,10 +298,11 @@ def _snapshot_native(runner, event, provenance, fresh_roles=False, encoded_sourc
         if entry is not None:
             legacy = deepcopy(payload)
             legacy['native_text_v1'].pop('provenance')
-            legacy['native_text_v1'].pop('received_at')
             for row in authority_persistence(authority).admissions.list(session_id=entry.session_id, pending_only=False):
                 if row.request_id == event.message_id and row.payload == legacy:
                     return legacy
+    if event._received_monotonic is not None:
+        payload['ingress_arrival_v1'] = _encode_arrival(event._received_monotonic)
     return payload
 
 
@@ -331,7 +331,7 @@ def restore_native(payload, runner=None):
         # automation); the turn records local time, as main's arrival-stamped event did.
         timestamp = datetime.now()
     event = MessageEvent(text=payload['text'], source=source, timestamp=timestamp,
-                        _received_monotonic=_decode_arrival(envelope.get('received_at')),
+                        _received_monotonic=_decode_arrival(payload.get('ingress_arrival_v1')),
                         message_type=MessageType(envelope.get('message_type', 'text')),
                         media_urls=restore_native_media(envelope.get('media', [])),
                         **deepcopy(envelope['event']))

@@ -181,8 +181,20 @@ async def tracked_write(authority, write, then=None, *, ordered=False, after=Non
 
 
 def start_turn_worker(runner, worker, agent_holder, run_sync):
+    from agent.governed_turn import current_governed_turn, governed_turn_scope
+
+    # Bind the policy at submission and re-enter it before any agent code. The
+    # context-aware executor also copies session context, but this enforcement
+    # must survive a future executor implementation that does not copy it.
+    governed = current_governed_turn()
+
+    def execute_governed():
+        with governed_turn_scope(governed):
+            return run_sync()
+
     authority = track_turn_worker(runner, worker, agent_holder)
-    worker.executor_task = asyncio.ensure_future(runner._run_in_executor_with_context(run_sync))
+    execute = execute_governed if governed is not None else run_sync
+    worker.executor_task = asyncio.ensure_future(runner._run_in_executor_with_context(execute))
     if authority is not None:
         # Normal settlement releases the retained agent promptly. A cancelled asyncio waiter is
         # not physical completion; leave that entry until worker_done proves the thread exited.

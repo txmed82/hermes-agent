@@ -798,11 +798,7 @@ class SessionAuthority:
         def admit():
             try:
                 from gateway.session_envelope import _encode_arrival
-                prior = admitted()
-                if prior is None:
-                    payload['ingress_arrival_v1'] = _encode_arrival(received_at)
-                elif isinstance(prior.get('payload'), dict) and 'ingress_arrival_v1' in prior['payload']:
-                    payload['ingress_arrival_v1'] = prior['payload']['ingress_arrival_v1']
+                payload['ingress_arrival_v1'] = _encode_arrival(received_at)
                 row, _created = store.admissions.admit(
                     epoch=self.epoch, principal_id=actor.subject, session_id=request.ref.session_id,
                     request_id=request.request_id, payload=payload, intent=request.intent,
