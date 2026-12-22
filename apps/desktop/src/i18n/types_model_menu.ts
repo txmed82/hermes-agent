@@ -6,6 +6,8 @@ export interface ModelMenuTranslations {
   editModels: string
   followDefault: string
   refreshModels: string
+  /** Under the list while the backend waits for the restart that loads an installed update. */
+  updatePending: string
   favorites: string
   addFavorite: string
   removeFavorite: string

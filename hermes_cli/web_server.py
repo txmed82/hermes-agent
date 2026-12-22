@@ -1322,6 +1322,27 @@ def _on_server_started(
     # spawn-ledger entry above, which Desktop's attach ladder reads.
     _best_effort("host rendezvous publish", lambda: _publish_host_rendezvous(host, actual_port))
 
+    # Load the picker's modules and build each profile's model list while the code on disk is still
+    # the code we run: after an update the picker answers from these until the restart.
+    def _warm_model_lists() -> None:
+        from functools import partial
+
+        from agent.secret_scope import is_multiplex_active
+        from hermes_cli.model_skew import start_warm_up
+        from hermes_cli.profiles import profiles_to_serve
+        from hermes_cli.web_server_profiles import _config_profile_scope, _is_other_profile
+
+        def scopes() -> list:
+            # Entering a second home makes a single-profile process a multi-profile one: leave that to
+            # the boot step that decides it, and warm the others only when it already did.
+            others = [name for name, _home in profiles_to_serve(multiplex=True)
+                      if _is_other_profile(name)] if is_multiplex_active() else []
+            return [partial(_config_profile_scope, name) for name in (None, *others)]
+
+        start_warm_up(scopes)
+
+    _best_effort("model list warm-up", _warm_model_lists)
+
     _write_dashboard_ready_file(actual_port)
     # Port-discovery sentinel parsed by the Desktop spawn. Written to fd 1:
     # tui_gateway.server redirects sys.stdout to stderr at import, and the

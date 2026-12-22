@@ -2336,13 +2336,17 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         include_unconfigured = _coerce_request_bool(
             request.query.get("include_unconfigured"), default=True)
         try:
-            from hermes_cli.inventory import build_model_options_payload, load_picker_context
+            from hermes_cli.inventory import load_picker_context
+            from hermes_cli.model_skew import RestartPending, model_options
 
             def _build_payload() -> dict[str, Any]:
-                return build_model_options_payload(
-                    load_picker_context(), include_unconfigured=include_unconfigured, refresh=refresh)
+                return model_options(
+                    load_picker_context, include_unconfigured=include_unconfigured, refresh=refresh)
             # Enrichment can fetch pricing/provider catalogs: keep it off the event loop.
-            payload = await asyncio.to_thread(_build_payload)
+            try:
+                payload = await asyncio.to_thread(_build_payload)
+            except RestartPending as pending:  # stale code and no list from before the update
+                return _error_response(f"Restart required: {pending}", 503, code="restart_required")
             return web.json_response(payload)
         except Exception:
             logger.exception("[%s] GET /api/model/options failed", self.name)

@@ -10,7 +10,12 @@ IO error) the boot snapshot stays ``None`` and detection no-ops — never a fals
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
+import subprocess
+import sys
 from pathlib import Path
+from typing import Iterator
 
 from hermes_cli._startup_fast import project_root_str
 
@@ -57,3 +62,83 @@ def detect_code_skew() -> tuple[str, str] | None:
     if current is None or current == _boot_fingerprint:
         return None
     return _short(_boot_fingerprint), _short(current)
+
+
+# ── booted code only ──────────────────────────────────────────────────────────────────────────────
+
+
+class StaleImportRefused(ImportError):
+    """A module the update changed, and this process never loaded, was asked for inside ``booted_code_only``."""
+
+
+# The refused module names of the active ``booted_code_only`` block, None outside one. A contextvar, so
+# it follows ``asyncio.to_thread`` and leaves every other request's imports alone.
+_refusals: contextvars.ContextVar[list[str] | None] = contextvars.ContextVar("code_skew_refusals", default=None)
+
+
+def _changed_since_boot(origin: str | None) -> bool:
+    """Is ``origin`` a file of this checkout whose content is not (provably) what this process booted from?
+
+    No proof (no git on PATH, a pruned commit) counts as changed: refusing one import costs a retry after
+    the restart, running a new file inside the old process is the crash this exists for."""
+    if not origin:
+        return False
+    try:
+        # Resolved on both sides: a checkout reached through a symlink (or macOS /var) is still this one.
+        relative = Path(origin).resolve().relative_to(_PROJECT_ROOT.resolve())
+    except ValueError:
+        return False
+    if "site-packages" in relative.parts:  # the checkout's own venv: not Hermes code
+        return False
+    boot_sha = (_boot_fingerprint or "").rsplit(":", 1)[-1]
+    if not boot_sha or boot_sha == "unresolved":
+        return True
+    try:
+        return subprocess.run(
+            ["git", "-C", str(_PROJECT_ROOT), "diff", "--quiet", "--no-ext-diff", boot_sha, "--", relative.as_posix()],
+            check=False, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10,
+        ).returncode != 0
+    except (OSError, subprocess.SubprocessError):
+        return True
+
+
+class _BootedCodeOnlyFinder:
+    """First on ``sys.meta_path``; it only ever sees modules that are not in ``sys.modules``."""
+
+    @staticmethod
+    def find_spec(fullname, path=None, target=None):
+        refusals = _refusals.get()
+        if refusals is None or detect_code_skew() is None:
+            return None
+        for finder in list(sys.meta_path):
+            find = None if finder is _BootedCodeOnlyFinder else getattr(finder, "find_spec", None)
+            spec = find(fullname, path, target) if find is not None else None
+            if spec is None:
+                continue
+            if _changed_since_boot(spec.origin):
+                refusals.append(fullname)
+                raise StaleImportRefused(
+                    f"{fullname} changed on disk before this process loaded it; a restart is pending",
+                    name=fullname)
+            return spec
+        return None
+
+
+@contextlib.contextmanager
+def booted_code_only() -> Iterator[list[str]]:
+    """Run a block on the Hermes code this process booted from.
+
+    The crash behind the skew guards (#86207, #99859) is a first-time import that reads an updated
+    file against cached old modules. Inside this block such an import raises ``StaleImportRefused``
+    instead of running, so old code only ever meets old code; a file the update left alone still
+    loads. Yields the list of refused module names: most lazy imports sit in a ``try`` that swallows
+    ``ImportError``, so a caller that must not act on a degraded answer checks the list too.
+    """
+    if _BootedCodeOnlyFinder not in sys.meta_path:
+        sys.meta_path.insert(0, _BootedCodeOnlyFinder)
+    refused: list[str] = []
+    token = _refusals.set(refused)
+    try:
+        yield refused
+    finally:
+        _refusals.reset(token)

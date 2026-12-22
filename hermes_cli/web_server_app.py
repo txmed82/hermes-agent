@@ -61,14 +61,14 @@ async def standalone_lifespan(app: "FastAPI"):
     # Import hermes_cli.gateway *before* the yield: on Windows + 3.11 the
     # import holds the GIL, so run_in_executor still froze the loop 15-22s and
     # the Desktop's 10s ready-probe timed out (GH-73083).
-    _warm_gateway_module()
-
-    # Snapshot the checkout revision so lazy-import paths (model picker) can
-    # refuse with "restart required" after `hermes update` replaced the code
-    # (#86207); the update flow does not reliably restart the dashboard.
+    # Snapshot the checkout revision FIRST, so an update landing during the warm-up
+    # imports is seen as one: lazy-import paths (model picker) then keep to the code
+    # already loaded after `hermes update` replaced it on disk (#86207); the update
+    # flow does not reliably restart the dashboard.
     from gateway.code_skew import record_boot_fingerprint
 
     record_boot_fingerprint()
+    _warm_gateway_module()
 
     # Hosted Bot rooms belong to the backend process. Recovery may need a
     # contended state.db migration, so keep it off the pre-yield path: Group

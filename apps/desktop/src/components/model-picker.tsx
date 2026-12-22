@@ -19,7 +19,12 @@ import { useQuery } from '@tanstack/react-query'
 import { type ReactElement, useMemo, useRef, useState } from 'react'
 
 import { useI18n } from '@/i18n'
-import { catalogProviderMatches, modelOptionsQueryKey, requestModelOptions } from '@/lib/model-options'
+import {
+  catalogProviderMatches,
+  modelOptionsQueryKey,
+  requestModelOptions,
+  restartPendingPoll
+} from '@/lib/model-options'
 import { currentPickerSelection } from '@/lib/model-status-label'
 import { accountResetMs, formatReset, modelResetMs } from '@/lib/provider-limit'
 import { foldIncludes, normalize } from '@/lib/text'
@@ -100,7 +105,8 @@ export function ModelPickerDialog({
   const modelOptions = useQuery({
     queryKey: modelOptionsQueryKey(profile, sessionId, ownerConnectionId),
     queryFn: () => requestModelOptions({ gateway: gw, profile, request, sessionId }),
-    enabled: open
+    enabled: open,
+    refetchInterval: query => restartPendingPoll(query.state.data)
   })
 
   // Live load state for the managed local server: which model is loading
@@ -231,6 +237,12 @@ export function ModelPickerDialog({
             />
           </CommandList>
         </Command>
+
+        {modelOptions.data?.restart_pending ? (
+          <div className="border-t border-border px-4 py-2 text-xs text-muted-foreground" role="status">
+            {t.shell.modelMenu.updatePending}
+          </div>
+        ) : null}
 
         <DialogFooter className="flex-row items-center justify-end gap-2 bg-card p-3">
           <Button className="mr-auto" onClick={enterSlug} variant="ghost">

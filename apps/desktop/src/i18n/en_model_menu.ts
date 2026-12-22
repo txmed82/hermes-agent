@@ -7,6 +7,7 @@ export const enModelMenu: Translations['shell']['modelMenu'] = {
   editModels: 'Edit models…',
   followDefault: 'Use Settings default',
   refreshModels: 'Refresh models',
+  updatePending: 'Update pending. New models appear after Hermes restarts.',
   favorites: 'Favorites',
   addFavorite: 'Add to favorites',
   removeFavorite: 'Remove from favorites',

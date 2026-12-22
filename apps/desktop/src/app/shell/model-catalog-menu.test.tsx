@@ -131,6 +131,28 @@ describe('model menu row decorations (MODEL_MENU_ROW_AREA)', () => {
   })
 })
 
+describe('a backend waiting for its restart after an update', () => {
+  const NOTE = 'Update pending. New models appear after Hermes restarts.'
+  const providers = [{ models: ['gemini-3.1-pro'], name: 'Google', slug: 'google' }]
+
+  it('keeps the list pickable and says an update is pending', async () => {
+    getGlobalModelOptions.mockResolvedValue({ providers, restart_pending: true })
+    const select = renderMenu()
+
+    fireEvent.click(await screen.findByText(modelDisplayParts('gemini-3.1-pro').name))
+    expect(select.mock.calls[0]?.slice(0, 2)).toEqual(['gemini-3.1-pro', 'google'])
+    expect(screen.getByText(NOTE)).toBeTruthy()
+  })
+
+  it('says nothing on current code', async () => {
+    getGlobalModelOptions.mockResolvedValue({ providers })
+    renderMenu()
+
+    await screen.findByText(modelDisplayParts('gemini-3.1-pro').name)
+    expect(screen.queryByText(NOTE)).toBeNull()
+  })
+})
+
 describe('the current row effort', () => {
   it('does not label the current model with the profile default before its session reports one (#79807)', async () => {
     $defaultReasoningEffort.set('ultra')

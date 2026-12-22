@@ -169,14 +169,12 @@ async def get_model_options(
     JSON-RPC on tui_gateway, same response shape so ``ModelPickerDialog`` shares the types.
     ``profile`` scopes the picker context so the Models page reads the SAME profile
     /api/model/set writes. ``refresh`` busts the per-provider model-id disk cache
-    (picker's explicit "Refresh Models"); normal opens stay on the 1h cache."""
+    (picker's explicit "Refresh Models"); normal opens stay on the 1h cache. After an update
+    replaced the code on disk, the answer is this process's last list plus ``restart_pending``
+    (``hermes_cli/model_skew.py``); 503 only when it never built one."""
     with http_failure("GET /api/model/options failed", 500, detail="Failed to list model options"):
-        skew_msg = _dashboard_code_skew_guard()
-        if skew_msg:
-            _log.warning("GET /api/model/options refused: %s", skew_msg)
-            raise HTTPException(status_code=503, detail=f"Restart required: {skew_msg}")
-
-        from hermes_cli.inventory import build_model_options_payload, load_picker_context
+        from hermes_cli.inventory import load_picker_context
+        from hermes_cli.model_skew import RestartPending, model_options
 
         def _build_payload_scoped() -> dict:
             # Full sync picker build off the event loop under the requested profile.
@@ -184,11 +182,21 @@ async def get_model_options(
             # block 15s on a models.dev cache miss, and _profile_scope's RLock held across
             # that starves concurrent /api/config and freezes the server.
             with _config_profile_scope(profile):
-                return build_model_options_payload(
-                    load_picker_context(), explicit_only=bool(explicit_only),
-                    include_unconfigured=bool(include_unconfigured), refresh=bool(refresh))
+                return model_options(
+                    load_picker_context, explicit_only=explicit_only,
+                    include_unconfigured=include_unconfigured, refresh=refresh)
 
-        return await run_in_threadpool(_build_payload_scoped)
+        try:
+            return await run_in_threadpool(_build_payload_scoped)
+        except RestartPending as pending:
+            raise _restart_required("GET /api/model/options", pending) from pending
+
+
+def _restart_required(route: str, reason: Exception) -> HTTPException:
+    """503 for a request that needs the updated code. Desktop keys its restart offer on the prefix."""
+    skew_msg = _dashboard_code_skew_guard() or str(reason)
+    _log.warning("%s refused: %s (%s)", route, skew_msg, reason)
+    return HTTPException(status_code=503, detail=f"Restart required: {skew_msg}")
 
 
 def _nous_recommended_default() -> dict:
@@ -410,23 +418,23 @@ async def set_model_assignment(body: ModelAssignment, profile: Optional[str] = N
         raise HTTPException(status_code=400, detail="scope must be 'main' or 'auxiliary'")
 
     with http_failure("POST /api/model/set failed", 500, detail="Failed to save model assignment"):
-        # #99859 (R2): the options picker already refuses on code skew; the WRITE path
-        # must too — a stale process persisting a post-update model string is the
-        # invalid-model-serving failure the reporter hit.
-        skew_msg = _dashboard_code_skew_guard()
-        if skew_msg:
-            _log.warning("POST /api/model/set refused: %s", skew_msg)
-            raise HTTPException(status_code=503, detail=f"Restart required: {skew_msg}")
+        # #99859 (R2): a stale process must never persist a post-update model string. While the
+        # code is skewed a pick is saved only when this process listed that model itself, and only
+        # on the code it booted from; anything else is a 503.
+        from gateway.code_skew import StaleImportRefused
+        from hermes_cli.model_skew import RestartPending, require_listed, stale_code_guard
 
         # Expensive-model warning runs BEFORE the profile scope is entered: _profile_scope
         # must never be held across an await (the RLock is reentrant per-thread, so a second
         # coroutine interleaving on the event-loop thread could cross-restore module globals).
         if model and not body.confirm_expensive_model:
             try:
-                from hermes_cli.model_selection_guards import combined_selection_warning
+                with stale_code_guard():
+                    from hermes_cli.model_selection_guards import combined_selection_warning
 
-                # Pricing lookup can hit models.dev / a /models endpoint on a cache miss — off the loop.
-                warning = await asyncio.to_thread(combined_selection_warning, model, provider=provider, base_url=base_url)
+                    # Pricing lookup can hit models.dev / a /models endpoint on a cache miss — off the loop.
+                    warning = await asyncio.to_thread(
+                        combined_selection_warning, model, provider=provider, base_url=base_url)
             except Exception:
                 warning = None
             if warning is not None:
@@ -440,7 +448,9 @@ async def set_model_assignment(body: ModelAssignment, profile: Optional[str] = N
             # settings-page autosave is in flight — hold the mutation lock. switch_model's
             # catalog fetches / endpoint probes are network I/O, so they run BEFORE the lock;
             # only load→apply→save holds it.
-            with _profile_scope(body.profile or profile):
+            with _profile_scope(body.profile or profile), stale_code_guard():
+                if scope == "auxiliary" and model:  # main is checked where it is resolved
+                    require_listed(provider, model)
                 prepared = (_prepare_main_assignment(load_config(), provider, model, base_url, api_key)
                             if scope == "main" else None)
                 with CONFIG_MUTATION_LOCK:
@@ -448,4 +458,7 @@ async def set_model_assignment(body: ModelAssignment, profile: Optional[str] = N
                         scope, provider, model, task, base_url, api_key,
                         reasoning_effort=reasoning_effort, prepared=prepared)
 
-        return await asyncio.to_thread(_apply_assignment)
+        try:
+            return await asyncio.to_thread(_apply_assignment)
+        except (RestartPending, StaleImportRefused) as pending:
+            raise _restart_required("POST /api/model/set", pending) from pending

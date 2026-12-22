@@ -5,6 +5,7 @@ export const esModelMenu = {
   editModels: 'Editar modelos…',
   followDefault: 'Usar el predeterminado de Ajustes',
   refreshModels: 'Actualizar modelos',
+  updatePending: 'Actualización pendiente. Los modelos nuevos aparecerán cuando Hermes se reinicie.',
   favorites: 'Favoritos',
   addFavorite: 'Añadir a favoritos',
   removeFavorite: 'Quitar de favoritos',

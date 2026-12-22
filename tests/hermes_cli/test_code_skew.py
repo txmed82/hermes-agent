@@ -14,6 +14,7 @@ import contextlib
 import pytest
 
 from gateway import code_skew
+from hermes_cli import model_skew
 import hermes_cli.web_routers.models as _rt_models
 import hermes_cli.web_server_config as _web_server_config
 import hermes_cli.web_server_profiles as _web_server_profiles
@@ -23,6 +24,21 @@ import hermes_cli.web_server_profiles as _web_server_profiles
 def _reset_boot_fingerprint(monkeypatch):
     """Each test starts with no recorded boot fingerprint."""
     monkeypatch.setattr(code_skew, "_boot_fingerprint", None)
+
+
+@pytest.fixture(autouse=True)
+def _no_kept_lists(monkeypatch):
+    monkeypatch.setattr(model_skew, "_payloads", {})
+
+
+@pytest.fixture
+def listed(monkeypatch):
+    """This process listed nous/listed-model, then the checkout moved."""
+    model_skew.load_switch_modules()
+    model_skew._remember((True, False), {
+        "providers": [{"slug": "nous", "name": "Nous", "models": ["listed-model"]}],
+        "model": "listed-model", "provider": "nous"})
+    monkeypatch.setattr(code_skew, "detect_code_skew", lambda: ("abc1234567", "def4567890"))
 
 
 class TestDetectCodeSkew:
@@ -144,6 +160,13 @@ class TestModelOptionsSkewGuard:
         assert result == expected
         assert payload_calls == [1]
 
+    def test_stale_dashboard_serves_the_list_it_built_before(self, listed):
+        """The picker never goes blank: the last list, marked, until the restart."""
+        result = asyncio.run(_rt_models.get_model_options(explicit_only=True))
+
+        assert result["restart_pending"] is True
+        assert result["providers"][0]["models"] == ["listed-model"]
+
 
 class TestModelSetSkewGuard:
     """#99859 (R2): POST /api/model/set is the WRITE twin of the guarded picker —
@@ -182,3 +205,39 @@ class TestModelSetSkewGuard:
         body = _rt_models.ModelAssignment(scope="main", provider="nous", model="some-model")
         result = asyncio.run(_rt_models.set_model_assignment(body))
         assert result["ok"] is True
+
+    @pytest.mark.parametrize(("model", "saved"), [("listed-model", True), ("newer-model", False)])
+    def test_stale_main_pick_is_saved_only_from_the_list(self, listed, monkeypatch, model, saved):
+        from fastapi import HTTPException
+        from hermes_cli.model_switch import ModelSwitchResult
+
+        applied: list = []
+        monkeypatch.setattr("hermes_cli.model_switch.switch_model", lambda **k: ModelSwitchResult(
+            success=True, target_provider=k["explicit_provider"], new_model=k["raw_input"]))
+        monkeypatch.setattr(_rt_models, "_apply_model_assignment_sync",
+                            lambda *a, prepared, **k: applied.append(prepared[1].new_model) or {"ok": True})
+
+        body = _rt_models.ModelAssignment(
+            scope="main", provider="nous", model=model, confirm_expensive_model=True)
+        if saved:
+            assert asyncio.run(_rt_models.set_model_assignment(body)) == {"ok": True}
+        else:
+            with pytest.raises(HTTPException) as excinfo:
+                asyncio.run(_rt_models.set_model_assignment(body))
+            assert excinfo.value.status_code == 503
+            assert str(excinfo.value.detail).startswith("Restart required: ")  # Desktop keys on it
+        assert applied == ([model] if saved else [])
+
+    @pytest.mark.parametrize(("provider", "model", "saved"), [
+        ("nous", "listed-model", True), ("nous", "newer-model", False), ("auto", "", True)])
+    def test_stale_auxiliary_pick_is_saved_only_from_the_list(self, listed, monkeypatch, provider, model, saved):
+        from fastapi import HTTPException
+
+        applied: list = []
+        monkeypatch.setattr(_rt_models, "_apply_model_assignment_sync",
+                            lambda *a, **k: applied.append(a) or {"ok": True})
+        body = _rt_models.ModelAssignment(scope="auxiliary", task="vision", provider=provider, model=model,
+                                          confirm_expensive_model=True)
+        with contextlib.nullcontext() if saved else pytest.raises(HTTPException):
+            asyncio.run(_rt_models.set_model_assignment(body))
+        assert bool(applied) is saved

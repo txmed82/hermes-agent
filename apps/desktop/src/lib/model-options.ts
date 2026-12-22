@@ -128,6 +128,12 @@ export function modelOptionsQueryKey(
   return ['model-options', profileKey, sessionId || 'global', ...(ownerKey ? ['owner', ownerKey] : [])] as const
 }
 
+/** Poll while the backend answers from the list it built before an update (`restart_pending`), so an open
+ *  picker drops its note and gains the new models once the restart lands. */
+export function restartPendingPoll(options: ModelOptionsResult | null | undefined): false | number {
+  return options?.restart_pending ? 15_000 : false
+}
+
 function hasSelectableModels(options: ModelOptionsResult | null | undefined): boolean {
   return options?.providers?.some(provider => (provider.models?.length ?? 0) > 0) ?? false
 }

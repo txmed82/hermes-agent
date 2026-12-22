@@ -5,6 +5,7 @@ export const ruModelMenu = {
   editModels: 'Изменить модели…',
   followDefault: 'Использовать модель по умолчанию из настроек',
   refreshModels: 'Обновить модели',
+  updatePending: 'Ожидается обновление. Новые модели появятся после перезапуска Hermes.',
   favorites: 'Избранное',
   addFavorite: 'Добавить в избранное',
   removeFavorite: 'Убрать из избранного',

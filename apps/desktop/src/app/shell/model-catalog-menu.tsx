@@ -45,7 +45,12 @@ import type { HermesGateway } from '@/hermes'
 import { useI18n } from '@/i18n'
 import { triggerHaptic } from '@/lib/haptics'
 import { isSubmitEnter } from '@/lib/ime'
-import { catalogProviderMatches, modelOptionsQueryKey, requestModelOptions } from '@/lib/model-options'
+import {
+  catalogProviderMatches,
+  modelOptionsQueryKey,
+  requestModelOptions,
+  restartPendingPoll
+} from '@/lib/model-options'
 import { displayModelName, modelDisplayParts } from '@/lib/model-status-label'
 import { accountResetMs, formatReset, modelResetMs } from '@/lib/provider-limit'
 import { reasoningEffortLabel } from '@/lib/reasoning-effort'
@@ -290,7 +295,8 @@ export function ModelCatalogMenu({
     // REST fallback can't know about (#53817).
     queryFn: (): Promise<ModelOptionsResult> => requestModelOptions({ gateway, profile, request, sessionId }),
     refetchOnMount: query => nousRefetchOnMount(query.state.data),
-    refetchInterval: query => nousPricingPoll(query.state.data, query.state.dataUpdateCount)
+    refetchInterval: query =>
+      nousPricingPoll(query.state.data, query.state.dataUpdateCount) || restartPendingPoll(query.state.data)
   })
 
   const loading = modelOptions.isPending && !modelOptions.data
@@ -932,6 +938,11 @@ export function ModelCatalogMenu({
           contributes rows (the composer's Refresh Models) keeps the single
           trailing block it has always rendered. */}
       <DropdownMenuSeparator className="mx-0" />
+      {modelOptions.data?.restart_pending ? (
+        <div className="px-2 py-1 text-xs text-(--ui-text-tertiary)" role="status">
+          {copy.updatePending}
+        </div>
+      ) : null}
       {footer}
       <DropdownMenuItem
         className={cn(dropdownMenuRow, 'text-(--ui-text-tertiary)', slugEntry && 'text-foreground')}
@@ -1473,9 +1484,9 @@ function isNous(provider: ModelOptionProvider): boolean {
 // lands). The plan (usage-window labels, used-up notes) loads with the first turn, after the
 // list was first fetched at boot, so the 60s cache would hide it until "Refresh models".
 // A cheap local cache-only read (the plan may not be known yet, so any Nous row); every other
-// provider keeps the 60s cache.
+// provider keeps the 60s cache. A list from before a pending restart is re-read too.
 function nousRefetchOnMount(data: ModelOptionsResult | undefined): 'always' | true {
-  return data?.providers?.some(isNous) ? 'always' : true
+  return data?.restart_pending || data?.providers?.some(isNous) ? 'always' : true
 }
 
 // A cache-only open on a fresh backend ships rows marked pending while pricing warms in the
