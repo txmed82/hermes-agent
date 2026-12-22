@@ -6,6 +6,8 @@ import { type HermesOpenTarget, resolveHermesOpenPath } from '@/lib/hermes-open-
 import { isBrowserHostedDesktop } from '@/lib/platform'
 import { persistString, storedString } from '@/lib/storage'
 
+import type { DismissibleNotificationKind } from '../../electron/notification-types'
+
 import { recordFeatureToggle } from './desktop-metrics'
 import { $gateway } from './gateway'
 import { $hapticsMuted } from './haptics'
@@ -19,7 +21,7 @@ import {
 } from './prompts'
 import { isSessionGone, isSessionGoneForBackgroundPolling, markSessionGone } from './runtime-gone'
 import { $activeSessionId, ownerLookupSessionRows, sessionMatchesStoredId } from './session'
-import { storedSessionIdForRuntimeId } from './session-states'
+import { ownerProfileForSession, storedSessionIdForRuntimeId } from './session-states'
 
 export type { HermesOpenTarget }
 
@@ -121,13 +123,7 @@ function throttled(key: string, now: number): boolean {
     }
   }
 
-  if (lastFiredAt.has(key)) {
-    return true
-  }
-
-  lastFiredAt.set(key, now)
-
-  return false
+  return lastFiredAt.has(key)
 }
 
 // "Backgrounded" = the user isn't on Hermes. `document.hidden` only flips when
@@ -201,6 +197,10 @@ export interface NativeNotificationInput {
   namedTitleKey?: string
   body?: string
   sessionId?: null | string
+  /** Transcript row a finished reply (`turnDone`) settled on, when its event named one. */
+  rowId?: null | number
+  /** The turn behind this `turnDone` ended in a failure, so no reply filter may keep it quiet. */
+  failed?: boolean
   /**
    * Not tied to a chat session (e.g. pet generation). Fires whenever the user
    * is away, bypassing the session-match gate that completion kinds normally
@@ -287,6 +287,55 @@ export function turnDoneNotificationWouldFire(sessionId: string): boolean {
   return nativeNotificationPasses({ kind: 'turnDone', sessionId }) && hostCanNotify()
 }
 
+// -- the per-reply quiet filter (`ctx.attention.filterReply`) --------------------
+
+/** The finished reply a filter is asked about. */
+export interface PluginReplyNotice {
+  sessionId: string
+  storedSessionId: null | string
+  /** Backend profile that owns the chat, null when unknown. */
+  profile: null | string
+  /** Transcript row of the reply, null when its event named none. */
+  rowId: null | number
+}
+
+export type PluginReplyFilter = (notice: PluginReplyNotice) => 'quiet' | 'show'
+
+const replyFilters = new Set<{ decide: PluginReplyFilter }>()
+
+/** Let a plugin keep one ordinary reply's notification quiet. Returns the disposer. */
+export function addReplyFilter(decide: PluginReplyFilter): () => void {
+  const entry = { decide }
+  replyFilters.add(entry)
+
+  return () => void replyFilters.delete(entry)
+}
+
+/** Whether a plugin keeps this notification quiet. Finished replies only: nothing that waits on the user
+ *  or reports a failure is ever put to a filter. Anything but the literal `'quiet'` shows it. */
+function replyKeptQuiet({ failed, kind, rowId, sessionId }: NativeNotificationInput): boolean {
+  if (kind !== 'turnDone' || failed || !sessionId || !replyFilters.size) {
+    return false
+  }
+
+  const notice: PluginReplyNotice = {
+    profile: ownerProfileForSession(sessionId),
+    rowId: rowId ?? null,
+    sessionId,
+    storedSessionId: storedSessionIdForRuntimeId(sessionId)
+  }
+
+  return [...replyFilters].some(({ decide }) => {
+    try {
+      return decide({ ...notice }) === 'quiet'
+    } catch (error) {
+      console.error('[plugins] a reply filter threw; showing the notification', error)
+
+      return false
+    }
+  })
+}
+
 /** Returns true when the notification passed every guard and was handed to the
  *  OS bridge — callers registering per-notification state (plugin handlers)
  *  must only do so on true, or suppressed/throttled notifications leak it. */
@@ -295,9 +344,15 @@ export function dispatchNativeNotification(input: NativeNotificationInput): bool
     return false
   }
 
-  if (throttled(`${input.kind}:${input.sessionId ?? input.tag ?? (input.global ? 'global' : '')}`, Date.now())) {
+  const throttleKey = `${input.kind}:${input.sessionId ?? input.tag ?? (input.global ? 'global' : '')}`
+  const now = Date.now()
+
+  // A quiet reply does not spend the throttle: nothing was shown.
+  if (throttled(throttleKey, now) || replyKeptQuiet(input)) {
     return false
   }
+
+  lastFiredAt.set(throttleKey, now)
 
   const namedKey = input.sessionId ? (input.namedTitleKey ?? NAMED_TITLE_KEYS[input.kind]) : undefined
   const title = namedKey && input.sessionId ? withSessionLabel(namedKey, input.sessionId) : input.title
@@ -310,6 +365,7 @@ export function dispatchNativeNotification(input: NativeNotificationInput): bool
     icon: input.icon,
     kind: input.kind,
     notifyId: input.notifyId,
+    rowId: input.rowId ?? undefined,
     sessionId: input.sessionId ?? undefined,
     // The app-sounds mute also silences OS notification sounds.
     silent: $hapticsMuted.get() || input.silent,
@@ -318,6 +374,32 @@ export function dispatchNativeNotification(input: NativeNotificationInput): bool
   })
 
   return true
+}
+
+export interface PluginDismissOptions {
+  /** Which of the chat's notifications to close; finished replies (`['turnDone']`) by default. */
+  kinds?: DismissibleNotificationKind[]
+  /** Leave up a `turnDone` whose row is unknown or newer than this one. */
+  throughRowId?: number
+}
+
+/** Close the OS notifications Hermes raised for one stored session. Resolves how many were closed, 0
+ *  where the host cannot (no bridge, an older shell, a browser). Never rejects. */
+export async function dismissNativeNotifications(
+  storedSessionId: string,
+  options?: PluginDismissOptions
+): Promise<number> {
+  try {
+    const closed = await window.hermesDesktop?.dismissNotifications?.({
+      kinds: options?.kinds ?? ['turnDone'],
+      storedSessionId,
+      throughRowId: options?.throughRowId
+    })
+
+    return closed ?? 0
+  } catch {
+    return 0
+  }
 }
 
 // -- the plugin door (`ctx.os.notify`) ----------------------------------------

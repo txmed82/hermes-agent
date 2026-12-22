@@ -180,6 +180,14 @@ function setup(alreadyRunning = false, activatable = !alreadyRunning) {
       (host.handle.mock.calls.find(([channel]) => channel === 'hermes:notify:supported')?.[1] as () => unknown)()
     )
 
+  const dismiss = (storedSessionId: string) =>
+    Promise.resolve(
+      host.handle.mock.calls.find(([channel]) => channel === 'hermes:notify:dismiss')![1](null, {
+        kinds: ['turnDone'],
+        storedSessionId
+      })
+    )
+
   const signal = (member: string, body: unknown[], sender = owner) =>
     connection.emit('message', {
       type: 4,
@@ -199,6 +207,7 @@ function setup(alreadyRunning = false, activatable = !alreadyRunning) {
     focusWindow,
     notify,
     supported,
+    dismiss,
     signal,
     stall: (method: string) => {
       stalled = method
@@ -404,4 +413,54 @@ it('says it cannot notify when the session bus errors, is missing or does not an
     expect(await answer).toBe(false)
     silent.connection.emit('close')
   }
+})
+
+it('dismiss closes the read chat over D-Bus by its own id, and leaves the others up', async () => {
+  const h = setup(true)
+  await h.notify({ focusSessionId: 'read', kind: 'turnDone', sessionId: 'rt-read' })
+  const readId = h.lastId()
+  await h.notify({ focusSessionId: 'unread', kind: 'turnDone', sessionId: 'rt-unread' })
+  const unreadId = h.lastId()
+
+  expect(await h.dismiss('read')).toBe(1)
+  expect(h.calls.filter(call => call.member === 'CloseNotification')).toEqual([
+    expect.objectContaining({
+      body: [readId],
+      destination: ':1.20',
+      interface: 'org.freedesktop.Notifications',
+      signature: 'u'
+    })
+  ])
+  expect(await h.dismiss('read')).toBe(0)
+
+  // The one left up still opens its chat.
+  h.signal('ActionInvoked', [unreadId, 'default'])
+  expect(h.source.webContents.send).toHaveBeenCalledWith('hermes:focus-session', 'unread')
+
+  // One the user already closed is not counted again.
+  await h.notify({ focusSessionId: 'closed', kind: 'turnDone', sessionId: 'rt-closed' })
+  h.signal('NotificationClosed', [h.lastId(), 2])
+  expect(await h.dismiss('closed')).toBe(0)
+  h.connection.emit('close')
+})
+
+it('a dismiss that overtakes its delivery closes it once it is up, and starts no failure cooldown', async () => {
+  const h = setup(true)
+  const delivery = h.notify({ focusSessionId: 'read', kind: 'turnDone', sessionId: 'rt-read' })
+  const dismissed = h.dismiss('read')
+
+  expect(await delivery).toBe(true)
+  expect(await dismissed).toBe(1)
+  expect(h.calls.filter(call => call.member === 'CloseNotification').map(call => call.body)).toEqual([[h.lastId()]])
+  expect(await h.notify({ focusSessionId: 'next', kind: 'turnDone', sessionId: 'rt-next' })).toBe(true)
+  h.connection.emit('close')
+
+  // A delivery that failed leaves nothing to close.
+  const failing = setup(true)
+  failing.fail('Notify', 'org.freedesktop.DBus.Error.Failed')
+  const failed = failing.notify({ focusSessionId: 'read', kind: 'turnDone', sessionId: 'rt-read' })
+  const none = failing.dismiss('read')
+  expect(await failed).toBe(false)
+  expect(await none).toBe(0)
+  failing.connection.emit('close')
 })

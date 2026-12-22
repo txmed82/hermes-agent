@@ -1223,7 +1223,9 @@ export function useMessageStream({
 
       dispatchNativeNotification({
         body: turnDoneNotificationBody(text, translateNow('notifications.native.turnDoneBody')),
+        failed: Boolean(failure ?? completionErrorText(text, status)),
         kind: 'turnDone',
+        rowId: persistedTurn?.final_assistant_row_id,
         sessionId,
         title: translateNow('notifications.native.turnDoneTitle')
       })

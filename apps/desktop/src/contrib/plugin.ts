@@ -24,7 +24,15 @@ import {
   runPluginAppAction
 } from '@/lib/keybinds/plugin-actions'
 import { readKey, writeKey } from '@/lib/storage'
-import { dispatchPluginNativeNotification, type PluginNativeNotificationInput } from '@/store/native-notifications'
+import { attentionView, onAttentionViewChange, type PluginAttentionView } from '@/store/attention'
+import {
+  addReplyFilter,
+  dismissNativeNotifications,
+  dispatchPluginNativeNotification,
+  type PluginDismissOptions,
+  type PluginNativeNotificationInput,
+  type PluginReplyFilter
+} from '@/store/native-notifications'
 import { $petActive } from '@/store/pet'
 import { clearPetMessages, type PetSayOptions, sayPetMessage } from '@/store/pet-plugin-messages'
 
@@ -43,7 +51,14 @@ export type { PluginSettingsPage, PluginSettingsSubpage } from './settings-pages
 export type { PluginRestOptions } from '@/hermes'
 export type { HermesOpenTarget } from '@/lib/hermes-open-target'
 export type { PluginAppActionId, PluginAppActionInfo, PluginRunActionResult } from '@/lib/keybinds/plugin-actions'
-export type { PluginNativeNotificationInput, PluginNotificationAction } from '@/store/native-notifications'
+export type { PluginAttentionView } from '@/store/attention'
+export type {
+  PluginDismissOptions,
+  PluginNativeNotificationInput,
+  PluginNotificationAction,
+  PluginReplyFilter,
+  PluginReplyNotice
+} from '@/store/native-notifications'
 export type { PetMessageTone, PetSayOptions } from '@/store/pet-plugin-messages'
 
 /** A contribution as a plugin author writes it — provenance + id scoping are
@@ -86,6 +101,22 @@ export interface PluginOs {
   pickOpenPath: (options?: PluginFileDialogOptions) => Promise<null | string>
   /** Write text to the system clipboard. Resolves false when unavailable. */
   writeClipboard: (text: string) => Promise<boolean>
+}
+
+/** The attention door: what this window can alert the user for, and a say in the OS notifications Hermes
+ *  raises for a chat, so a plugin that knows about another device can avoid a second interruption. */
+export interface PluginAttention {
+  /** What this window can say now about the user being here and the main chat in view. */
+  view: () => PluginAttentionView
+  /** Hear `view()` change. Time passing alone (`idleSeconds`) is not a change. */
+  onViewChange: (fn: () => void) => () => void
+  /** Keep the notification for one finished reply quiet by returning `'quiet'`. Asked synchronously, only
+   *  for an ordinary reply this window is about to notify for; approvals, questions and errors are never
+   *  put to it. Any plugin's `'quiet'` wins; a throw, a promise or any other answer shows it. */
+  filterReply: (fn: PluginReplyFilter) => () => void
+  /** Close the OS notifications Hermes itself raised for one stored session (finished replies unless
+   *  `kinds` says otherwise). Resolves how many were closed, 0 where the host cannot. */
+  dismiss: (storedSessionId: string, options?: PluginDismissOptions) => Promise<number>
 }
 
 /** The pet door: short lines in the core pet's speech bubble, attributed to
@@ -161,6 +192,9 @@ export interface PluginContext {
    *  manager, clipboard — attributed to this plugin, result-shaped (never
    *  throws for a missing capability). */
   os: PluginOs
+  /** What this window can alert for, a per-reply quiet filter, and closing a chat's OS notifications.
+   *  Feature-detect on older hosts: `ctx.attention?.view()`. */
+  attention: PluginAttention
   /** The pet door: lines in the core pet's speech bubble, attributed to this
    *  plugin and cleared when it unloads. Feature-detect on older hosts:
    *  `ctx.pet?.say(...)`. */
@@ -369,11 +403,12 @@ export function declaredCapabilities(plugin: Pick<HermesPlugin, 'capabilities'>)
 }
 
 /** Build the scoped context handed to a plugin's `register`. `onDispose`
- *  receives every registration's disposer (the loader's unload/reload hook);
+ *  receives every registration's disposer (the loader's unload/reload hook)
+ *  and answers `false` when this incarnation is already unloaded;
  *  `capabilities` is what the plugin declared (`declaredCapabilities`). */
 export function createPluginContext(
   pluginId: string,
-  onDispose?: (dispose: () => void) => void,
+  onDispose?: (dispose: () => void) => unknown,
   capabilities: readonly string[] = []
 ): PluginContext {
   const source = `plugin:${pluginId}`
@@ -381,6 +416,15 @@ export function createPluginContext(
 
   const track = (dispose: () => void) => {
     onDispose?.(dispose)
+
+    return dispose
+  }
+
+  // A filter taken out after the unload (a late await) would silence replies with nobody left to remove it.
+  const trackLive = (dispose: () => void) => {
+    if (onDispose?.(dispose) === false) {
+      dispose()
+    }
 
     return dispose
   }
@@ -396,6 +440,12 @@ export function createPluginContext(
     rest: <T>(path: string, opts?: PluginRestOptions) => pluginRest<T>(pluginId, path, opts),
     socket: (path, onMessage) => track(pluginSocket(pluginId, path, onMessage)),
     os: createPluginOs(pluginId),
+    attention: {
+      view: attentionView,
+      onViewChange: fn => trackLive(onAttentionViewChange(fn)),
+      filterReply: fn => trackLive(addReplyFilter(fn)),
+      dismiss: dismissNativeNotifications
+    },
     pet: createPluginPet(pluginId, track),
     runAction: id => runPluginAppAction(pluginId, id),
     listActions: listPluginAppActions,

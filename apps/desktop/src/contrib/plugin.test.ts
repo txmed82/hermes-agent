@@ -1,11 +1,21 @@
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { dispatchPluginNativeNotification } from '@/store/native-notifications'
+import { attentionView } from '@/store/attention'
+import type * as NativeNotifications from '@/store/native-notifications'
+import {
+  dispatchNativeNotification,
+  dispatchPluginNativeNotification,
+  setNativeNotifyEnabled
+} from '@/store/native-notifications'
+import { setActiveSessionId } from '@/store/session'
 
 import { emitGatewayEvent } from './events'
 import { createPluginContext } from './plugin'
 
-vi.mock('@/store/native-notifications', () => ({ dispatchPluginNativeNotification: vi.fn() }))
+vi.mock('@/store/native-notifications', async importActual => ({
+  ...(await importActual<typeof NativeNotifications>()),
+  dispatchPluginNativeNotification: vi.fn()
+}))
 
 describe('createPluginContext.onDispose', () => {
   it('collects arbitrary cleanups so the host runs them on deactivate', () => {
@@ -121,5 +131,60 @@ describe('createPluginContext.os', () => {
     } finally {
       delete (window as unknown as { hermesDesktop?: unknown }).hermesDesktop
     }
+  })
+})
+
+describe('createPluginContext.attention', () => {
+  const setBridge = (bridge: unknown) => ((window as unknown as { hermesDesktop: unknown }).hermesDesktop = bridge)
+  let replies = 0
+
+  /** One finished reply in the open chat while the window is in the background: was the toast shown? */
+  const replyShown = () => {
+    const sessionId = `reply-${(replies += 1)}`
+    setNativeNotifyEnabled(true)
+    vi.spyOn(document, 'hasFocus').mockReturnValue(false)
+    setActiveSessionId(sessionId)
+
+    return dispatchNativeNotification({ kind: 'turnDone', sessionId, title: 'done' })
+  }
+
+  afterEach(() => {
+    vi.restoreAllMocks()
+    setActiveSessionId(null)
+    delete (window as unknown as { hermesDesktop?: unknown }).hermesDesktop
+  })
+
+  it('view() is the window view', () => {
+    expect(createPluginContext('demo').attention.view()).toEqual(attentionView())
+  })
+
+  it('unload removes the reply filter and the view listener', () => {
+    const disposers: Array<() => void> = []
+    const ctx = createPluginContext('demo', dispose => disposers.push(dispose))
+    setBridge({ notify: vi.fn(async () => true) })
+
+    ctx.attention.filterReply(() => 'quiet')
+    ctx.attention.onViewChange(() => undefined)
+    expect(disposers).toHaveLength(2)
+    expect(replyShown()).toBe(false)
+
+    disposers.forEach(dispose => dispose())
+    expect(replyShown()).toBe(true)
+  })
+
+  it('a filter taken out after the unload never applies', () => {
+    const ctx = createPluginContext('demo', () => false)
+    setBridge({ notify: vi.fn(async () => true) })
+
+    ctx.attention.filterReply(() => 'quiet')
+
+    expect(replyShown()).toBe(true)
+  })
+
+  it('dismiss() resolves the count main closed, and 0 on a shell without the call', async () => {
+    const ctx = createPluginContext('demo')
+    await expect(ctx.attention.dismiss('stored-1')).resolves.toBe(0)
+    setBridge({ dismissNotifications: vi.fn(async () => 1) })
+    await expect(ctx.attention.dismiss('stored-1')).resolves.toBe(1)
   })
 })

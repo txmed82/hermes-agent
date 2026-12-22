@@ -23,7 +23,7 @@ import { isPrimaryRider } from './gateway-shared-route'
 import type { PresenceChannel, PresenceView } from './presence'
 import { $activeSessionId, $selectedStoredSessionId } from './session'
 import { isSessionOwnerRoute, type SessionOwnerScope, sessionRpcNeedsProfileRoute } from './session-request-router'
-import { $sessionStates, knownOwnerForSession } from './session-states'
+import { $sessionStates, knownOwnerForSession, ownerProfileForSession } from './session-states'
 
 /** The runtime bound to the chat on this window's route, or null when a submit would have to resume
  *  or create one first (a draft, another page, a stale or cross-wired binding). */
@@ -91,4 +91,20 @@ export function presenceView(): PresenceView {
   const channel = ownerChannel(owner)
 
   return channel === undefined ? { kind: 'unroutable' } : { channel, kind: 'session', sessionId: bound.runtimeId }
+}
+
+/** The chat `presenceView` presents, with its durable id and owner; null when it presents none or the
+ *  backend could not tell it from another one. */
+export function mainChatInView(): null | { profile: null | string; sessionId: string; storedSessionId: string } {
+  const bound = boundRuntimeInView()
+
+  if (!bound || presenceView().kind !== 'session') {
+    return null
+  }
+
+  return {
+    profile: ownerProfileForSession(bound.runtimeId),
+    sessionId: bound.runtimeId,
+    storedSessionId: bound.storedId
+  }
 }
