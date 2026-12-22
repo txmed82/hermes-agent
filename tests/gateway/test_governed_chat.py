@@ -1,6 +1,7 @@
 """Normal gateway chat over a real loopback provider. All inputs are fabricated."""
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 import json
 from pathlib import Path
 import subprocess
@@ -11,6 +12,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.e2e.core.providers._openai_helpers import responses_provider_config
+from tests.fakes.providers.openai_responses import FakeResponsesServer, Message, Turn
 from tests.gateway.fixtures.local_recovery_probe import child_env
 from tests.gateway.test_session_llm_oneshot import _gateway
 
@@ -93,9 +96,23 @@ def register(ctx):
 """
 
 
-def test_finite_chat_obeys_selected_policy_without_affecting_other_turns(tmp_path):
+@pytest.mark.parametrize('transport', ['chat_completions', 'codex_responses'])
+def test_finite_chat_obeys_selected_policy_without_affecting_other_turns(tmp_path, transport):
     root = Path(__file__).resolve().parents[2]
-    with _gateway(tmp_path, plugin_code=PLUGIN) as (home, work, peer, _):
+    with ExitStack() as stack:
+        responses = None
+        config = None
+        if transport == 'codex_responses':
+            responses = stack.enter_context(FakeResponsesServer([
+                Turn([Message('PRIVATE_COMMENTARY', 'commentary'),
+                      Message('RECOVERY_ACK_REJECT', 'final_answer')]),
+                Turn([Message('RECOVERY_ACK_PASS', 'final_answer')]),
+                Turn([Message('RECOVERY_ACK_ORDINARY', 'final_answer')]),
+            ]))
+            config = responses_provider_config(responses.base_url)
+        home, work, peer, _ = stack.enter_context(
+            _gateway(tmp_path, plugin_code=PLUGIN, provider_config=config),
+        )
         env = child_env()
         env.update(HOME=str(tmp_path / 'user'), USERPROFILE=str(tmp_path / 'user'),
                    HERMES_HOME=str(home), PYTHONPATH=str(root), PYTHONUNBUFFERED='1')
@@ -111,10 +128,18 @@ def test_finite_chat_obeys_selected_policy_without_affecting_other_turns(tmp_pat
         rejected = chat('REJECT')
         assert rejected.returncode != 0, rejected
         assert 'RECOVERY_ACK_REJECT' not in rejected.stdout + rejected.stderr, rejected
+        assert 'PRIVATE_COMMENTARY' not in rejected.stdout + rejected.stderr, rejected
         passed = chat('PASS')
         assert passed.returncode == 0 and 'RECOVERY_ACK_PASS' in passed.stdout, passed
         expired = chat('EXPIRE')
-        assert expired.returncode != 0 and not any(
-            msg['content'] == 'EXPIRE' for req in peer.requests for msg in req['messages']), expired
+        assert expired.returncode != 0, expired
         ordinary = chat('ORDINARY')
         assert ordinary.returncode == 0 and 'RECOVERY_ACK_ORDINARY' in ordinary.stdout, ordinary
+        if responses is None:
+            assert not any(msg['content'] == 'EXPIRE'
+                           for req in peer.requests for msg in req['messages'])
+        else:
+            assert len(responses.main_requests()) == 3
+            assert all('EXPIRE' not in json.dumps(req['input']) for req in responses.main_requests())
+            assert responses.invalid_requests() == []
+            assert not peer.requests

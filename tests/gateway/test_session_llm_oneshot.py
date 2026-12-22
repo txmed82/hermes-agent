@@ -41,18 +41,27 @@ class _HeaderModel(Model):
         super().do_POST()
 
 
+class _ProbeServer(ThreadingHTTPServer):
+    requests: list[dict]
+    tokens: list[tuple[str | None, str]]
+    blocked: threading.Event
+    release: threading.Event
+
+
 @contextmanager
-def _gateway(tmp_path, named=False, plugin_task=None, extra_auxiliary=None, plugin_code=None):
+def _gateway(tmp_path, named=False, plugin_task=None, extra_auxiliary=None, plugin_code=None,
+             provider_config=None):
     """A real gateway on a loopback model whose ``BLOCK_STARTED`` requests wait for ``release``;
     ``named`` serves the model as a named custom provider that requires its ``extra_headers``;
     ``plugin_task`` installs a plugin registering that auxiliary task, pinned to ``plugin-model``;
-    ``extra_auxiliary`` adds ``auxiliary`` blocks (their ``base_url`` is the loopback model)."""
+    ``extra_auxiliary`` adds ``auxiliary`` blocks (their ``base_url`` is the loopback model);
+    ``provider_config`` can select a separate loopback provider for wire-parity tests."""
     root = Path(__file__).resolve().parents[2]
     home, user, work = tmp_path / 'state', tmp_path / 'user', tmp_path / 'work'
     home.mkdir(mode=0o700)
     user.mkdir()
     work.mkdir()
-    peer = ThreadingHTTPServer(('127.0.0.1', 0), _HeaderModel)
+    peer = _ProbeServer(('127.0.0.1', 0), _HeaderModel)
     peer.requests, peer.tokens = [], []
     peer.blocked, peer.release = threading.Event(), threading.Event()
     thread = threading.Thread(target=peer.serve_forever, daemon=True)
@@ -79,7 +88,9 @@ def _gateway(tmp_path, named=False, plugin_task=None, extra_auxiliary=None, plug
         'plugins': {'enabled': ['probe'] if plugin_task or plugin_code else []},
         'custom_providers': [{'name': 'edge', 'base_url': url, 'api_key': 'loopback-only',
                               'extra_headers': {'X-Route-Token': 'edge-token'}}] if named else [],
-        'auxiliary': auxiliary}))
+        'auxiliary': auxiliary,
+        **(provider_config or {}),
+    }))
     env = child_env()
     env.update(HOME=str(user), USERPROFILE=str(user), HERMES_HOME=str(home), PYTHONPATH=str(root),
                OPENAI_API_KEY='loopback-only', OPENAI_BASE_URL=url, PYTHONUNBUFFERED='1')
