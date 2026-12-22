@@ -485,12 +485,46 @@ def _kb_timed_out(task, payload: dict, title: str) -> str:
     return " timed out (max_runtime=0s); will retry"
 
 
+_KB_GAVE_UP_OUTCOMES = {
+    "crashed": "worker crashed",
+    "spawn_failed": "worker failed to spawn",
+    "timed_out": "worker timed out",
+    "reclaimed": "worker claim went stale",
+}
+
+
+def _kb_gave_up(task, payload: dict, title: str) -> str:
+    from gateway.kanban_watchers_notifier import safe_review_reason
+    from utils.text import sanitize_display_text
+
+    suffix = " gave up"
+    failures = payload.get("failures")
+    if type(failures) is int and failures > 0:
+        suffix += f" after {failures} {'failure' if failures == 1 else 'failures'}"
+    # The counter spans failure types; trigger_outcome describes only the final attempt.
+    outcome = payload.get("trigger_outcome")
+    if isinstance(outcome, str) and (cause := _KB_GAVE_UP_OUTCOMES.get(outcome)):
+        suffix += f"; last attempt: {cause}"
+    raw = payload.get("error")
+    if isinstance(raw, str) and raw:
+        clean = sanitize_display_text(raw)
+        # Keep whitespace for the redactor's single-line normalization, but strip
+        # invisible formatting controls (including bidi overrides) first.
+        clean = "".join(ch for ch in clean if ch.isprintable() or ch.isspace())
+        detail = safe_review_reason(clean)
+        # Redact before clipping, without exposing text past the old preview boundary.
+        if len(raw) > 200 and not raw.startswith(detail.removesuffix("…")):
+            detail = "[diagnostic omitted]"
+        if detail:
+            return f"{suffix}. Reported error (untrusted): {detail}"
+    return f"{suffix}."
+
+
 # kind -> (glyph, suffix after "Kanban <id>"); silent kinds (archived/unblocked) are absent → None.
 _KANBAN_EVENT_FORMATTERS = {
     "completed": ("✔", _kb_completed),
     "block_loop_detected": ("⏸", _kb_block_loop),
-    "gave_up": ("✖", lambda t, p, title: " gave up after repeated spawn failures"
-                + (f"\n{str(p.get('error'))[:200]}" if p.get("error") else "")),
+    "gave_up": ("✖", _kb_gave_up),
     "crashed": ("✖", lambda t, p, title: " worker crashed (pid gone); dispatcher will retry"),
     "timed_out": ("⏱", _kb_timed_out),
     "status": ("🔄", lambda t, p, title: f" → {p.get('status') or ''}"),
