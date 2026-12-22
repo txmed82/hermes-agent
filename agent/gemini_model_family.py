@@ -20,6 +20,10 @@ from agent.reasoning_effort import (
 # for max_tokens=None because the native API's low internal default truncates output.
 GEMINI_DEFAULT_MAX_OUTPUT_TOKENS = 65535
 
+# ``gemini-<codename>``; the older unnumbered tier and experiment names are not codenames.
+_CODENAME_RE = re.compile(r"gemini-(?!(?:pro|flash|ultra|nano|exp|embedding|robotics|live)\b)[a-z]+(?:-(?!latest\b)[a-z]+)*")
+_CODENAME_VERSION = (99, 0)
+
 _HIGH_EFFORTS = {"high", "xhigh", "max", "ultra"}
 
 # (camelCase key, snake_case alias, accepted types, normalizer)
@@ -32,8 +36,12 @@ _THINKING_KEYS = (
 
 def gemini_version(model: str) -> tuple[int, int]:
     """(major, minor) of a Gemini model id: ``gemini-4-argon`` -> (4, 0), ``google/gemini-3.8-flash`` ->
-    (3, 8); (0, 0) for non-Gemini and unversioned ids (``gemini-flash-latest``, ``gemini-exp-1206``)."""
-    match = re.match(r"gemini-(\d+)(?:\.(\d+))?", bare_gemini_model_id(model).lower())
+    (3, 8); (0, 0) for non-Gemini and unversioned ids (``gemini-flash-latest``, ``gemini-exp-1206``).
+    A codename without a number (``gemini-helium``, from 2026-12) is newer than every numbered release."""
+    bare = bare_gemini_model_id(model).lower()
+    if _CODENAME_RE.fullmatch(bare):
+        return _CODENAME_VERSION
+    match = re.match(r"gemini-(\d+)(?:\.(\d+))?", bare)
     return (int(match.group(1)), int(match.group(2) or 0)) if match else (0, 0)
 
 

@@ -99,13 +99,7 @@ _LEGACY_MANUAL_THINKING_CLAUDE_SUBSTRINGS = (
 # Adaptive families that reject the "xhigh" effort (arrived with Opus 4.7) and still accept
 # sampling params.
 _NO_XHIGH_CLAUDE_SUBSTRINGS = ("claude-opus-4-6", "claude-opus-4.6", "claude-sonnet-4-6", "claude-sonnet-4.6")
-# Adaptive families where thinking is mandatory: ``thinking: {"type": "disabled"}`` answers HTTP
-# 400 (Portal flags them ``reasoning.mandatory``). The failure is asymmetric — a missing entry
-# 400s the turn, a spurious one only leaves thinking on — so when in doubt, add the family.
-_MANDATORY_THINKING_CLAUDE_SUBSTRINGS = ("claude-fable", "claude-mythos", "claude-opus-5-5", "claude-opus-5.5")
-# Families whose documented "off" is ``thinking: {"type": "between_tools"}`` (no up-front thinking,
-# short notes between tool calls): ``disabled`` 400s there with a message pointing at it.
-_BETWEEN_TOOLS_OFF_CLAUDE_SUBSTRINGS = ("claude-sonnet-5-5", "claude-sonnet-5.5")
+# Which models have no "thinking off", or spell it differently: agent.anthropic_thinking_policy.
 
 
 def _is_claude_model(model: str | None) -> bool:
@@ -140,7 +134,15 @@ def _get_anthropic_max_output(model: str) -> int:
     ``claude-3-5-sonnet`` beats ``claude-3-5``). Dots normalize to hyphens (``claude-opus-4.6``)."""
     m = model.lower().replace(".", "-")
     best_key = max((key for key in _ANTHROPIC_OUTPUT_LIMITS if key in m), key=len, default=None)
-    return _ANTHROPIC_OUTPUT_LIMITS[best_key] if best_key else _ANTHROPIC_DEFAULT_OUTPUT_LIMIT
+    if best_key:
+        return _ANTHROPIC_OUTPUT_LIMITS[best_key]
+    if _is_claude_model(model):  # a release this table predates: the registry's published limit
+        from agent.models_dev import lookup_models_dev_max_output
+
+        published = lookup_models_dev_max_output("anthropic", m.rsplit("/", 1)[-1])
+        if published:
+            return published
+    return _ANTHROPIC_DEFAULT_OUTPUT_LIMIT
 
 
 def _resolve_positive_anthropic_max_tokens(value) -> Optional[int]:
@@ -192,10 +194,13 @@ def _accepts_thinking_disable(model: str) -> bool:
     400 on it and keep the omit behavior. Legacy manual-thinking models are opt-in via
     budget_tokens, so omission is already off. Scoped to Claude: Kimi's documented disable is
     omission, and sending it a new parameter on the strength of Claude's contract is a guess."""
+    from agent.anthropic_thinking_policy import thinking_is_mandatory, thinking_off_is_between_tools
+
     return (
         _is_claude_model(model)
         and _supports_adaptive_thinking(model)
-        and not _model_matches(model, _MANDATORY_THINKING_CLAUDE_SUBSTRINGS + _BETWEEN_TOOLS_OFF_CLAUDE_SUBSTRINGS)
+        and not thinking_is_mandatory(model)
+        and not thinking_off_is_between_tools(model)
     )
 
 
@@ -692,7 +697,9 @@ def _thinking_kwargs(reasoning_config: dict[str, Any], model: str, effective_max
         # Adaptive models think by DEFAULT, so omitting the parameter is not a disable — the user
         # silently keeps paying. Mandatory-thinking models 400 on the disable, so they keep the
         # omission: a silently-ignored disable beats a dead turn.
-        if _model_matches(model, _BETWEEN_TOOLS_OFF_CLAUDE_SUBSTRINGS):
+        from agent.anthropic_thinking_policy import thinking_off_is_between_tools
+
+        if thinking_off_is_between_tools(model):
             return {"thinking": {"type": "between_tools"}}
         return {"thinking": {"type": "disabled"}} if _accepts_thinking_disable(model) else {}
     if _is_pre_thinking_haiku(model):

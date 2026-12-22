@@ -7,7 +7,7 @@ thinking off is trying to stop paying for.  The disable has to be sent:
 
     thinking: {"type": "disabled"}
 
-Reasoning-mandatory families (claude-fable, claude-mythos, claude-opus-5-5)
+Reasoning-mandatory models (Fable, Mythos, Opus 5.5+, Sonnet 5.6+)
 reject that with an HTTP 400, so they keep the omission — a
 silently-ignored disable is a much better failure than a dead turn.
 
@@ -134,9 +134,9 @@ class TestDisableVerdictHelper:
         for model in ("minimax-m2.7", "qwen3-max", "kimi-k2.5"):
             assert _accepts_thinking_disable(model) is False, model
 
-    def test_unknown_claude_releases_default_to_disableable(self) -> None:
-        """Mirrors _supports_adaptive_thinking: new Claude gets the modern
-        contract without a code change."""
+    def test_unknown_claude_releases_default_to_mandatory_thinking(self) -> None:
+        """Opus 5.5 and 5.6 and Sonnet 5.6 all dropped the disable, so a newer
+        release must not be sent one: a 400 costs the turn, omission does not."""
         from agent.anthropic_adapter import _accepts_thinking_disable
 
-        assert _accepts_thinking_disable("anthropic/claude-opus-6") is True
+        assert _accepts_thinking_disable("anthropic/claude-opus-6") is False

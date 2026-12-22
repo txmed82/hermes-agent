@@ -31,12 +31,17 @@ from agent.anthropic_endpoints import (
 _CLAUDE_VERSION_RE = re.compile(
     # Semantic minors are short version components. Snapshot dates such as
     # claude-opus-4-20250514 must remain 4.0 rather than becoming 4.20250514.
-    r"claude[-_.](opus|sonnet|haiku|fable|mythos)[-_.](\d+)(?:[-_.](\d{1,2})(?=$|[-_.]))?",
+    r"claude[-_.](opus|sonnet|haiku|fable|mythos)[-_.](\d+)(?:[-_.](\d{1,2})(?![0-9A-Za-z]))?",
     re.IGNORECASE,
 )
 # Claude 3.x ids put the family after the version (claude-3-5-haiku); 4+ ids are version-gated below.
 _LAST_TURN_ONLY_RE = re.compile(r"claude[-_.]?3(?!\d)", re.IGNORECASE)
 _KEEP_ALL_FROM = {"opus": (4, 5), "sonnet": (4, 6), "haiku": (5, 5)}
+# Newest release per family that accepts ``thinking: {"type": "disabled"}``; Fable and Mythos never did.
+# https://platform.claude.com/docs/en/build-with-claude/thinking/reference/configuration
+_LAST_THINKING_DISABLE = {"opus": (5, 0), "sonnet": (5, 0), "haiku": (5, 5)}
+# Sonnet 5.5 alone turns up-front thinking off with ``between_tools``.
+_BETWEEN_TOOLS_OFF = ("sonnet", (5, 5))
 
 
 def claude_family_version(model: Any) -> tuple[str, tuple[int, int]] | None:
@@ -49,6 +54,25 @@ def claude_family_version(model: Any) -> tuple[str, tuple[int, int]] | None:
     major = int(match.group(2))
     minor = int(match.group(3) or 0)
     return family, (major, minor)
+
+
+def thinking_off_is_between_tools(model: Any) -> bool:
+    """Whether "thinking off" is spelled ``{"type": "between_tools"}`` (``disabled`` answers 400)."""
+    return claude_family_version(model) == _BETWEEN_TOOLS_OFF
+
+
+def thinking_is_mandatory(model: Any) -> bool:
+    """Whether *model* has no "thinking off" at all: ``disabled`` answers HTTP 400.
+
+    By family version, so a new release inherits it. The failure is asymmetric (a missed model 400s the
+    turn, a spurious one only leaves thinking on), so a release newer than the last one known to accept
+    the disable counts as mandatory."""
+    name = str(model or "").lower()
+    if "claude-fable" in name or "claude-mythos" in name:
+        return True
+    parsed = claude_family_version(model)
+    return (parsed is not None and parsed != _BETWEEN_TOOLS_OFF
+            and parsed[1] > _LAST_THINKING_DISABLE.get(parsed[0], (0, 0)))
 
 
 def model_preserves_prior_thinking(model: Any) -> bool:
