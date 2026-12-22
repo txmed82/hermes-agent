@@ -15,6 +15,8 @@ from contextlib import closing
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
+
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_notify as kbn
@@ -255,6 +257,38 @@ class TestCollectKanbanNotifications:
 class TestFormatKanbanEventText:
     SUB = {"task_id": "t_abc123"}
     TASK = SimpleNamespace(title="build the thing", assignee="worker", result=None)
+
+    @pytest.mark.parametrize(("payload", "suffix"), [
+        ({"trigger_outcome": "crashed", "failures": 1, "effective_limit": 1,
+          "limit_source": "task", "retry_status": "ready", "error": "EOFError"},
+         " after 1 failure; last attempt: worker crashed. Reported error (untrusted): EOFError"),
+        ({"trigger_outcome": "spawn_failed", "failures": 2, "effective_limit": 2,
+          "limit_source": "dispatcher", "retry_status": "ready"},
+         " after 2 failures; last attempt: worker failed to spawn."),
+        ({"trigger_outcome": "timed_out", "failures": 3},
+         " after 3 failures; last attempt: worker timed out."),
+        ({"trigger_outcome": "reclaimed", "failures": 2},
+         " after 2 failures; last attempt: worker claim went stale."),
+        ({"failures": 2}, " after 2 failures."),
+        ({"trigger_outcome": ["unknown"], "failures": True}, "."),
+    ])
+    def test_gave_up_reports_only_known_failure_details(self, payload, suffix):
+        ev = SimpleNamespace(kind="gave_up", payload=payload)
+        text = _format_kanban_event_text(self.SUB, self.TASK, ev, "main")
+        assert text == "✖ [main] @worker Kanban t_abc123 gave up" + suffix
+
+    def test_gave_up_error_is_bounded_and_safe_to_display(self):
+        def render(error):
+            ev = SimpleNamespace(kind="gave_up", payload={"error": error})
+            text = _format_kanban_event_text(self.SUB, self.TASK, ev, "main")
+            return text.split("Reported error (untrusted): ", 1)[1]
+
+        url = "https://sample:" + "dummy" + "@example.org/"
+        detail = render(f"EOFError\x1b[31m\n\u202e {url} /tmp/private.txt")
+        assert detail.startswith("EOFError") and detail.isprintable()
+        assert "dummy" not in detail and "private.txt" not in detail
+        assert len(render("EOFError " + "x" * 220)) <= 160
+        assert "hidden" not in render("EOFError" + " " * 220 + "hidden")
 
     def test_block_reason_is_untrusted_single_line_or_recoverable(self):
         def render(reason, kind="needs_input"):
