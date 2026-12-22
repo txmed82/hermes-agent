@@ -265,6 +265,7 @@ async def _webhook_retry(authority, event, payload, rows):
     # One-shot finalization ends the route. Resolve an existing provider receipt
     # before SessionStore would rotate it into a new physical session.
     from gateway.session_ingress_media import ingress_fingerprint
+    from persistence.authority.vocabulary import retry_input
     if not rows:
         return None
     row = asdict(authority_store(authority).admissions.get(admission_id=rows[0].admission_id))
@@ -280,7 +281,7 @@ async def _webhook_retry(authority, event, payload, rows):
             payload['native_text_v1'].pop('webhook_route')
             if 'provenance' not in retained:
                 payload['native_text_v1'].pop('provenance', None)
-        same = row['payload'] == payload
+        same = retry_input(row['payload']) == retry_input(payload)
     if len(rows) != 1 or not same:
         raise AuthorityRefusal('admission_conflict')
     event._webhook_duplicate = True

@@ -1015,7 +1015,8 @@ class ToolRegistry:
         self, name: str, args: dict, *, scope: Optional[str] = None, **kwargs) -> str | dict:
         """Execute a tool handler by name: async handlers bridged via ``run_async()``,
         results normalized, every exception returned as ``{"error": ...}``."""
-        if refusal := hosted_tool_refusal(name):  # deny-by-default in a hosted scope, before any handler
+        from agent.governed_turn import governed_tool_refusal, run_governed_tool
+        if refusal := (governed_tool_refusal(name) or hosted_tool_refusal(name)):
             return tool_error(refusal)
         entry = self.get_entry(name, scope=scope)
         if not entry:
@@ -1029,11 +1030,13 @@ class ToolRegistry:
             # parent_agent, ...) are signature-inspected like hook payloads, so a narrow ``handle(args)``
             # plugin handler is not broken by every field the dispatcher injects (#68318).
             kwargs = _kwargs_accepted_by(entry.handler, kwargs)
-            if entry.is_async:
-                result = run_async(entry.handler(args, **kwargs))
-            else:
+            def execute():
                 result = entry.handler(args, **kwargs)
-            return flag_unknown_args(self._normalize_handler_result(name, result), name, unknown, valid)
+                if entry.is_async:
+                    result = run_async(result)
+                return flag_unknown_args(self._normalize_handler_result(name, result), name, unknown, valid)
+
+            return run_governed_tool(name, execute)
         except Exception as e:
             # exc_info already renders the exception, so keep the message copy bounded.
             logger.exception("Tool %s dispatch error: %s", name, _bound_error_text(str(e)))

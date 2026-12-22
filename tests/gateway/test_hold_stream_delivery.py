@@ -96,7 +96,7 @@ CHATS = {
 }
 
 
-async def _deliver(chat, *, hold, monkeypatch):
+async def _deliver(chat, *, hold, monkeypatch, transform_body=None, expected_final=REWRITE, policy=None):
     import gateway.run as gateway_run
     from hermes_cli import plugins
 
@@ -107,6 +107,15 @@ async def _deliver(chat, *, hold, monkeypatch):
     session_key = f"agent:main:{platform.value}:dm:c1"
     with FakeLLMServer(redactor_turn(delay_per_chunk=0.03)) as srv:
         redactor_home(home, srv.base_url, hold=hold)
+        if transform_body is not None:
+            plugin = home / "plugins" / "redactor" / "__init__.py"
+            registration = "hold_stream=True" if hold else "hold_stream=False"
+            plugin.write_text(
+                f"def transform(**kwargs):\n    {transform_body}\n\n"
+                "def register(ctx):\n"
+                f"    ctx.register_hook('transform_llm_output', transform, {registration})\n",
+                encoding="utf-8",
+            )
         plugins._reset_plugin_managers_for_tests()
         monkeypatch.setattr(gateway_run, "_hermes_home", home)
         monkeypatch.setattr(gateway_run, "_resolve_runtime_agent_kwargs", lambda: {
@@ -121,12 +130,19 @@ async def _deliver(chat, *, hold, monkeypatch):
         async def handler(event):
             result = await runner._run_agent(message=event.text, context_prompt="", history=[], source=source,
                                              session_id="s1", session_key=session_key)
-            assert result["final_response"] == REWRITE
+            if expected_final is not None:
+                assert result["final_response"] == expected_final
             return None if result.get("already_sent") else result["final_response"]
 
         chat.set_message_handler(handler)
         try:
-            await chat._process_message_background(event, session_key)
+            if policy is None:
+                await chat._process_message_background(event, session_key)
+            else:
+                from agent.governed_turn import governed_turn_scope
+
+                with governed_turn_scope(policy):
+                    await chat._process_message_background(event, session_key)
         finally:
             plugins._reset_plugin_managers_for_tests()
     return _frames(chat)
@@ -152,3 +168,88 @@ async def test_a_transform_that_did_not_ask_keeps_streaming(shape, monkeypatch):
     frames = await _deliver(CHATS[shape](), hold=False, monkeypatch=monkeypatch)
 
     assert raw_leaks(text for _, text in frames), frames  # the raw reply streamed, as before
+
+
+@pytest.mark.asyncio
+async def test_profile_hold_is_not_strict_validation(monkeypatch):
+    # Characterize the legacy contract: an abstention is not an approval, but
+    # it still releases the candidate. A governed turn cannot use this contract.
+    frames = await _deliver(_Chat(), hold=True, monkeypatch=monkeypatch,
+                            transform_body="return None", expected_final=None)
+    assert {kind for kind, _ in frames} == {"send"}, frames
+    assert raw_leaks(text for _, text in frames), frames
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shape", CHATS)
+async def test_governed_turn_rejects_unapproved_output_without_streaming(shape, monkeypatch):
+    from time import monotonic
+
+    from agent.governed_turn import GovernedTurn, WITHHELD_REPLY
+
+    frames = await _deliver(CHATS[shape](), hold=False, monkeypatch=monkeypatch,
+                            policy=GovernedTurn(validate=lambda text: False, deadline=monotonic() + 15),
+                            expected_final=WITHHELD_REPLY)
+    assert not raw_leaks(text for _, text in frames), frames
+    import re
+
+    delivery = [(kind, text) for kind, text in frames if kind != "typing"]
+    assert delivery and all(kind == "send" for kind, _ in delivery), delivery
+    assert " ".join(re.sub(r" \(\d+/\d+\)$", "", text) for _, text in delivery) == WITHHELD_REPLY
+
+
+@pytest.mark.asyncio
+async def test_governed_adapter_checks_expiry_after_releasing_turn_marker(monkeypatch):
+    from time import monotonic
+    from unittest.mock import AsyncMock
+
+    from agent.governed_turn import GovernedReply, TIMEOUT_REPLY
+
+    chat = _Chat()
+    source = SessionSource(platform=Platform.TELEGRAM, chat_id="c1", chat_type="dm", user_id="u1")
+    event = MessageEvent(text="request", source=source, message_type=MessageType.TEXT)
+    response = GovernedReply("validated synthetic text", monotonic() + 15)
+
+    async def release(_event):
+        response.deadline = monotonic() - 1
+
+    monkeypatch.setattr(chat, "_release_turn_marker", release)
+    send = AsyncMock(return_value=SendResult(success=True))
+    monkeypatch.setattr(chat, "send", send)
+    results = []
+    await chat._send_governed_reply(event, response, {}, results.append)
+    assert send.await_count == 1
+    assert send.await_args is not None
+    assert send.await_args.kwargs["content"] == TIMEOUT_REPLY
+    assert results[0].success
+
+
+@pytest.mark.asyncio
+async def test_governed_adapter_records_cancellation_without_retry(monkeypatch):
+    import asyncio
+    from time import monotonic
+    from unittest.mock import AsyncMock
+
+    from agent.governed_turn import GovernedReply
+
+    chat = _Chat()
+    source = SessionSource(platform=Platform.TELEGRAM, chat_id="c1", chat_type="dm", user_id="u1")
+    event = MessageEvent(text="request", source=source, message_type=MessageType.TEXT)
+    started = asyncio.Event()
+
+    async def send(**_kwargs):
+        started.set()
+        await asyncio.Future()
+
+    mock = AsyncMock(side_effect=send)
+    monkeypatch.setattr(chat, "send", mock)
+    monkeypatch.setattr(chat, "_release_turn_marker", AsyncMock())
+    results = []
+    task = asyncio.create_task(chat._send_governed_reply(
+        event, GovernedReply("validated synthetic text", monotonic() + 15), {}, results.append))
+    await asyncio.wait_for(started.wait(), timeout=5)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert mock.await_count == 1
+    assert len(results) == 1 and not results[0].success

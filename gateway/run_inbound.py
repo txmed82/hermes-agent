@@ -1434,12 +1434,13 @@ class GatewayInboundMixin(
         try:
             from gateway.session_moa_turn import arm_admitted_moa
             arm_admitted_moa(self, _quick_key, event)  # restored by the finally below
-            # Fail-open plugin consume inside the claimed slot (#129958), then the compression hold.
-            _ended, _early_reply = await self._hm_before_turn(event, source, _quick_key, is_internal, _run_generation)
-            if _ended:
-                return _early_reply
             try:
-                _agent_result = await self._handle_message_with_agent(event, source, _quick_key, _run_generation)
+                _ended, _agent_result = await self._hm_execute_governable_turn(
+                    event, source, _quick_key, _run_generation, is_internal)
+                from agent.governed_turn import GovernedReply
+                if _ended or isinstance(_agent_result, GovernedReply):
+                    # Do not run post-turn hooks that can publish an ungoverned continuation.
+                    return _agent_result
             except TurnLeaseTimeoutError as exc:
                 # A rejected message, not a completed turn: return before the /goal judge so it
                 # cannot consume the resend notice and enqueue a synthetic continuation loop.
@@ -1475,6 +1476,57 @@ class GatewayInboundMixin(
             # Turn lease is keyed by (routing key, run generation) so this unwind can only free
             # the lease its own turn acquired, never a newer turn's.
             self._release_turn_lease(_quick_key, _run_generation)
+
+    async def _hm_execute_governable_turn(self, event, source, session_key, run_generation, is_internal):
+        from agent.deadline import run_bounded_async
+        from agent.governed_turn import GovernedReply, TIMEOUT_REPLY, WITHHELD_REPLY, governed_turn_scope
+        from gateway.run_inbound_consumer import _routed_scope
+        from hermes_cli.plugins import select_governed_turn
+
+        async def execute():
+            # Governed turns cannot be consumed by a separate post-admission workflow.
+            ended, early = await self._hm_before_turn(
+                event, source, session_key, is_internal, run_generation, allow_consume=policy is None)
+            if ended:
+                return True, early
+            return False, await self._handle_message_with_agent(  # type: ignore[attr-defined]
+                event, source, session_key, run_generation)
+
+        policy = None
+        if is_internal:
+            with governed_turn_scope(None):
+                return await execute()
+        try:
+            async with _routed_scope(self, source):
+                policy = await asyncio.to_thread(
+                    select_governed_turn,
+                    source=source.to_dict(), session_key=session_key, message_id=event.message_id,
+                    text=event.text or "", media_types=tuple(event.media_types or ()),
+                    received_at=event._received_monotonic,
+                )
+        except Exception:
+            logger.warning("Governed turn policy unavailable; refusing agent execution", exc_info=True)
+            return True, GovernedReply(WITHHELD_REPLY)
+        with governed_turn_scope(policy):
+            if policy is None:
+                return await execute()
+            # Recovered admissions without an original clock must never start a fresh budget.
+            remaining = policy.remaining() if event._received_monotonic is not None else 0.0
+            if not remaining:
+                return True, GovernedReply(TIMEOUT_REPLY)
+            try:
+                bounded = await run_bounded_async(execute(), remaining, label="governed gateway turn")
+            except TurnLeaseTimeoutError:
+                raise  # retain the normal busy rejection and settlement semantics
+            except Exception:
+                logger.warning("Governed gateway turn failed", exc_info=True)
+                return True, GovernedReply(WITHHELD_REPLY if policy.remaining() else TIMEOUT_REPLY)
+            if bounded.timed_out or not policy.remaining():
+                return True, GovernedReply(TIMEOUT_REPLY)
+            _, reply = bounded.value
+            if reply is not None and not isinstance(reply, GovernedReply):
+                reply = GovernedReply(WITHHELD_REPLY)
+            return True, reply
 
     def _restore_pending_one_turn_model_override(self, session_key: str, run_generation: int | None = None) -> None:
         """Restore the per-session model override captured by ``/model --once`` or ``/moa``.

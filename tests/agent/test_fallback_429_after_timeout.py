@@ -23,9 +23,13 @@ Scenario:
 
 from __future__ import annotations
 
+from time import monotonic
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import pytest
+
+from agent.governed_turn import GovernedTurn, WITHHELD_REPLY, current_governed_turn, governed_turn_scope
 from run_agent import AIAgent
 
 def _make_tool_defs():
@@ -84,7 +88,8 @@ class TestFallbackChainResetOnTransportRecovery:
     via the same call sequence the conversation loop performs, without
     needing to drive the full ``run_conversation`` loop."""
 
-    def test_run_conversation_fallbacks_on_429_after_timeout_recovery(self):
+    @pytest.mark.parametrize('governed', [False, True])
+    def test_run_conversation_fallbacks_on_429_after_timeout_recovery(self, governed):
         """Full loop regression for #32646.
 
         Start the turn with the fallback chain already burned, matching
@@ -105,8 +110,10 @@ class TestFallbackChainResetOnTransportRecovery:
         agent._api_max_retries = 2
 
         calls = []
+        policy = GovernedTurn(validate=lambda text: False, deadline=monotonic() + 30) if governed else None
 
         def fake_api_call(api_kwargs):
+            assert current_governed_turn() is policy
             calls.append((agent.provider, agent.model))
             attempt = len(calls)
             if attempt == 1:
@@ -125,6 +132,7 @@ class TestFallbackChainResetOnTransportRecovery:
         mock_fb_client.default_headers = None
 
         with (
+            governed_turn_scope(policy),
             patch.object(agent, "_interruptible_api_call", side_effect=fake_api_call),
             patch.object(agent, "_persist_session"),
             patch.object(agent, "_save_trajectory"),
@@ -144,7 +152,7 @@ class TestFallbackChainResetOnTransportRecovery:
             result = agent.run_conversation("hello")
 
         assert result["completed"] is True
-        assert result["final_response"] == "Recovered via fallback"
+        assert result["final_response"] == (WITHHELD_REPLY if governed else "Recovered via fallback")
         assert calls == [
             ("zai", "glm-5.1"),
             ("zai", "glm-5.1"),

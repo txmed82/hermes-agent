@@ -1633,7 +1633,13 @@ def _turn_without_loop(agent: Any, s: _LoopState, block_message: str) -> Optiona
     if block_message:
         s.final_response, s._turn_exit_reason = block_message, PRE_LLM_BLOCK_EXIT_REASON
         return _finalize_from_state(agent, s)
-    return _codex_app_server_turn(agent, s) if agent.api_mode == "codex_app_server" else None
+    if agent.api_mode == "codex_app_server":
+        from agent.governed_turn import GovernedReply, UNSUPPORTED_REPLY, current_governed_turn
+        if current_governed_turn() is not None:
+            return {"final_response": GovernedReply(UNSUPPORTED_REPLY), "messages": s.messages,
+                    "api_calls": 0, "completed": False, "failed": True}
+        return _codex_app_server_turn(agent, s)
+    return None
 
 
 def _codex_app_server_turn(agent: Any, s: Any) -> Optional[dict[str, Any]]:
@@ -1703,7 +1709,8 @@ def _run_conversation_turn(
     # by the transforms live now (a plugin reload mid-turn cannot drop them before the final). Set
     # before any exit, so an early one never reads the previous turn's hold.
     agent._held_transforms = held_stream_transforms()
-    agent._hold_stream = bool(agent._held_transforms)
+    from agent.governed_turn import current_governed_turn
+    agent._hold_stream = bool(agent._held_transforms) or current_governed_turn() is not None
 
     # Per-turn setup: build_turn_context mutates ``agent`` and returns the locals the loop reads.
     try:

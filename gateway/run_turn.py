@@ -177,6 +177,10 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         from gateway.run_turn_setup_guard import run_preagent_setup
         setup, reply = await run_preagent_setup(self, event, source, _quick_key, run_generation)
         if setup is None:
+            from agent.governed_turn import GovernedReply, current_governed_turn
+            if reply is not None and current_governed_turn() is not None:
+                # This is the setup guard's host notice, not an agent response.
+                return GovernedReply(reply)
             return reply
         source, session_entry, session_key, prepared, _session_env_tokens, hook_ctx, channel = setup
         if hook_ctx is None:  # a heartbeat whose owner moved during setup: nothing to run
@@ -231,6 +235,33 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                 self._hmwa_discard_stale_result(source, _quick_key, run_generation)
                 return None
 
+            from agent.governed_turn import (
+                GovernedReply, TIMEOUT_REPLY, current_governed_turn,
+            )
+            governed = current_governed_turn()
+            if governed is not None:
+                # Bypass response decorators, reasoning, voice, and attachment synthesis.
+                # The gateway may have normalized or replaced the agent-level result.
+                candidate = agent_result.get("final_response")
+                if not governed.remaining():
+                    return GovernedReply(TIMEOUT_REPLY)
+                if isinstance(candidate, GovernedReply) and candidate.deadline is None:
+                    approved = candidate  # host refusal, timeout or unsupported transport
+                elif agent_result.get("failed") or agent_result.get("error") or agent_result.get("interrupted"):
+                    from agent.governed_turn import WITHHELD_REPLY
+                    approved = GovernedReply(WITHHELD_REPLY)
+                else:
+                    approved = candidate if isinstance(candidate, GovernedReply) else await asyncio.to_thread(
+                        governed.check_reply, candidate)
+                failed, hidden, overflow = self._hmwa_classify_turn_failure(agent_result, history, session_entry)
+                await self._hmwa_persist_turn_transcript(
+                    event=event, source=source, session_entry=session_entry, session_key=session_key,
+                    agent_result=agent_result, agent_messages=agent_result.get("messages") or [],
+                    prepared=prepared, response=str(approved), agent_failed_early=failed,
+                    hidden_reasoning_incomplete=hidden, is_context_overflow_failure=overflow,
+                )
+                return approved
+
             response, _intentional_silence, agent_messages = await self._hmwa_shape_agent_response(
                 agent_result, source, history, session_entry, session_key,
                 _quick_key, run_generation, _run_start_session_id, _platform_name, _msg_start_time,
@@ -270,6 +301,11 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             )
 
         except Exception as e:
+            from agent.governed_turn import GovernedReply, TIMEOUT_REPLY, WITHHELD_REPLY, current_governed_turn
+            governed = current_governed_turn()
+            if governed is not None:
+                logger.warning("Governed turn failed before final delivery", exc_info=True)
+                return GovernedReply(WITHHELD_REPLY if governed.remaining() else TIMEOUT_REPLY)
             return await self._hmwa_agent_error_reply(e, event, source, session_entry, session_key, prepared)
         finally:
             # Restore session context variables to their pre-handler state
@@ -1404,18 +1440,40 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         so the backup interrupt check runs if monitor_for_interrupt() silently died."""
         from gateway.run import _abandon_timed_out_gateway_turn
         agent_holder = turn_ctx.agent_holder
+        from agent.governed_turn import GovernedReply, TIMEOUT_REPLY, current_governed_turn
+        governed = current_governed_turn()
         _warning_fired = False
         while True:
-            done, _ = await asyncio.wait({worker.executor_task}, timeout=5.0)
+            remaining = governed.remaining() if governed is not None else 5.0
+            try:
+                done, _ = await asyncio.wait({worker.executor_task}, timeout=min(5.0, remaining))
+            except asyncio.CancelledError:
+                if governed is not None and not worker.executor_task.done():
+                    threading.Thread(
+                        target=_abandon_timed_out_gateway_turn,
+                        kwargs={"agent_holder": agent_holder, **self._reaper_kwargs(worker)},
+                        name=f"gateway-turn-reaper-{worker.task_id[:12]}", daemon=True,
+                    ).start()
+                raise
             if done:
-                # Prefer the real result even if the watchdog fired in the same window (the run already
-                # persisted its reply).
+                # The run has already persisted its result; the final delivery gate still checks expiry.
                 return worker.executor_task.result()
+            if governed is not None and not governed.remaining():
+                threading.Thread(
+                    target=_abandon_timed_out_gateway_turn,
+                    kwargs={"agent_holder": agent_holder, **self._reaper_kwargs(worker)},
+                    name=f"gateway-turn-reaper-{worker.task_id[:12]}", daemon=True,
+                ).start()
+                from gateway.session_results import record_terminal_failure
+                return record_terminal_failure({"final_response": GovernedReply(TIMEOUT_REPLY), "messages": [],
+                                                "failed": True, "completed": False, "api_calls": 0,
+                                                "history_offset": 0, "tools": []})
             if worker.agent_timeout is not None:
                 if worker.timeout_fired.is_set():
                     break
                 _idle_secs = turn_ctx.awake_idle.measure(self._agent_activity_summary(agent_holder[0]).get("seconds_since_activity", 0.0))
-                if not _warning_fired and worker.agent_warning is not None and _idle_secs >= worker.agent_warning:
+                if (governed is None and not _warning_fired and worker.agent_warning is not None
+                        and _idle_secs >= worker.agent_warning):
                     _warning_fired = True
                     await self._run_agent_inactivity_warning(worker, turn_ctx.source, turn_ctx._status_thread_metadata)
                 if _idle_secs >= worker.agent_timeout:
@@ -2032,6 +2090,11 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         """Run the agent; returns the full run_conversation result dict.
 
         Keys: "final_response", "messages", "api_calls", "completed"."""
+        from agent.governed_turn import GovernedReply, TIMEOUT_REPLY, UNSUPPORTED_REPLY, current_governed_turn
+        governed = current_governed_turn()
+        if governed is not None and (not governed.remaining() or self._get_proxy_url()):
+            return {"final_response": GovernedReply(TIMEOUT_REPLY if not governed.remaining() else UNSUPPORTED_REPLY),
+                    "messages": [], "api_calls": 0, "completed": False, "failed": True}
         if self._get_proxy_url():
             result = await self._run_agent_via_proxy(
                 message=message, context_prompt=context_prompt, history=history, source=source,
@@ -2049,7 +2112,8 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         from run_agent import AIAgent
 
         disp = await asyncio.to_thread(self._run_agent_display_settings, source)  # auth lock + config I/O; scope rides the copied context
-        if scheduled_heartbeat:
+        if scheduled_heartbeat or governed is not None:
+            # Do not present tool chrome or reasoning before the final reply.
             # A heartbeat is proactive work: tool chrome, drafts, thinking and periodic
             # liveness notices would create a user-visible ping before its final result is known.
             # Keep status callbacks intact for approvals and actionable failures. Interim messages keep the chat's
@@ -2076,7 +2140,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             turn_ctx, turn_runner, source, event_message_id, disp._native_slack_task_cards,
         )
         # Two independent quiet reasons: a muted diagnostic wake (ours) and a scheduled heartbeat.
-        if not (scheduled_heartbeat or turn_ctx.mute_notification_reply):
+        if not (scheduled_heartbeat or turn_ctx.mute_notification_reply or governed is not None):
             self._run_agent_start_streaming_tts(
                 source, message_type, _status_thread_metadata, turn_ctx.streaming_tts_consumer_holder,
             )
@@ -2093,7 +2157,8 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         # Periodic "still working" notifications so the user knows the agent hasn't died.
         _executor_task_holder: list = [None]  # bound once the executor future exists (see below)
         _notify_task = (
-            None if (scheduled_heartbeat or turn_ctx.mute_notification_reply or not automatic_notices_allowed(source))
+            None if (scheduled_heartbeat or turn_ctx.mute_notification_reply or governed is not None
+                     or not automatic_notices_allowed(source))
             else spawn(self._run_agent_notify_long_running(disp, turn_ctx, _executor_task_holder))
         )
 
@@ -2110,7 +2175,9 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             result = turn_ctx.result_holder[0]
             adapter = self._delivery_adapter_for(source)
             await self._run_agent_finalize_streaming_tts(turn_ctx, adapter)
-            pending_event, pending = await self._run_agent_drain_pending(result, adapter, source, session_key)
+            pending_event, pending = (None, None)
+            if governed is None:
+                pending_event, pending = await self._run_agent_drain_pending(result, adapter, source, session_key)
             if pending_event or pending:
                 await settle_turn_senders(progress_task, _notify_task)  # their bubble ids join this turn's cleanup
                 return await self._run_agent_queued_followup(

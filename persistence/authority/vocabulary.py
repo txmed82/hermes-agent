@@ -75,9 +75,13 @@ def retry_input(payload: Any) -> Any:
     """The part of a session input payload that is its exact-retry identity: the payload without the
     owner's ``surface_v1.client`` stamp (and without ``surface_v1`` when nothing else is left in it).
     The stamp names the connection that sent the request, and an app updated between a send and its
-    retry is still the same request. The stored payload keeps the stamp; a payload without one is
-    returned as is, so the digests of rows written before the stamp existed do not change."""
-    surface = payload.get("surface_v1") if isinstance(payload, dict) else None
+    retry is still the same request. The host's monotonic arrival stamp is also metadata, not
+    identity. The stored payload keeps both stamps; the first admitted timestamp wins on retry."""
+    if not isinstance(payload, dict):
+        return payload
+    if "ingress_arrival_v1" in payload:
+        payload = {key: value for key, value in payload.items() if key != "ingress_arrival_v1"}
+    surface = payload.get("surface_v1")
     if not isinstance(surface, dict) or "client" not in surface:
         return payload
     rest = {key: value for key, value in surface.items() if key != "client"}

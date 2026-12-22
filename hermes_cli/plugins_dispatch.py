@@ -44,7 +44,7 @@ _HOOK_TIMEOUT_BOUNDED_HOOKS: set[str] = {
     "pre_llm_call", "post_llm_call", "pre_api_request", "post_api_request", "api_request_error",
     "pre_auxiliary_call", "post_auxiliary_call", "pre_verify", "on_session_start", "on_session_end", "on_session_open",
     # Fail-open consumer on every inbound gateway message: a hung plugin must not stall the profile.
-    "post_gateway_admission",
+    "post_gateway_admission", "govern_gateway_turn",
     # Observer on every local session's commands, fired by the gateway (gateway/session_commands.py).
     "pre_command",
     # Fires inside the compression commit window (lease held): a hung plugin must not wedge the session.
@@ -57,7 +57,7 @@ _HOOK_CALL_IDENTITY_FIELDS: dict[str, tuple[str, ...]] = {
 }
 
 # Policy hooks: timeout / still-running must fail closed (block the tool).
-_HOOK_TIMEOUT_FAIL_CLOSED_HOOKS: set[str] = {"pre_tool_call"}
+_HOOK_TIMEOUT_FAIL_CLOSED_HOOKS: set[str] = {"pre_tool_call", "govern_gateway_turn"}
 # Documented parent-thread serialization contract — never run on a timeout worker (hooks.md).
 _HOOK_CALLER_THREAD_HOOKS: set[str] = {"subagent_stop"}
 # After a timeout, suppress the same callback this long so a hung hook cannot pile up threads.
@@ -577,6 +577,20 @@ class PluginDispatchMixin:
         else:
             handle.hold_stream = hold_stream
         return handle
+
+    def select_governed_turn(self, **payload: Any):
+        """Read one trusted policy from a stable registry snapshot, or refuse ambiguity."""
+        from agent.governed_turn import GovernedTurn
+
+        with self._discovery_lock:
+            callbacks = tuple(self._hooks.get("govern_gateway_turn", ()))
+        if not callbacks:
+            return None
+        failed: list = []
+        results = self._run_hook_callbacks("govern_gateway_turn", callbacks, payload, failed)
+        if failed or len(results) > 1 or (results and not isinstance(results[0], GovernedTurn)):
+            raise ValueError("governed turn selection did not produce one unambiguous policy")
+        return results[0] if results else None
 
     def holds_stream(self) -> bool:
         """True while a loaded plugin's ``transform_llm_output`` registration declared ``hold_stream``.

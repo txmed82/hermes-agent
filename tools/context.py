@@ -410,6 +410,16 @@ def _get_worker_loop():
 
 def run_async(coro):
     """Run a coroutine from sync code; safe under a running loop (gateway/RL env)."""
+    from agent.governed_turn import current_governed_turn
+
+    policy = current_governed_turn()
+    if policy is not None:
+        async def bounded(awaitable):
+            # The dispatch boundary bounds the caller's wait independently. This loop timer
+            # also lets cooperative async handlers cancel their own I/O.
+            return await asyncio.wait_for(awaitable, timeout=policy.remaining())
+
+        coro = bounded(coro)
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:

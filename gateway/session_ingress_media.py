@@ -205,6 +205,7 @@ def ingress_fingerprint(payload, raw=None):
     if 'media' in envelope:
         envelope['media'] = [[media['sha256'], media['size']] for media in envelope['media']]
     received = {**payload, 'native_text_v1': envelope}
+    received.pop('ingress_arrival_v1', None)  # host timing does not identify a delivery retry
     if raw is not None:
         received = {'payload': received, 'raw_message': raw}
     canonical = json.dumps(received, sort_keys=True, separators=(',', ':'), default=repr)

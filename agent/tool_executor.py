@@ -713,7 +713,10 @@ def _dispatch_authorized_once(
     # sequential, concurrent and batched call reaches its executor (inline, memory provider, context
     # engine, registry) only through here.
     from tools.context import hosted_tool_refusal
-    block_message, block_error_type = hosted_tool_refusal(ref.name), "hosted_tool_refused"
+    from agent.governed_turn import governed_tool_refusal, run_governed_tool
+    block_message, block_error_type = governed_tool_refusal(ref.name), "governed_tool_refused"
+    if block_message is None:
+        block_message, block_error_type = hosted_tool_refusal(ref.name), "hosted_tool_refused"
     if block_message is None:
         block_message, block_error_type = scope_block, "tool_scope_block"
     if block_message is None:
@@ -764,7 +767,7 @@ def _dispatch_authorized_once(
     with bound_tool_progress(agent.tool_progress_callback, ref.name, ref.call_id), collect_data_use() as data_use, \
             bound_form_asker(getattr(agent, "clarify_callback", None)):
         try:
-            return _run_with_activity_heartbeat(agent, ref.name, lambda: execute(ref.args))
+            return _run_with_activity_heartbeat(agent, ref.name, lambda: run_governed_tool(ref.name, lambda: execute(ref.args)))
         finally:
             state.data_use = frozenset(data_use)
 
@@ -794,8 +797,9 @@ def _run_agent_tool_execution_middleware(
     trace = middleware_trace if middleware_trace is not None else []
     state = _ManagedToolResult(result=None, args=function_args, middleware_trace=trace, blocked=False, dispatched=False)
     from tools.context import hosted_tool_refusal
-    if hosted_tool_refusal(function_name) is not None:
-        # Refused in a hosted scope before Relay and every request/execution middleware: no
+    from agent.governed_turn import governed_tool_refusal
+    if governed_tool_refusal(function_name) is not None or hosted_tool_refusal(function_name) is not None:
+        # Refused before Relay and every request/execution middleware: no
         # host-side callback sees, rewrites or acts on a call that will not run.
         state.dispatched = True
         state.result = _dispatch_authorized_once(

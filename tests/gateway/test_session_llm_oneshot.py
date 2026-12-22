@@ -41,18 +41,27 @@ class _HeaderModel(Model):
         super().do_POST()
 
 
+class _ProbeServer(ThreadingHTTPServer):
+    requests: list[dict]
+    tokens: list[tuple[str | None, str]]
+    blocked: threading.Event
+    release: threading.Event
+
+
 @contextmanager
-def _gateway(tmp_path, named=False, plugin_task=None, extra_auxiliary=None):
+def _gateway(tmp_path, named=False, plugin_task=None, extra_auxiliary=None, plugin_code=None,
+             provider_config=None):
     """A real gateway on a loopback model whose ``BLOCK_STARTED`` requests wait for ``release``;
     ``named`` serves the model as a named custom provider that requires its ``extra_headers``;
     ``plugin_task`` installs a plugin registering that auxiliary task, pinned to ``plugin-model``;
-    ``extra_auxiliary`` adds ``auxiliary`` blocks (their ``base_url`` is the loopback model)."""
+    ``extra_auxiliary`` adds ``auxiliary`` blocks (their ``base_url`` is the loopback model);
+    ``provider_config`` can select a separate loopback provider for wire-parity tests."""
     root = Path(__file__).resolve().parents[2]
     home, user, work = tmp_path / 'state', tmp_path / 'user', tmp_path / 'work'
     home.mkdir(mode=0o700)
     user.mkdir()
     work.mkdir()
-    peer = ThreadingHTTPServer(('127.0.0.1', 0), _HeaderModel)
+    peer = _ProbeServer(('127.0.0.1', 0), _HeaderModel)
     peer.requests, peer.tokens = [], []
     peer.blocked, peer.release = threading.Event(), threading.Event()
     thread = threading.Thread(target=peer.serve_forever, daemon=True)
@@ -63,22 +72,25 @@ def _gateway(tmp_path, named=False, plugin_task=None, extra_auxiliary=None):
         model = {'provider': 'custom:edge', 'default': 'chat-model'}
     # The task's default ``auto`` route: the borrowed session runtime, else the profile's model.
     auxiliary = {'title_generation': {'enabled': False}}
-    if plugin_task:
+    if plugin_task or plugin_code:
         plugin = home / 'plugins' / 'probe'
         plugin.mkdir(parents=True)
         (plugin / 'plugin.yaml').write_text('name: probe\nversion: 0.1.0\ndescription: probe\n', encoding='utf-8')
         (plugin / '__init__.py').write_text(
-            f'def register(ctx):\n    ctx.register_auxiliary_task({plugin_task!r}, display_name="P", description="p")\n',
+            plugin_code or f'def register(ctx):\n    ctx.register_auxiliary_task({plugin_task!r}, display_name="P", description="p")\n',
             encoding='utf-8')
+    if plugin_task:
         auxiliary[plugin_task] = {'provider': 'custom', 'base_url': url, 'model': 'plugin-model'}
     auxiliary.update({task: {**block, 'base_url': url} for task, block in (extra_auxiliary or {}).items()})
     (home / 'config.yaml').write_text(json.dumps({
         'gateway': {'multiplex_profiles': False},
         'model': model,
-        'plugins': {'enabled': ['probe'] if plugin_task else []},
+        'plugins': {'enabled': ['probe'] if plugin_task or plugin_code else []},
         'custom_providers': [{'name': 'edge', 'base_url': url, 'api_key': 'loopback-only',
                               'extra_headers': {'X-Route-Token': 'edge-token'}}] if named else [],
-        'auxiliary': auxiliary}))
+        'auxiliary': auxiliary,
+        **(provider_config or {}),
+    }))
     env = child_env()
     env.update(HOME=str(user), USERPROFILE=str(user), HERMES_HOME=str(home), PYTHONPATH=str(root),
                OPENAI_API_KEY='loopback-only', OPENAI_BASE_URL=url, PYTHONUNBUFFERED='1')
