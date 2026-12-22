@@ -300,8 +300,8 @@ def _session_agent(params: dict):
 
 
 def _model_skew_err(rid) -> dict | None:
-    """#99859 (R2): refuse model-serving/holding RPCs when this process runs stale
-    code — the TUI/desktop would otherwise resolve a post-update model string against
+    """#99859 (R2): the refusal of an RPC that needs the updated code while this process runs stale
+    code (``model.options`` only when it has no list from before the update) — the TUI/desktop would otherwise resolve a post-update model string against
     stale cached modules (the reporter's agent_init_failed). Mirrors the dashboard's
     ``_dashboard_code_skew_guard`` and the gateway's ``_model_switch_skew_guard``;
     never a false positive (non-git installs detect nothing)."""
@@ -321,15 +321,15 @@ def _model_skew_err(rid) -> dict | None:
 @_profile_scoped
 @_catch(5033)
 def _(rid, params: dict) -> dict:
-    skew = _model_skew_err(rid)
-    if skew is not None:
-        return skew
-    from hermes_cli.inventory import build_model_options_payload
+    from hermes_cli.model_skew import RestartPending, model_options
     # A spawned agent owns the live provider/model/base_url; empty attributes must
     # NOT clobber disk config (with_overrides is truthy-only).
-    return _ok(rid, build_model_options_payload(
-        _model_picker_context(_session_agent(params)), explicit_only=bool(params.get("explicit_only")),
-        include_unconfigured=bool(params.get("include_unconfigured")), refresh=bool(params.get("refresh"))))
+    try:
+        return _ok(rid, model_options(
+            lambda: _model_picker_context(_session_agent(params)), explicit_only=bool(params.get("explicit_only")),
+            include_unconfigured=bool(params.get("include_unconfigured")), refresh=bool(params.get("refresh"))))
+    except RestartPending as pending:  # stale code and no list from before the update
+        return _model_skew_err(rid) or _err(rid, 5098, str(pending))
 
 
 @method("model.save_key")

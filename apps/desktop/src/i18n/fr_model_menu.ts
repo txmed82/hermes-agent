@@ -5,6 +5,7 @@ export const frModelMenu = {
   editModels: 'Modifier les modèles…',
   followDefault: 'Utiliser le modèle par défaut des Réglages',
   refreshModels: 'Actualiser les modèles',
+  updatePending: 'Mise à jour en attente. Les nouveaux modèles apparaîtront après le redémarrage d’Hermes.',
   favorites: 'Favoris',
   addFavorite: 'Ajouter aux favoris',
   removeFavorite: 'Retirer des favoris',

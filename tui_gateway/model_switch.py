@@ -255,12 +255,14 @@ def _commit_agent_switch(sid: str, session: dict, agent, result, current_model: 
     """Swap the live agent in place, then restart/persist/mark/announce; a failed swap aborts. The transcript
     claim is held for the whole commit (the marker writes the chat's transcript), so the idle reaper cannot
     release the lease between the ownership check and the marker."""
+    from hermes_cli.model_skew import stale_code_guard
     with _transcript_claim(session):
         try:
-            agent.switch_model(
-                new_model=result.new_model, new_provider=result.target_provider, api_key=result.api_key,
-                base_url=result.base_url, api_mode=result.api_mode,
-                capabilities=getattr(result, "runtime_capabilities", None))
+            with stale_code_guard():
+                agent.switch_model(
+                    new_model=result.new_model, new_provider=result.target_provider, api_key=result.api_key,
+                    base_url=result.base_url, api_mode=result.api_mode,
+                    capabilities=getattr(result, "runtime_capabilities", None))
         except Exception as exc:
             # The in-place swap rolled the agent back and re-raised. Abort the whole commit (worker
             # restart, persist, marker, override, config write) or the session pins a broken model.
@@ -310,11 +312,17 @@ def _apply_model_switch(
         cfg = load_config()
         user_provs = cfg.get("providers")
         custom_provs = get_compatible_custom_providers(cfg)
-    result = switch_model(
-        raw_input=model_input, current_provider=current_provider, current_model=current_model,
-        current_base_url=current_base_url, current_api_key=current_api_key, is_global=persist_global,
-        explicit_provider=explicit_provider, user_providers=user_provs,
-        custom_providers=custom_provs)
+    from hermes_cli.model_skew import RestartPending, resolve_pick
+
+    try:
+        result = resolve_pick(lambda: switch_model(
+            raw_input=model_input, current_provider=current_provider, current_model=current_model,
+            current_base_url=current_base_url, current_api_key=current_api_key, is_global=persist_global,
+            explicit_provider=explicit_provider, user_providers=user_provs,
+            custom_providers=custom_provs), model_input, listed_only=count_switch)
+    except RestartPending as pending:
+        from agent.i18n import t
+        raise ValueError(t("gateway.model.err_skew", boot_rev=pending.boot_rev, disk_rev=pending.disk_rev)) from pending
     if not result.success:
         raise ValueError(result.error_message or "model switch failed")
     if persist_global:  # the exact plan, incl. conditional clears: still before any confirm or commit

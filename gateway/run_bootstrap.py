@@ -838,6 +838,30 @@ async def _start_gateway_run_runner(runner, _signal_initiated_shutdown: list) ->
     return None
 
 
+def _start_gateway_warm_model_lists(runner) -> None:
+    """Load the ``/model`` modules and build each served profile's list while the code on disk is still
+    the code we run, so both keep working after an update until the restart. Never raises."""
+    try:
+        from contextlib import nullcontext
+        from functools import partial
+
+        from gateway.run import _multiplex_profile_homes, _profile_runtime_scope
+        from hermes_cli.config import get_process_hermes_home
+        from hermes_cli.model_skew import start_warm_up
+        from hermes_constants import hermes_home_key
+
+        def scopes() -> list:
+            if not getattr(runner.config, "multiplex_profiles", False):
+                return [nullcontext]
+            # The launch profile's home can sit outside ``profiles/`` and so outside the served set.
+            homes = [home for _name, home in _multiplex_profile_homes(runner.config)] + [get_process_hermes_home()]
+            return [partial(_profile_runtime_scope, home) for home in {hermes_home_key(h): h for h in homes}.values()]
+
+        start_warm_up(scopes)
+    except Exception:
+        logger.warning("model list warm-up did not start", exc_info=True)
+
+
 def _start_gateway_early_environment_probe() -> None:
     """Background-start the host toolchain probe the warm-up and first prompt read (idempotent;
     honours ``agent.environment_probe: false``). Never raises: the warm-up still runs it lazily."""
@@ -1033,6 +1057,8 @@ async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace
             # READY only once adapters, cron and housekeeping run; missing systemd state just disables watchdog.
             publish_gateway_runtime_ready(runner)
             runner._start_systemd_watchdog()
+            if not idle_exit:  # long-lived: it can outlive an update of its checkout
+                _start_gateway_warm_model_lists(runner)
             if idle_exit:
                 from gateway.run_idle_exit import arm_unmanaged_idle_exit
                 arm_unmanaged_idle_exit(runner)

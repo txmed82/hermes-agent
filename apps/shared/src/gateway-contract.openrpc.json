@@ -26143,6 +26143,7 @@
       },
       "ModelOptionsResult": {
         "additionalProperties": false,
+        "description": "``restart_pending``: an update replaced the code on disk and this process has not restarted yet, so\nthis is the list it built before (``hermes_cli/model_skew.py``). Absent on a normal answer.",
         "properties": {
           "providers": {
             "items": {
@@ -26160,6 +26161,11 @@
             "default": "",
             "title": "Provider",
             "type": "string"
+          },
+          "restart_pending": {
+            "default": false,
+            "title": "Restart Pending",
+            "type": "boolean"
           }
         },
         "required": [

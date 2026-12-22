@@ -108,6 +108,22 @@ afterEach(() => {
   vi.clearAllMocks()
 })
 
+describe('ModelPickerDialog while the backend waits for its restart after an update', () => {
+  const NOTE = 'Update pending. New models appear after Hermes restarts.'
+
+  it('shows the last list with a note, and drops the note once the restart landed', async () => {
+    vi.mocked(requestModelOptions).mockResolvedValue({ ...OPTIONS, restart_pending: true })
+    renderPicker()
+    expect(await screen.findByText('Hermes-4.5')).toBeTruthy()
+    expect(screen.getByText(NOTE)).toBeTruthy()
+
+    vi.mocked(requestModelOptions).mockResolvedValue(OPTIONS)
+    await client.refetchQueries({ queryKey: ['model-options'] })
+    await waitFor(() => expect(screen.queryByText(NOTE)).toBeNull())
+    expect(screen.getByText('Hermes-4.5')).toBeTruthy()
+  })
+})
+
 describe('ModelPickerDialog download rows', () => {
   it('shows an in-flight download as a disabled progress row in the Local group', async () => {
     setRuntimeJobs([DOWNLOAD_JOB])

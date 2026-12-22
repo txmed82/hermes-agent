@@ -831,10 +831,12 @@ export interface ModelOptionsParams {
   include_unconfigured?: boolean
   refresh?: boolean
 }
+/** ``restart_pending``: an update replaced the code on disk and this process has not restarted yet, so this is the list it built before (``hermes_cli/model_skew.py``). Absent on a normal answer. */
 export interface ModelOptionsResult {
   providers: ModelOptionProvider[]
   model?: string
   provider?: string
+  restart_pending?: boolean
 }
 /** One ``hermes_cli/inventory.py::build_models_payload`` provider row (the union of every field the builder sets; ``pricing_pending`` / ``free_tier_pending`` mark the cached-only path). */
 export interface ModelOptionProvider {

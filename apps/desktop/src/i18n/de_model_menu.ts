@@ -5,6 +5,7 @@ export const deModelMenu = {
   editModels: 'Modelle bearbeiten…',
   followDefault: 'Standard aus den Einstellungen verwenden',
   refreshModels: 'Modelle aktualisieren',
+  updatePending: 'Update ausstehend. Neue Modelle erscheinen nach dem Neustart von Hermes.',
   favorites: 'Favoriten',
   addFavorite: 'Zu Favoriten hinzufügen',
   removeFavorite: 'Aus Favoriten entfernen',

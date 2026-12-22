@@ -12,6 +12,7 @@ import asyncio
 import contextlib
 import dataclasses
 import logging
+from functools import partial
 from typing import Any, Optional
 
 from agent.i18n import t
@@ -47,8 +48,9 @@ _REASONING_DISPLAY_TOGGLES = {"show": True, "on": True, "hide": False, "off": Fa
 
 
 def _model_switch_skew_guard() -> Optional[str]:
-    """Refuse a model switch when the gateway is running stale code: a first-time lazy import on
-    a new code path can crash on a stale cached dependency. Scoped to the highest-risk trigger."""
+    """The refusal of a model switch that needs the updated code while the gateway runs stale code: a
+    first-time lazy import on a new code path can crash on a stale cached dependency. A model this
+    process already listed does not need it (``hermes_cli/model_skew.py``)."""
     from gateway.code_skew import detect_code_skew
 
     skew = detect_code_skew()
@@ -157,29 +159,32 @@ class GatewayModelCommandsMixin:
     ):
         """Resolve a /model switch off-loop. Returns ``(result, None)`` or ``(None, error_text)``."""
         from gateway.run import _load_gateway_config
+        from hermes_cli.model_skew import RestartPending, resolve_pick, stale_code_guard
         from hermes_cli.model_switch import switch_model
 
-        skew_error = _model_switch_skew_guard()
-        if skew_error:
-            return None, skew_error
         # Off-loop: switch_model() can hit a synchronous models.dev fetch (15s) on a cold cache.
-        result = await asyncio.to_thread(
+        switch = partial(
             switch_model, raw_input=raw_input, current_provider=ctx.current_provider,
             current_model=ctx.current_model, current_base_url=ctx.current_base_url,
             current_api_key=ctx.current_api_key, is_global=ctx.persist_global,
             explicit_provider=explicit_provider, user_providers=ctx.user_provs,
             custom_providers=ctx.custom_provs,
         )
+        try:  # on stale code: a listed model, resolved on the code this process booted from
+            result = await asyncio.to_thread(resolve_pick, switch, raw_input)
+        except RestartPending as pending:
+            return None, _model_switch_skew_guard() or t("gateway.model.error_prefix", error=pending)
         if not result.success:
             return None, t("gateway.model.error_prefix", error=result.error_message)
         try:
-            from hermes_cli.context_switch_guard import enrich_model_switch_warnings_for_gateway
-            # Off-loop: merge_preflight_compression_warning() runs the sync provider probe ladder.
-            await asyncio.to_thread(
-                enrich_model_switch_warnings_for_gateway, result, self, session_key=ctx.session_key,
-                source=source, custom_providers=ctx.custom_provs,
-                load_gateway_config=_load_gateway_config,
-            )
+            with stale_code_guard():
+                from hermes_cli.context_switch_guard import enrich_model_switch_warnings_for_gateway
+                # Off-loop: merge_preflight_compression_warning() runs the sync provider probe ladder.
+                await asyncio.to_thread(
+                    enrich_model_switch_warnings_for_gateway, result, self, session_key=ctx.session_key,
+                    source=source, custom_providers=ctx.custom_provs,
+                    load_gateway_config=_load_gateway_config,
+                )
         except Exception as exc:
             logger.debug("preflight-compression switch warning failed: %s", exc)
         return result, None
@@ -193,12 +198,14 @@ class GatewayModelCommandsMixin:
         cached_agent = self._cached_agent_for(ctx.session_key)
         if cached_agent is None:
             return None
+        from hermes_cli.model_skew import stale_code_guard
         try:
-            cached_agent.switch_model(
-                new_model=result.new_model, new_provider=result.target_provider,
-                api_key=result.api_key, base_url=result.base_url, api_mode=result.api_mode,
-                capabilities=getattr(result, "runtime_capabilities", None),
-            )
+            with stale_code_guard():
+                cached_agent.switch_model(
+                    new_model=result.new_model, new_provider=result.target_provider,
+                    api_key=result.api_key, base_url=result.base_url, api_mode=result.api_mode,
+                    capabilities=getattr(result, "runtime_capabilities", None),
+                )
         except Exception as exc:
             logger.warning(
                 "%s model switch failed for cached agent: %s", "Picker" if picker else "In-place", exc

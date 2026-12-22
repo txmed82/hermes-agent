@@ -234,14 +234,20 @@ async def model_options(connection, ref, params):
 
     def discover():
         from gateway.run import _profile_runtime_scope
-        from hermes_cli.inventory import load_picker_context, build_model_options_payload
-        with _profile_runtime_scope(Path(connection.authority.profile_id)):
+        from hermes_cli.inventory import load_picker_context
+        from hermes_cli.model_skew import RestartPending, model_options as picker_payload
+
+        def context():
             ctx = load_picker_context()
             selected = provider
             if selected == 'custom':
                 from hermes_cli.runtime_provider import canonical_custom_identity
                 selected = canonical_custom_identity(base_url=base_url, config_provider=ctx.current_provider, model=model,
                                                      requested=getattr(agent, 'requested_provider', None)) or selected
-            return build_model_options_payload(ctx.with_overrides(current_provider=selected,
-                current_model=model, current_base_url=base_url), **{k: params[k] for k in flags & params.keys()})
+            return ctx.with_overrides(current_provider=selected, current_model=model, current_base_url=base_url)
+        with _profile_runtime_scope(Path(connection.authority.profile_id)):
+            try:
+                return picker_payload(context, **{k: params[k] for k in flags & params.keys()})
+            except RestartPending as pending:  # stale code and no list from before the update
+                raise AuthorityRefusal('restart_required', detail=str(pending)) from pending
     return await asyncio.to_thread(discover)

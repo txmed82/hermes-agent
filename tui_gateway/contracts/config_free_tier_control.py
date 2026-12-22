@@ -597,9 +597,13 @@ class ModelOptionProvider(OpenModel):
 
 
 class ModelOptionsResult(Result):
+    """``restart_pending``: an update replaced the code on disk and this process has not restarted yet, so
+    this is the list it built before (``hermes_cli/model_skew.py``). Absent on a normal answer."""
+
     providers: list[ModelOptionProvider]
     model: str = ""
     provider: str = ""
+    restart_pending: bool = False
 
 
 method("model.options", params=ModelOptionsParams, result=ModelOptionsResult,

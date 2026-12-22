@@ -118,6 +118,7 @@ def validated_main_model_selection(
     one, which is how ``switch_model`` binds a custom base_url/key. A rejection raises
     :class:`ModelAssignmentRejected`."""
     from hermes_cli.config import get_compatible_custom_providers
+    from hermes_cli.model_skew import resolve_pick
     from hermes_cli.model_switch import switch_model
 
     model_cfg = cfg.get("model") if isinstance(cfg.get("model"), dict) else {}
@@ -137,14 +138,14 @@ def validated_main_model_selection(
     # The submitted endpoint is seeded as a current bare-``custom`` route so the credential step
     # keeps it: arriving from another provider it re-resolves ``custom`` from config and would
     # validate the saved ``model.base_url`` (and its key) instead of the endpoint being saved.
-    result = switch_model(
+    result = resolve_pick(lambda: switch_model(
         raw_input=model, explicit_provider=provider, is_global=True,
         current_provider="custom" if explicit_endpoint else str(model_cfg.get("provider") or ""),
         current_model=str(model_cfg.get("default") or ""),
         current_base_url=base_url if is_bare_custom else str(model_cfg.get("base_url") or ""),
         current_api_key=api_key if is_bare_custom else "",
         user_providers=user_providers,
-        custom_providers=[] if explicit_endpoint else get_compatible_custom_providers(cfg))
+        custom_providers=[] if explicit_endpoint else get_compatible_custom_providers(cfg)), model)
     if not result.success:
         raise ModelAssignmentRejected(result.error_message or "model switch rejected")
     if is_bare_custom and base_url.strip():
