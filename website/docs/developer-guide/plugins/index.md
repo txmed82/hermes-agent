@@ -1884,6 +1884,28 @@ def register(ctx):
 
 Every session in the profile that loads the plugin then stops streaming its replies: the user sees the typing or thinking indicator, and then only your rewritten final, on the surfaces listed in the reference. Commentary between tool calls is dropped for those turns, and if your hook raises or times out the user gets a short "reply withheld" notice instead of the original. Leave the flag off for cosmetic transforms (footers, styling) so replies keep streaming. Details per surface: [Holding the reply until it is rewritten](../../user-guide/features/hooks.md#hold-stream).
 
+### Govern a selected gateway turn
+
+Use `govern_gateway_turn` for trusted, locally installed plugins that need to hold and validate only certain gateway replies. The selector receives finalized `source` and `session_key`, plus `message_id`, `text`, `media_types`, and the host's monotonic `received_at` (or `None` if unknown). Return `None` for ordinary turns. A single `GovernedTurn` holds draft and commentary output, authorizes only the named host tools, and requires the validator to return literal `True` before delivering the final text. Multiple policies, a selector error, or a validator error do not release a candidate reply.
+
+```python
+from agent.governed_turn import GovernedTurn
+
+def select(text, received_at):
+    if not text.startswith("exact-answer: "):
+        return None
+    return GovernedTurn.from_arrival(
+        received_at=received_at,
+        timeout=10,
+        validate=lambda reply: reply in {"YES", "NO"},
+    )
+
+def register(ctx):
+    ctx.register_hook("govern_gateway_turn", select)
+```
+
+Keep selectors fast and validators free of side effects. The elapsed time since receipt counts against the deadline. The default tool allowlist is empty. Any explicitly allowed tool must limit its own I/O and effects: bounding the caller's wait cannot forcibly stop arbitrary synchronous plugin code. This is a gateway chat hook, not a sandbox for plugins or external agents. Runtimes that cannot enforce the policy refuse governed execution rather than substitute a different model. A delivery with uncertain remote acceptance is not replayed.
+
 ### Hook reference
 
 Each hook is documented in full on the **[Event Hooks reference](../../user-guide/features/hooks.md#plugin-hooks)** — callback signatures, parameter tables, exactly when each fires, and examples. Here's the summary:

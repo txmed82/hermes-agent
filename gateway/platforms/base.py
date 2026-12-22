@@ -4180,6 +4180,37 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
             await self.gateway_runner._clear_durable_active_turn(event)
         getattr(event, "_gateway_marker_released", asyncio.Event()).set()
 
+    async def _send_governed_reply(self, event: MessageEvent, response, metadata, record_delivery) -> None:
+        """Send only the validated text. No media, synthesis, or undeliverable-body replay."""
+        from agent.deadline import run_bounded_async
+        from agent.governed_turn import TIMEOUT_REPLY, unexpired_reply
+
+        # No replay is owed for this mode, even if remote acceptance is unknown.
+        await self._release_turn_marker(event)
+        live = self._final_delivery_adapter(event.source)
+        remaining = None if response.deadline is None else response.deadline - time.monotonic()
+        if remaining is not None and remaining <= 0:
+            remaining, response = None, TIMEOUT_REPLY
+        result = SendResult(success=False, error="Unconfirmed governed delivery")
+
+        async def send():
+            # The bounded task may start later than this caller computed remaining time.
+            return await live.send(chat_id=event.source.chat_id, content=str(unexpired_reply(response)),
+                                   reply_to=_reply_anchor_for_event(event), metadata=metadata)
+
+        try:
+            # Do not ledger the body: retry after a failed or uncertain send cannot honor its cutoff.
+            bounded = await run_bounded_async(send(), remaining if remaining is not None else 5.0,
+                                              label="governed final delivery")
+            if not bounded.timed_out:
+                result = bounded.value
+        except Exception:
+            # Remote acceptance is unknown. Do not retry or trigger an error-notice send.
+            logger.warning("Governed final send did not confirm delivery", exc_info=True)
+        finally:
+            stop_reply_clock(live, event.source.chat_id, result)
+            record_delivery(result)
+
     async def _send_final_text(
         self, event: MessageEvent, session_key: str, text_content: str, metadata: dict[str, Any],
         is_ephemeral_response: bool, ephemeral_ttl: int, record_delivery: Callable) -> None:
@@ -4344,6 +4375,8 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         try:
             await self._run_processing_hook("on_processing_start", event)
             event._turn_marker_handoff = self.gateway_runner is not None  # it can release the marker
+            from agent.governed_turn import GovernedReply
+
             response = await self._message_handler(event)
             generation = getattr(interrupt_event, "_hermes_run_generation", None)
             # A muted diagnostic wake ran for the session; its reply is not presented. The
@@ -4361,6 +4394,10 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
                 response = None
             if not response:
                 logger.debug("[%s] Handler returned empty/None response for %s", self.name, event.source.chat_id)
+            elif isinstance(response, GovernedReply):
+                self.pause_typing_for_chat(event.source.chat_id)
+                await self._send_governed_reply(event, response, _mark_notify_metadata(_thread_metadata),
+                                                _record_delivery)
             else:
                 extracted = await self._extract_response_content(
                     response, event, session_key, is_ephemeral_response=is_ephemeral_response)

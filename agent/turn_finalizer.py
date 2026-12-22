@@ -555,8 +555,15 @@ def apply_llm_output_transform(
         # First hook to return a string wins; None/empty leaves the text unchanged.
         rewrite = next((r for r in _invoke_hook_safely("transform_llm_output", logger, **payload)
                         if isinstance(r, str) and r), None)
-    if rewrite:
+    from agent.governed_turn import current_governed_turn
+    governed = current_governed_turn()
+    if governed is not None:
+        from agent.memory_context import fence_recalled_context
+        rewrite = governed.check_reply(fence_recalled_context(_sanitize_surrogates(rewrite or final_response)))
+    if rewrite and (governed is None or rewrite != final_response):
         pre_transform, final_response, transformed = final_response, rewrite, True
+    elif governed is not None:
+        final_response = rewrite  # preserve the typed verdict even when text is unchanged
     agent._llm_output_transform = (turn_id, transformed, pre_transform)
     return final_response, transformed, pre_transform
 
@@ -588,7 +595,10 @@ def settle_held_final(agent, result: Any) -> None:
         return
     text, turn_id = result.get("final_response"), getattr(agent, "_current_turn_id", "") or ""
     recorded = getattr(agent, "_llm_output_transform", None)
-    if not isinstance(text, str) or not text or (isinstance(recorded, tuple) and recorded[:1] == (turn_id,)):
+    from agent.governed_turn import GovernedReply
+    if isinstance(text, GovernedReply) or not isinstance(text, str) or not text or (
+        isinstance(recorded, tuple) and recorded[:1] == (turn_id,)
+    ):
         return
     final, transformed, _ = apply_llm_output_transform(agent, text, turn_id=turn_id)
     if result.get("error") == text:  # keep the mirror an error card reads
@@ -776,9 +786,11 @@ def finalize_turn(
     _log_turn_exit(agent, messages, final_response, api_call_count, _turn_exit_reason, interrupted, logger)
 
     # Response transforms apply only to real, uninterrupted responses.
-    if final_response and not interrupted:
+    from agent.governed_turn import current_governed_turn
+    governed = current_governed_turn()
+    if final_response and not interrupted and governed is None:
         final_response = _append_file_mutation_footer(agent, final_response, logger)
-    if not interrupted:
+    if not interrupted and governed is None:
         final_response = _explain_abnormal_exit(
             agent, final_response, _turn_exit_reason, preserved_verification_fallback, logger,
         )

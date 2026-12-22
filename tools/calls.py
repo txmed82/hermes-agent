@@ -20,6 +20,7 @@ from tools.context import CallIds
 from tools.registry import registry, tool_error
 from tools.results import _sanitize_tool_error
 from tools.todo_tool import TODO_LEGACY_ALIASES, TODO_SCHEMA
+from tools.tool_search_catalog import BRIDGE_TOOL_NAMES
 from tools.toolsets import _select_tool_names
 
 logger = logging.getLogger(__name__)
@@ -316,7 +317,8 @@ def handle_function_call(
     function_name = _LEGACY_TOOL_ALIASES.get(function_name, function_name)
     ids = CallIds(task_id, session_id, tool_call_id, turn_id, api_request_id, conversation_id)
     start = time.monotonic()
-    if refusal := tool_context.hosted_tool_refusal(function_name):
+    from agent.governed_turn import governed_tool_refusal, run_governed_tool
+    if refusal := (governed_tool_refusal(function_name) or tool_context.hosted_tool_refusal(function_name)):
         # Callers outside the agent loop (execute_code RPC, the session kernel, the MCP bridge,
         # connector batches) meet the same allowlist before bridges, connectors or the registry.
         return tool_error(refusal)
@@ -330,18 +332,26 @@ def handle_function_call(
     # Tool Search bridge: tool_search / tool_describe are catalog reads handled
     # inline; tool_call is unwrapped so every downstream hook (pre/post, edit
     # approval, guardrails) sees the real tool name, never the bridge.
-    bridged = _dispatch_bridge_tool(function_name, function_args, enabled_toolsets, disabled_toolsets, ids)
+    if function_name in BRIDGE_TOOL_NAMES:
+        bridged = run_governed_tool(function_name, lambda: _dispatch_bridge_tool(
+            function_name, function_args, enabled_toolsets, disabled_toolsets, ids))
+        if isinstance(bridged, str):
+            duration_ms = _elapsed_ms(start)
+            _emit(bridged, duration_ms=duration_ms)
+            return _apply_transform_tool_result_hook(function_name, function_args, bridged, duration_ms, ids)
+    else:
+        bridged = _dispatch_bridge_tool(function_name, function_args, enabled_toolsets, disabled_toolsets, ids)
     if bridged is not None:
         result, underlying = bridged
         if underlying is None:
             return _emit(result, duration_ms=_elapsed_ms(start))
         from tools.connectors import CONNECTOR_BATCH_SENTINEL, dispatch_connector_batch
         if underlying[0] == CONNECTOR_BATCH_SENTINEL:
-            return _emit(dispatch_connector_batch(
+            return _emit(run_governed_tool(function_name, lambda: dispatch_connector_batch(
                 underlying[1]["calls"], ids, user_task=user_task,
                 enabled_tools=enabled_tools, middleware_trace=trace,
                 enabled_toolsets=enabled_toolsets, disabled_toolsets=disabled_toolsets,
-            ), duration_ms=_elapsed_ms(start))
+            )), duration_ms=_elapsed_ms(start))
         # The caller's skip_* flags describe the WRAPPER call it already policed, never the
         # underlying tool: forwarding them left the real tool with no pre_tool_call hook,
         # no request middleware and no execution middleware at all. Same rule as the
@@ -386,8 +396,9 @@ def handle_function_call(
         start = time.monotonic()
         if function_name == "execute_code" and enabled_tools is not None:
             enabled_tools = _execute_code_tool_names(enabled_tools, enabled_toolsets, disabled_toolsets)
-        result = _execute_tool(function_name, function_args, original_args, ids, user_task=user_task,
-                               enabled_tools=enabled_tools, skip_tool_execution_middleware=skip_tool_execution_middleware)
+        result = run_governed_tool(function_name, lambda: _execute_tool(
+            function_name, function_args, original_args, ids, user_task=user_task,
+            enabled_tools=enabled_tools, skip_tool_execution_middleware=skip_tool_execution_middleware))
         duration_ms = _elapsed_ms(start)
         _emit(result, duration_ms=duration_ms)
         return _apply_transform_tool_result_hook(function_name, function_args, result, duration_ms, ids)

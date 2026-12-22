@@ -12,6 +12,7 @@ from dataclasses import asdict, dataclass, field
 from functools import partial
 import sqlite3
 import threading
+import time
 from types import SimpleNamespace
 import uuid
 
@@ -747,17 +748,18 @@ class SessionAuthority:
 
         ``replaces``, ``supersedes``, ``api_target`` and ``hosted`` are the admission's typed write
         checks (``AdmissionRepository.admit``)."""
+        received_at = time.monotonic()
         self.authorize(actor, request.ref, 'session:submit')
         async with self.sessions[request.ref.session_id].mutation_lock:
             # Deletion can retire this session while the caller waits on its writer.
             self.authorize(actor, request.ref, 'session:submit')
             from gateway.session_ingress_media import capture_lease
             with capture_lease():  # captured bytes are held from capture until commit or refusal
-                return await self._submit(actor, request, queue_only=queue_while_restarting is True,
+                return await self._submit(actor, request, received_at=received_at, queue_only=queue_while_restarting is True,
                                           _kanban_card=_kanban_card, replaces=replaces, supersedes=supersedes,
                                           api_target=api_target, hosted=hosted)
 
-    async def _submit(self, actor, request, *, queue_only=False, _kanban_card=None, replaces=None, supersedes=None,
+    async def _submit(self, actor, request, *, received_at, queue_only=False, _kanban_card=None, replaces=None, supersedes=None,
                       api_target=None, hosted=None):
         self._require_admission_open(queue_only=queue_only)
         if (request.intent != 'queue' or not {'text'} <= set(request.payload) <= {
@@ -795,6 +797,12 @@ class SessionAuthority:
                 'principal_id': actor.subject}
         def admit():
             try:
+                from gateway.session_envelope import _encode_arrival
+                prior = admitted()
+                if prior is None:
+                    payload['ingress_arrival_v1'] = _encode_arrival(received_at)
+                elif isinstance(prior.get('payload'), dict) and 'ingress_arrival_v1' in prior['payload']:
+                    payload['ingress_arrival_v1'] = prior['payload']['ingress_arrival_v1']
                 row, _created = store.admissions.admit(
                     epoch=self.epoch, principal_id=actor.subject, session_id=request.ref.session_id,
                     request_id=request.request_id, payload=payload, intent=request.intent,

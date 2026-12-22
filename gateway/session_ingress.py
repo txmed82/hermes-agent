@@ -321,8 +321,11 @@ async def execute_admission(authority, ref, row):
         event = restore_native(row['payload'], authority.runner)
     else:
         from gateway.session_ingress_media import restore_attachments
+        from gateway.session_envelope import _decode_arrival
         event = MessageEvent(text=row['payload']['text'], source=live.source,
-                             message_id=row['admission_id'], **restore_attachments(row['payload']))
+                             message_id=row['admission_id'],
+                             _received_monotonic=_decode_arrival(row['payload'].get('ingress_arrival_v1')),
+                             **restore_attachments(row['payload']))
         if 'local_automation_v1' in row['payload']:
             from gateway.session_automation import restore_local_automation
             event = restore_local_automation(authority, ref, row)
@@ -375,7 +378,14 @@ async def execute_admission(authority, ref, row):
                 event.allow_gateway_control = False
                 event.internal = True  # trust comes from the private binding and preclaim, never client JSON
             response = await authority.runner._handle_message(event)
+            from agent.governed_turn import GovernedReply, unexpired_reply
+
             result = captured.get('terminal_result', captured.get('result'))
+            if isinstance(response, GovernedReply):
+                response = unexpired_reply(response)
+                failed = response.deadline is None
+                result = {'final_response': str(response) if failed else '', 'messages': [],
+                          'failed': failed, 'completed': not failed}
             if result is None:
                 # No TurnRunner result means the handler answered without executing the turn.
                 # A turn that never ran because it failed (agent initialization raised, history
@@ -514,9 +524,14 @@ async def deliver_response(adapter, event, session_key, response):
     text, ttl = adapter._unwrap_ephemeral(response)
     if not text:
         return True
-    extracted = await adapter._extract_response_content(text, event, session_key, is_ephemeral_response=ttl > 0)
+    from agent.governed_turn import GovernedReply
+
     metadata = _mark_notify_metadata(_thread_metadata_for_event(event))
     results = []
+    if isinstance(text, GovernedReply):
+        await adapter._send_governed_reply(event, text, metadata, results.append)
+        return any(getattr(result, 'success', False) for result in results)
+    extracted = await adapter._extract_response_content(text, event, session_key, is_ephemeral_response=ttl > 0)
     if extracted.text_content:
         await adapter._send_final_text(event, session_key, extracted.text_content,
                                        metadata, ttl > 0, ttl, results.append)

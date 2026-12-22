@@ -202,6 +202,7 @@ def ingress_fingerprint(payload, raw=None):
     re-captures them under a fresh staging name (``reconcile_native_retry``)."""
     envelope = {**payload['native_text_v1']}
     envelope.pop('ingress_sha256', None)
+    envelope.pop('received_at', None)  # host timing does not identify a delivery retry
     if 'media' in envelope:
         envelope['media'] = [[media['sha256'], media['size']] for media in envelope['media']]
     received = {**payload, 'native_text_v1': envelope}
@@ -224,8 +225,12 @@ def _committed_arrival_context(payload, retained):
     committed = retained['native_text_v1'].get('event', {})
     event.update({key: committed[key] for key in _ARRIVAL_EVENT_FIELDS if key in committed})
     envelope = {**envelope, 'event': event}
+    prior_envelope = retained['native_text_v1']
+    envelope.pop('received_at', None)
+    if 'received_at' in prior_envelope:
+        envelope['received_at'] = prior_envelope['received_at']
     source = envelope.get('source', {})
-    prior = retained['native_text_v1'].get('source', {})
+    prior = prior_envelope.get('source', {})
     # Slack resolves this label from users.info on each fresh process. It is not sender
     # identity. Never replace IDs or other source fields, nor a relay's sealed source.
     if (source.get('platform') == prior.get('platform') == 'slack'

@@ -42,7 +42,7 @@ class _HeaderModel(Model):
 
 
 @contextmanager
-def _gateway(tmp_path, named=False, plugin_task=None, extra_auxiliary=None):
+def _gateway(tmp_path, named=False, plugin_task=None, extra_auxiliary=None, plugin_code=None):
     """A real gateway on a loopback model whose ``BLOCK_STARTED`` requests wait for ``release``;
     ``named`` serves the model as a named custom provider that requires its ``extra_headers``;
     ``plugin_task`` installs a plugin registering that auxiliary task, pinned to ``plugin-model``;
@@ -63,19 +63,20 @@ def _gateway(tmp_path, named=False, plugin_task=None, extra_auxiliary=None):
         model = {'provider': 'custom:edge', 'default': 'chat-model'}
     # The task's default ``auto`` route: the borrowed session runtime, else the profile's model.
     auxiliary = {'title_generation': {'enabled': False}}
-    if plugin_task:
+    if plugin_task or plugin_code:
         plugin = home / 'plugins' / 'probe'
         plugin.mkdir(parents=True)
         (plugin / 'plugin.yaml').write_text('name: probe\nversion: 0.1.0\ndescription: probe\n', encoding='utf-8')
         (plugin / '__init__.py').write_text(
-            f'def register(ctx):\n    ctx.register_auxiliary_task({plugin_task!r}, display_name="P", description="p")\n',
+            plugin_code or f'def register(ctx):\n    ctx.register_auxiliary_task({plugin_task!r}, display_name="P", description="p")\n',
             encoding='utf-8')
+    if plugin_task:
         auxiliary[plugin_task] = {'provider': 'custom', 'base_url': url, 'model': 'plugin-model'}
     auxiliary.update({task: {**block, 'base_url': url} for task, block in (extra_auxiliary or {}).items()})
     (home / 'config.yaml').write_text(json.dumps({
         'gateway': {'multiplex_profiles': False},
         'model': model,
-        'plugins': {'enabled': ['probe'] if plugin_task else []},
+        'plugins': {'enabled': ['probe'] if plugin_task or plugin_code else []},
         'custom_providers': [{'name': 'edge', 'base_url': url, 'api_key': 'loopback-only',
                               'extra_headers': {'X-Route-Token': 'edge-token'}}] if named else [],
         'auxiliary': auxiliary}))

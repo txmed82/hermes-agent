@@ -10,7 +10,10 @@ from dataclasses import replace
 from datetime import datetime
 import json
 import logging
+import math
 import os
+import time
+from uuid import uuid4
 
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.session import SessionSource
@@ -18,6 +21,21 @@ from gateway.session_ingress_media import capture_native_media, restore_native_m
 from persistence.core.errors import AuthorityRefusal
 
 logger = logging.getLogger(__name__)
+_ARRIVAL_CLOCK = uuid4().hex
+
+
+def _encode_arrival(received_at):
+    return None if received_at is None else [_ARRIVAL_CLOCK, received_at]
+
+
+def _decode_arrival(stamp):
+    # Only the live owner that recorded the stamp can use it; replay across owners
+    # must not reset a governed turn's budget or compare unrelated clock readings.
+    if isinstance(stamp, list) and len(stamp) == 2 and stamp[0] == _ARRIVAL_CLOCK:
+        value = stamp[1]
+        if type(value) in (int, float) and math.isfinite(value) and value <= time.monotonic():
+            return value
+    return None
 
 _EVENT_FIELDS = (
     'user_id', 'user_name', 'message_id', 'platform_update_id',
@@ -237,7 +255,8 @@ def _snapshot_native(runner, event, provenance, fresh_roles=False, encoded_sourc
     envelope = {'source': encoded_source,
                 'route': runner.session_store._generate_session_key(event.source),
                 'event': deepcopy({name: getattr(event, name) for name in _EVENT_FIELDS}),
-                'timestamp': event.timestamp.isoformat()}
+                'timestamp': event.timestamp.isoformat(),
+                'received_at': _encode_arrival(event._received_monotonic)}
     if event.source.platform.value == 'webhook':
         from gateway.platforms.webhook_delivery import route_digest, snapshot_destination
         adapter = runner._adapter_for_source(event.source)
@@ -280,6 +299,7 @@ def _snapshot_native(runner, event, provenance, fresh_roles=False, encoded_sourc
         if entry is not None:
             legacy = deepcopy(payload)
             legacy['native_text_v1'].pop('provenance')
+            legacy['native_text_v1'].pop('received_at')
             for row in authority_persistence(authority).admissions.list(session_id=entry.session_id, pending_only=False):
                 if row.request_id == event.message_id and row.payload == legacy:
                     return legacy
@@ -311,6 +331,7 @@ def restore_native(payload, runner=None):
         # automation); the turn records local time, as main's arrival-stamped event did.
         timestamp = datetime.now()
     event = MessageEvent(text=payload['text'], source=source, timestamp=timestamp,
+                        _received_monotonic=_decode_arrival(envelope.get('received_at')),
                         message_type=MessageType(envelope.get('message_type', 'text')),
                         media_urls=restore_native_media(envelope.get('media', [])),
                         **deepcopy(envelope['event']))

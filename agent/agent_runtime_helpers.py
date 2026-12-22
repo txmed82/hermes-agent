@@ -1997,6 +1997,10 @@ def invoke_tool(agent, function_name: str, function_args: dict, effective_task_i
     """Invoke a single tool (agent-level or registry-dispatched) and return the result string;
     no display logic. Used by the concurrent path; the sequential path keeps its own inline
     invocation for display."""
+    from agent.governed_turn import governed_tool_refusal, run_governed_tool
+    if refusal := governed_tool_refusal(function_name):
+        from tools.registry import tool_error
+        return tool_error(refusal)
     from agent.inline_tool_executors import (
         InlineToolContext, apply_transform_tool_result, emit_terminal_post_tool_call,
         resolve_invoke_tool_executor, tool_hook_ids
@@ -2035,7 +2039,7 @@ def invoke_tool(agent, function_name: str, function_args: dict, effective_task_i
         )
 
         def _execute(next_args: dict) -> Any:
-            result = inline_executor(agent, next_args, inline_ctx)
+            result = run_governed_tool(function_name, lambda: inline_executor(agent, next_args, inline_ctx))
             call_args = next_args if isinstance(next_args, dict) else function_args
             duration_ms = int((time.monotonic() - tool_start_time) * 1000)
             emit_terminal_post_tool_call(

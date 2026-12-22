@@ -143,7 +143,9 @@ VALID_HOOKS: set[str] = {
     # pre_gateway_dispatch: once per incoming MessageEvent, after the internal-event guard, BEFORE
     # auth/pairing and dispatch. Kwargs: event, gateway, session_store. Return {"action": "skip",
     # "reason"} -> drop; {"action": "rewrite", "text"} -> replace event.text; "allow"/None -> normal.
-    "pre_gateway_dispatch", "post_gateway_admission",  # post_*: fail-open consume, gateway/run_inbound_consumer.py
+    "pre_gateway_dispatch", "post_gateway_admission",  # post_*: fail-open consume
+    # Govern an admitted chat turn; None abstains, GovernedTurn binds, failure refuses.
+    "govern_gateway_turn",
     # agent_loop_stopped: an agent turn was interrupted mid-run (/stop, or the running-agent
     # fast-path of /new; see gateway/run.py::_interrupt_and_clear_session). Kwargs: session_key,
     # platform, reason, invalidation_reason. Return values are ignored.
@@ -1170,6 +1172,11 @@ def has_middleware(kind: str) -> bool:
     if callable(method):
         return bool(method(kind))
     return bool(getattr(manager, "_middleware", {}).get(kind))
+
+
+def select_governed_turn(**payload: Any):
+    """Select a policy from the active profile after lazy plugin discovery."""
+    return _delivery_manager().select_governed_turn(**payload)
 
 
 def has_hook(hook_name: str) -> bool:

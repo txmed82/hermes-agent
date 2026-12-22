@@ -160,6 +160,7 @@ class MessageEvent:
     # judges a message by when it arrived, not when a text batch flushed it (``gateway.chat_mute``).
     # Init fields (keyword-only) so a ``dataclasses.replace`` copy (plugin rewrite, envelope) keeps it.
     _received_at: float = field(default_factory=time.time, kw_only=True, repr=False, compare=False)
+    _received_monotonic: float | None = field(default_factory=time.monotonic, kw_only=True, repr=False, compare=False)
     # A turn the gateway already accepted (queued, or produced by a slash command): ``/mute`` never
     # re-judges it on replay, so a ``/queue`` sent while muted still runs.
     _mute_exempt: bool = field(default=False, kw_only=True, repr=False, compare=False)

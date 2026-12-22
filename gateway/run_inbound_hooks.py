@@ -111,12 +111,12 @@ class GatewayInboundHooksMixin:
 
     async def _hm_before_turn(
         self, event: MessageEvent, source: SessionSource, session_key: str, is_internal: bool,
-        run_generation: int,
+        run_generation: int, *, allow_consume: bool = True,
     ) -> tuple[bool, Optional[str]]:
         """The claimed slot's last gates before the turn starts: the post-admission consume (once
         per external message), then the in-flight compression hold. ``(True, reply)`` ends the
         message with ``reply``; ``(False, None)`` starts the turn."""
-        if not is_internal:
+        if not is_internal and allow_consume:
             consumed, reply = await self._hm_post_admission_consume(event, source, session_key)
             if consumed:
                 return True, reply

@@ -65,6 +65,13 @@ def prepare_result(row, response, outcome, result=None):
     if result is None:
         result = {'result': {'final_response': response or '', 'messages': []}, 'usage': {}}
     value = result['result']
+    from agent.governed_turn import GovernedReply
+
+    if isinstance(response, GovernedReply) and response.deadline is not None:
+        # Only the live completion has a delivery permit. Never store its body in the
+        # execution result, where replay, receipts or a restart would expose it unguarded.
+        result = {**result, 'result': {**value, 'final_response': ''}}
+        value = result['result']
     if value.get('interrupted'):
         outcome = 'interrupted'
     elif value.get('failed') or value.get('error'):
@@ -91,7 +98,12 @@ def finish_result(store, *, epoch, row, response, outcome, result=None, prepared
     current = store.admissions.settled_result(admission_id=row['admission_id'], epoch=epoch,
                                               generation=row['generation'])
     if current.result is not None:
-        return admission_row(current.record), current.result['result'].get('final_response') or ''
+        from agent.governed_turn import GovernedReply
+
+        # An ambiguous commit may already have succeeded. For a governed turn the on-disk copy
+        # is neither the byte-exact text validated by the host nor a live delivery permit.
+        live_reply = response if isinstance(response, GovernedReply) else current.result['result'].get('final_response') or ''
+        return admission_row(current.record), live_reply
     outcome, stored = prepared or prepare_result(row, response, outcome, result)
     # A turn the owner's restart/stop interrupted: its reason commits as a Hermes transcript notice
     # in this same write, so a viewer that reconnects after the restart reads why (#134889 GW-21);

@@ -314,7 +314,8 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         # A loaded ``hold_stream`` transform rewrites this session's reply before the user may see it:
         # no drafts, edits, native stream or commentary bubbles; the rewrite goes out as one plain
         # final while the typing indicator runs (the agent also withholds every delta).
-        held = stream_held()
+        from agent.governed_turn import current_governed_turn
+        held = stream_held() or current_governed_turn() is not None
         # show_reasoning keeps the 💭 block ABOVE the answer by sending them as one message: suppress
         # the final answer's live deltas so the normal combined send fires (reasoning prepended) rather
         # than streaming the answer and trailing the reasoning after it. Interim tool-progress
@@ -607,8 +608,13 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         # Thinking between tool calls is independent of tool_progress mode (Mattermost opts in
         # per platform so global scratch-text doesn't leak into threads).
         agent.thinking_progress = ctx._thinking_enabled
-        if ctx.mute_notification_reply:
-            # Controls and operational event/step callbacks remain wired. These
+        from agent.governed_turn import current_governed_turn
+        if current_governed_turn() is not None:
+            agent.status_callback = agent.notice_callback = agent.notice_clear_callback = None
+            agent.reasoning_callback = agent.background_review_callback = agent.clarify_callback = None
+            agent.event_callback = None
+        if ctx.mute_notification_reply or current_governed_turn() is not None:
+            # Controls and operational event/step callbacks remain wired for muted turns. These
             # presentation callbacks are rebound on every next turn.
             agent.tool_progress_callback = None
             agent.tool_start_callback = None
