@@ -1409,7 +1409,8 @@ def _maybe_auto_subscribe(conn: Any, task_id: str) -> bool:
                 task = kb.get_task(conn, task_id)
                 if (task and task.session_id == sid and task.created_by == target['notifier_profile']
                         and not task.tenant and not target['thread_id'] and not target['user_id']
-                        and not target['user_id_alt'] and not target['delivery_metadata'] and _desktop_owner(sid)):
+                        and not target['user_id_alt'] and target['chat_type'] in (None, 'dm')
+                        and not (set(target['delivery_metadata'] or {}) - {'chat_type'}) and _desktop_owner(sid)):
                     target.update(delivery_mode='wake', delivery_metadata={'desktop_creator': task_id})
         _kbn.add_notify_sub(conn, task_id=task_id, if_absent=True, **target)
         return True

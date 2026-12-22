@@ -254,7 +254,8 @@ async def test_secondary_home_automatic_drain_and_no_platform_ping(tmp_path, mon
             actor = SessionActor(host_owner_subject(), str(home), frozenset({'session:create'}), 'socket')
             ref = create_local_session(owner, actor, dict(request_id='secondary', source='gui', model='fixture', toolsets=[]))
             target = owner.physical_target(ref)
-            tokens = set_session_vars(session_key=target, session_id=target, profile='secondary', source='desktop')
+            tokens = set_session_vars(session_key=target, session_id=target, profile='secondary', source='desktop',
+                                      chat_type='dm')
             try:
                 result = json.loads(kanban_tools._handle_create({'title': 'fixture', 'assignee': 'peer'}))
                 assert result['ok'] and result['subscribed'], result
@@ -310,3 +311,12 @@ async def test_revocation_while_waiting_does_not_start_a_turn(tmp_path, monkeypa
         assert settled and settled['outcome'] == 'cancelled'
     finally:
         close_stores_under(tmp_path)
+
+
+def test_handoff_request_identity_preserves_delimiters():
+    from gateway.desktop_kanban import Handoff, _request_target
+    item = Handoff('board:segment', 'card:segment', 'default', 'creator', 0,
+                   kb.Event(1, 'card:segment', 'completed', {}, 1, 2))
+    assert _request_target(item.identity) == (item.board, item.task)
+    assert item.identity != replace(item, board='board', task='segment:card:segment').identity
+    assert _request_target('desktop-kanban:broken') is None

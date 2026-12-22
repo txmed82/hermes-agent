@@ -5,6 +5,7 @@ a crash after admission replays the same request at the same authority.
 """
 import asyncio
 from dataclasses import dataclass
+import json
 import logging
 
 from gateway.kanban_watchers_notifier import TERMINAL_KINDS, diagnostic_event
@@ -34,12 +35,24 @@ class Handoff:
     def identity(self):
         # Duplicated completion records for one run are one result.
         key = self.event.run_id or f'e{self.event.id}'
-        return f'desktop-kanban:{self.board}:{self.task}:{self.event.kind}:{key}'
+        return 'desktop-kanban:' + json.dumps([self.board, self.task, self.event.kind, key], separators=(',', ':'))
+
+
+def _request_target(identity):
+    try:
+        parts = json.loads(identity.removeprefix('desktop-kanban:'))
+    except ValueError:
+        return None
+    if (isinstance(parts, list) and len(parts) == 4
+            and all(isinstance(x, str) and x for x in parts[:2])):
+        return parts[0], parts[1]
+    return None
 
 
 def _current(conn, board, sub, *, unseen):
     if (not notify.desktop_creator_sub(sub) or sub['delivery_mode'] != 'wake' or sub['thread_id']
-            or sub.get('user_id') or sub.get('user_id_alt') or sub['delivery_metadata'].get('scope_id')
+            or sub.get('user_id') or sub.get('user_id_alt')
+            or set(sub['delivery_metadata']) - {'desktop_creator', 'chat_type'}
             or sub['chat_type'] != 'dm' or not sub['notifier_profile']):
         return None
     tid, profile, target = sub['task_id'], sub['notifier_profile'], sub['chat_id']
@@ -104,10 +117,10 @@ def _closing(authority, sid):
 
 def preclaim(authority, ref, row):
     """A queued handoff can outlive a reopen, unsubscribe, archive or explicit close."""
-    parts = row['request_id'].split(':')
-    if len(parts) != 5:
+    destination = _request_target(row['request_id'])
+    if not destination:
         return 'stale'
-    _, board, tid, _, _ = parts
+    board, tid = destination
     target = row['payload']['local_automation_v1']['target']
     profile = served_profile_name(authority.profile_id)
     if (not _eligible(authority, target) or _closing(authority, ref.session_id)
