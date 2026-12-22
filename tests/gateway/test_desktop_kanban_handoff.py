@@ -320,3 +320,26 @@ def test_handoff_request_identity_preserves_delimiters():
     assert _request_target(item.identity) == (item.board, item.task)
     assert item.identity != replace(item, board='board', task='segment:card:segment').identity
     assert _request_target('desktop-kanban:broken') is None
+
+
+@pytest.mark.asyncio
+async def test_status_bookkeeping_cannot_hide_a_completion_before_or_after_admission(tmp_path, monkeypatch):
+    runner, authority, ref, _, tid = await _desktop(tmp_path, monkeypatch)
+    try:
+        _complete(tid)
+        with kbc.connect_closing() as conn, kb.write_txn(conn):
+            kb._append_event(conn, tid, 'status', {'status': 'done'})
+        await _tick(runner, monkeypatch)
+        assert len(_admissions(authority, ref)) == 1
+        with kbc.connect_closing() as conn, kb.write_txn(conn):
+            kb._append_event(conn, tid, 'status', {'status': 'done'})
+        seen = []
+
+        async def handle(event):
+            seen.append(event.text)
+
+        runner._handle_message = handle
+        await authority._drain(ref)
+        assert len(seen) == 1 and 'fixture result' in seen[0]
+    finally:
+        close_stores_under(tmp_path)

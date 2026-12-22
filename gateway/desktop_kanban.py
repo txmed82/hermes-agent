@@ -8,7 +8,7 @@ from dataclasses import dataclass
 import json
 import logging
 
-from gateway.kanban_watchers_notifier import TERMINAL_KINDS, diagnostic_event
+from gateway.kanban_watchers_notifier import diagnostic_event
 from gateway.platforms.event import MessageEvent
 from gateway.owner_identity import host_owner_subject, same_owner
 from gateway.session_authorities import active_authority, async_owner_scope, local_bots, served_profile_name
@@ -57,10 +57,12 @@ def _current(conn, board, sub, *, unseen):
         return None
     tid, profile, target = sub['task_id'], sub['notifier_profile'], sub['chat_id']
     cursor = sub['last_event_id'] or 0
-    kinds = ','.join('?' for _ in TERMINAL_KINDS)
+    # A same-state bookkeeping event must not eclipse the actionable result.
+    # The current task, latest run and escalation check below fence real transitions.
+    kinds = ','.join('?' for _ in _STATES)
     row = conn.execute(f'SELECT * FROM task_events WHERE task_id=? AND id>? AND kind IN ({kinds}) '
-                       'ORDER BY id DESC LIMIT 1', (tid, cursor if unseen else 0, *TERMINAL_KINDS)).fetchone()
-    if not row or row['kind'] not in _STATES:
+                       'ORDER BY id DESC LIMIT 1', (tid, cursor if unseen else 0, *_STATES)).fetchone()
+    if not row:
         return None
     event = kb.Event.from_row(row)
     if event.kind == 'block_loop_detected':
