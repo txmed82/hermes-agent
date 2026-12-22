@@ -1187,6 +1187,14 @@ class SessionAuthority:
                 if 'local_automation_v1' in first['payload']:
                     from gateway.session_automation import check_local_automation
                     check_local_automation(self, ref, first)
+                    if first['request_id'].startswith('desktop-kanban:'):
+                        from gateway.desktop_kanban import preclaim
+                        verdict = await asyncio.to_thread(preclaim, self, ref, first)
+                        if verdict == 'busy':
+                            return 'classic_busy', first
+                        if verdict != 'current':
+                            await self._refuse_head(ref, first['admission_id'], 'admission_conflict')
+                            return False, first
                 else:
                     from gateway.session_operator import check_local_input
                     check_local_input(self, ref, first)

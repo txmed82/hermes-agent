@@ -77,6 +77,7 @@ def add_notify_sub(
     notifier_profile: Optional[str] = None,
     delivery_mode: Optional[str] = None,
     delivery_metadata: Optional[Mapping[str, Any]] = None,
+    if_absent: bool = False,
 ) -> None:
     """Register a gateway source wanting terminal-state notifications for
     ``task_id``; idempotent on (task, platform, chat, thread).
@@ -102,6 +103,8 @@ def add_notify_sub(
             "SELECT delivery_metadata FROM kanban_notify_subs " + _SUB_KEY_WHERE,
             key,
         ).fetchone()
+        if existing and if_absent:
+            return  # do not upgrade a destination added concurrently with auto-subscribe
         existing_metadata = _decode_notify_delivery_metadata(existing["delivery_metadata"]) if existing else {}
         merged_metadata = dict(existing_metadata)
         if delivery_metadata:
@@ -165,6 +168,12 @@ def _notify_profile_filter(
     if not clauses:
         return "0", []
     return "(" + ") OR (".join(clauses) + ")", params
+
+
+def desktop_creator_sub(sub: dict) -> bool:
+    # Inherited subscriptions copy metadata. A child is not its parent's creator task.
+    return (sub.get('platform') == 'tui' and sub.get('task_id') is not None
+            and (sub.get('delivery_metadata') or {}).get('desktop_creator') == sub['task_id'])
 
 
 def list_notify_subs(

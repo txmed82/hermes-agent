@@ -1363,6 +1363,19 @@ def _resolve_notify_target() -> Optional[dict[str, Any]]:
         delivery_metadata=delivery_metadata or None)
 
 
+def _desktop_owner(sid: str) -> bool:
+    """A Desktop label alone is not a receipt for local automation."""
+    from hermes_constants import get_hermes_home
+    from persistence_assembly import open_persistence_reader
+    try:
+        with open_persistence_reader(get_hermes_home()) as store:
+            lineage = store.lineage.lineage(sid)
+            receipt = store.bindings.receipt(store.bindings.lineage_owner(lineage[0] if lineage else sid))
+            return receipt.policy.get('source') == 'gui' and receipt.current_target == sid
+    except Exception:
+        return False  # legacy sidecar only
+
+
 def _maybe_auto_subscribe(conn: Any, task_id: str) -> bool:
     """Subscribe the calling session to completion/block events; True iff a row was
     written (surfaced as ``subscribed`` so an orchestrator can fall back to explicit
@@ -1385,7 +1398,20 @@ def _maybe_auto_subscribe(conn: Any, task_id: str) -> bool:
                and (sub["thread_id"] or "") == (target["thread_id"] or "")
                for sub in _kbn.list_notify_subs(conn, task_id)):
             return True
-        _kbn.add_notify_sub(conn, task_id=task_id, **target)
+        if target['platform'] == 'tui':
+            from gateway.session_context import bound_session_env
+            # Only an actual Desktop creator, not inherited process env, a manual
+            # subscription, an idempotent hit on another card or a CLI session.
+            sid = bound_session_env('HERMES_SESSION_ID')
+            if (sid and sid == target['chat_id'] and bound_session_env('HERMES_SESSION_SOURCE') == 'desktop'
+                    and bound_session_env('HERMES_SESSION_PROFILE') == target['notifier_profile']):
+                from hermes_cli import kanban_db as kb
+                task = kb.get_task(conn, task_id)
+                if (task and task.session_id == sid and task.created_by == target['notifier_profile']
+                        and not task.tenant and not target['thread_id'] and not target['user_id']
+                        and not target['user_id_alt'] and not target['delivery_metadata'] and _desktop_owner(sid)):
+                    target.update(delivery_mode='wake', delivery_metadata={'desktop_creator': task_id})
+        _kbn.add_notify_sub(conn, task_id=task_id, if_absent=True, **target)
         return True
     except Exception as _exc:
         logger.warning(
