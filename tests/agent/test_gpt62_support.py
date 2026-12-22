@@ -114,7 +114,7 @@ def test_new_contract_does_not_capture_predecessors_or_invent_variants():
     from hermes_cli.models import model_supports_ultrafast, resolve_fast_mode_overrides
 
     assert "none" in codex_supported_efforts("gpt-6-sol")
-    for model in ("gpt-6.2-astra-pro", "gpt-6.2-sol-mini", "gpt-6.2-sol-900k", "gpt-6.20-sol"):
+    for model in ("gpt-6.2-astra-pro", "gpt-6.2-sol-mini", "gpt-6.2-sol-900k"):
         assert codex_supported_efforts(model) == CODEX_LEGACY_EFFORTS
         assert not model_supports_ultrafast(model)
     for model in ("gpt-6.2-astra", "gpt-6.2-sol"):

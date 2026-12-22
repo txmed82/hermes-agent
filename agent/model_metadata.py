@@ -310,6 +310,7 @@ DEFAULT_CONTEXT_LENGTHS = {
     "gpt-6-astra": 1050000,  # also matches -pro (verified live on OpenRouter)
     "gpt-6.1-sol": 1050000, "gpt-6.1-terra": 1050000,  # Sol -pro too; both live on OpenRouter (Terra also Nous Portal, 2026-10-26)
     "gpt-6-sol": 1050000, "gpt-6-luna": 1050000,  # -pro too (OpenRouter live 2026-09-22)
+    "gpt-6": 1050000,  # every GPT-6.x release so far
     "gpt-5.6": 1050000, "gpt-5.6-luna": 1050000, "gpt-5.6-terra": 1050000, "gpt-5.6-sol": 1050000, "gpt-5.5": 1050000,
     "gpt-5.4-nano": 400000, "gpt-5.4-mini": 400000, "gpt-5.4": 1050000,
     "gpt-5.3-codex-spark": 128000, "gpt-5.1-chat": 128000, "gpt-5": 400000,
@@ -408,7 +409,8 @@ def is_grok_46_family(model: str) -> bool:
 
 # Claude models that accept ``speed: "fast"`` (https://platform.claude.com/docs/en/build-with-claude/fast-mode).
 # Exact ids, not a family prefix: Opus 4.7 answers the parameter with an error, Opus 4.6 silently
-# runs and bills at standard speed, and a future Opus is unsupported until the docs list it.
+# runs and bills at standard speed, and Opus 5.6 launched without it on the Claude API (Google Cloud
+# only, docs 2026-12-22). A later release is picked up from the models.dev registry once it is listed there.
 _ANTHROPIC_FAST_MODE_MODELS = frozenset({"claude-opus-4-8", "claude-opus-5", "claude-opus-5-5", "claude-fable-5-2", "claude-mythos-5-2"})
 
 
@@ -418,7 +420,14 @@ def is_anthropic_fast_mode_model(model: Optional[str]) -> bool:
     ``...-fast`` ids select fast inference through the model field and are not in the list."""
     name = str(model or "").strip().lower().split(":", 1)[0].rsplit("/", 1)[-1]
     name = re.sub(r"(\d)\.(\d)", r"\1-\2", name)
-    return re.sub(r"-\d{8}$", "", name) in _ANTHROPIC_FAST_MODE_MODELS
+    name = re.sub(r"-\d{8}$", "", name)
+    if name in _ANTHROPIC_FAST_MODE_MODELS:
+        return True
+    if not name.startswith("claude-"):
+        return False
+    from agent.models_dev import models_dev_anthropic_fast_mode
+
+    return models_dev_anthropic_fast_mode(name)
 
 
 _CONTEXT_LENGTH_KEYS = ("context_length", "context_window", "context_size", "max_context_length", "max_position_embeddings",
@@ -1659,6 +1668,8 @@ _CODEX_OAUTH_CONTEXT_FALLBACK: dict[str, int] = {
     "gpt-5.3-codex-spark": 128_000, "gpt-5.2-codex": 272_000, "gpt-5.4-mini": 272_000,
     "gpt-5.6-sol": 272_000, "gpt-5.6-terra": 272_000, "gpt-5.6-luna": 272_000, "gpt-daybreak-blue-latest": 272_000,
     "gpt-5.5": 272_000, "gpt-5.4": 272_000, "gpt-5.2": 272_000, "gpt-5": 272_000,
+    # A release this table predates: the smallest window Codex enforces on any GPT-6, never the direct API's 1.05M.
+    "gpt-6": 272_000,
 }
 # Codex OAuth advertises 272K for these families but ACCEPTS ~900K+ (verified live; gpt-5.5 and
 # gpt-5.4-mini genuinely reject >272K). 900K keeps ≥11K margin. OPT-IN ONLY via explicit ``-900k``

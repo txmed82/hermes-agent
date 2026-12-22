@@ -90,9 +90,9 @@ def _lowest_effort(agent: Any) -> Optional[str]:
             "is_xai_responses": route.is_xai_responses, "reasoning_config": {"enabled": True, "effort": "none"}})
         return None if effort in (None, "none") else effort
     if agent.api_mode == "anthropic_messages":
-        from agent.anthropic_adapter import _MANDATORY_THINKING_CLAUDE_SUBSTRINGS, _model_matches
+        from agent.anthropic_thinking_policy import thinking_is_mandatory
         # Mandatory-thinking Claude omits the disable and thinks at its default effort.
-        return REASONING_FLOOR_EFFORT if _model_matches(agent.model, _MANDATORY_THINKING_CLAUDE_SUBSTRINGS) else None
+        return REASONING_FLOOR_EFFORT if thinking_is_mandatory(agent.model) else None
     return None
 
 

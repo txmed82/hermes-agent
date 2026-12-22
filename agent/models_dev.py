@@ -665,6 +665,30 @@ def lookup_models_dev_context(provider: str, model: str, *, allow_network: bool 
     return catalog_ctx if catalog_ctx is not None else _default_override_context(provider)
 
 
+def lookup_models_dev_max_output(provider: str, model: str) -> Optional[int]:
+    """Published max output tokens from the memory/disk registry copy, or None. Never makes a request."""
+    models = _get_provider_models(provider)
+    return _extract_limit(_find_model_entry(models, model, provider=provider), "output") if models else None
+
+
+def models_dev_effort_levels(provider: str, model: str) -> tuple[str, ...]:
+    """Reasoning-effort levels the memory/disk registry copy lists for a model; () when none. Never makes a request."""
+    models = _get_provider_models(provider)
+    entry = _dict_or_empty(_find_model_entry(models, model, provider=provider)) if models else {}
+    options = entry.get("reasoning_options")
+    return tuple(
+        str(level) for option in (options if isinstance(options, list) else [])
+        if isinstance(option, dict) and option.get("type") == "effort" for level in option.get("values") or ())
+
+
+def models_dev_anthropic_fast_mode(model: str) -> bool:
+    """Whether the registry lists ``speed: "fast"`` for a Claude model on Anthropic's own API. Never makes a request."""
+    models = _get_provider_models("anthropic")
+    entry = _dict_or_empty(_find_model_entry(models, model)) if models else {}
+    fast = _dict_or_empty(_dict_or_empty(_dict_or_empty(entry.get("experimental")).get("modes")).get("fast"))
+    return _dict_or_empty(_dict_or_empty(fast.get("provider")).get("body")).get("speed") == "fast"
+
+
 # Per-model overrides (config.yaml → model_overrides). Canonical schema (the ONLY key space consumers
 # accept): context_window, supports_tools, supports_vision, supports_reasoning,
 # model_family. ``<provider>.<model_id>`` is an explicit partial patch that always wins over the

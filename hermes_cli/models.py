@@ -52,6 +52,7 @@ from hermes_cli.models_catalog_static import (
     _SILENT_DEFAULT_PROVIDERS,
     _xai_finalize_catalog,
     static_catalog_providers)
+from hermes_cli.models_new_releases import with_new_releases
 from hermes_cli.models_reasoning_caps import (
     _OPENROUTER_CATALOG_URL,
     _seed_reasoning_caps)
@@ -1350,7 +1351,7 @@ def _codex_catalog(normalized: str, force_refresh: bool) -> list[str]:
             access_token = None
     except Exception:
         access_token = None
-    return get_codex_model_ids(access_token=access_token, base_url=base_url or None)
+    return with_new_releases(normalized, get_codex_model_ids(access_token=access_token, base_url=base_url or None))
 
 
 def _nous_catalog(normalized: str, force_refresh: bool) -> Optional[list[str]]:
@@ -1416,10 +1417,11 @@ def _anthropic_catalog(normalized: str, force_refresh: bool) -> list[str]:
     if not live:
         # A placeholder for the outage, not this account/proxy's catalog: the disk cache must
         # never pin it over a same-credentials live row (#107391).
-        return CuratedFallbackModels(curated)
+        fallback = CuratedFallbackModels(curated)
+        return fallback if route["base_url"] else with_new_releases("anthropic", fallback)
     # The live /v1/models dump lags newly-routed curated aliases (reachable before enumerated):
     # curated first, then live-only extras, so a fresh curated model never disappears.
-    return live if route["base_url"] else _merge_unique(curated, live)
+    return live if route["base_url"] else with_new_releases("anthropic", _merge_unique(curated, live))
 
 
 def _openai_catalog(normalized: str, force_refresh: bool) -> Optional[list[str]]:
@@ -1575,7 +1577,7 @@ def _profile_live_catalog(normalized: str) -> Optional[list[str]]:
         # `hermes model` offer one list: live ids plus any pinned id the probe omitted.
         return merge_profile_catalog(normalized, profile, list(live) if live else None)
     if not (profile.auth_type == "api_key" and profile.base_url):
-        return list(profile.fallback_models) or None
+        return with_new_releases(normalized, list(profile.fallback_models)) or None
     api_key, base_url = _api_key_credentials(normalized)
     return probe_profile_catalog(normalized, profile, api_key, base_url or profile.base_url or None)
 
@@ -1847,21 +1849,33 @@ def _provider_models_cache_path() -> Path:
 _AUTH_IDENTITY_KEYS = ("id", "label", "source", "auth_type", "base_url", "account_id", "email", "sub")
 
 
-def _auth_store_identity(path, provider: str) -> str:
-    """Token- and status-free identity of *provider*'s credentials in auth.json (see caller)."""
+def _auth_store_identity(path, provider: str, root_store: Optional[dict] = None) -> str:
+    """Token- and status-free identity of *provider*'s credentials in auth.json (see caller).
+
+    *root_store* is the global-root store a named profile falls back to, per provider, for a login it
+    does not hold itself. Profiles share one catalog cache file, so the same login must hash the same
+    from every profile: otherwise each one's picker discards the row another just fetched."""
+    root_store = root_store or {}
     try:
         data = json.loads(Path(path).read_text(encoding="utf-8"))
     except FileNotFoundError:
-        return "missing"
+        if not root_store:
+            return "missing"
+        data = {}
     except Exception:
         return "unreadable"
     if not isinstance(data, dict):
         return "invalid"
-    pool = (data.get("credential_pool") or {}).get(provider) or []
+    pool = (data.get("credential_pool") or {}).get(provider)
+    if not (isinstance(pool, list) and pool):  # same miss test as ``read_credential_pool``
+        from hermes_cli.auth_plugin_providers import pool_is_per_profile
+        pool = [] if pool_is_per_profile(provider) else (root_store.get("credential_pool") or {}).get(provider) or []
     rows = sorted(
         json.dumps({k: e.get(k) for k in _AUTH_IDENTITY_KEYS}, sort_keys=True, default=str)
         for e in pool if isinstance(e, dict))
     state = (data.get("providers") or {}).get(provider)
+    if not isinstance(state, dict):
+        state = (root_store.get("providers") or {}).get(provider)
     # Non-secret identity fields only (tokens/expiry rotate on every refresh), so an account or
     # endpoint switch inside the provider state still invalidates the catalog.
     state_keys = (sorted(f"{k}={state.get(k)}" if k in _AUTH_IDENTITY_KEYS else k for k in state)
@@ -1954,13 +1968,14 @@ def _credential_fingerprint(provider: str) -> str:
             _mtime_part(path, path)
     else:
         try:
+            from hermes_cli.auth import _load_global_auth_store
             from hermes_constants import get_hermes_home
             # auth.json by credential IDENTITY, not file digest: it is rewritten on every token
             # refresh and every pool status/cooldown mark of ANY provider (429/402 benches, OAuth
             # refresh). A whole-file digest flapped every provider's catalog key, so non-blocking
             # pickers served the curated fallback (e.g. Antigravity lost Gemini 4) most of the day.
             # An account add/remove/switch still changes the identity and invalidates the entry.
-            parts.append(f"auth.json@{_auth_store_identity(get_hermes_home() / 'auth.json', provider)}")
+            parts.append(f"auth.json@{_auth_store_identity(get_hermes_home() / 'auth.json', provider, _load_global_auth_store())}")
             _mtime_part("credentials.json", get_hermes_home() / "credentials.json")
         except Exception:
             pass
