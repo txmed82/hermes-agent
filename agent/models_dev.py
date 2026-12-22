@@ -671,6 +671,16 @@ def lookup_models_dev_max_output(provider: str, model: str) -> Optional[int]:
     return _extract_limit(_find_model_entry(models, model, provider=provider), "output") if models else None
 
 
+def models_dev_effort_levels(provider: str, model: str) -> tuple[str, ...]:
+    """Reasoning-effort levels the memory/disk registry copy lists for a model; () when none. Never makes a request."""
+    models = _get_provider_models(provider)
+    entry = _dict_or_empty(_find_model_entry(models, model, provider=provider)) if models else {}
+    options = entry.get("reasoning_options")
+    return tuple(
+        str(level) for option in (options if isinstance(options, list) else [])
+        if isinstance(option, dict) and option.get("type") == "effort" for level in option.get("values") or ())
+
+
 def models_dev_anthropic_fast_mode(model: str) -> bool:
     """Whether the registry lists ``speed: "fast"`` for a Claude model on Anthropic's own API. Never makes a request."""
     models = _get_provider_models("anthropic")

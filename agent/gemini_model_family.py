@@ -20,8 +20,7 @@ from agent.reasoning_effort import (
 # for max_tokens=None because the native API's low internal default truncates output.
 GEMINI_DEFAULT_MAX_OUTPUT_TOKENS = 65535
 
-# ``gemini-<codename>``; the older unnumbered tier and experiment names are not codenames.
-_CODENAME_RE = re.compile(r"gemini-(?!(?:pro|flash|ultra|nano|exp|embedding|robotics|live)\b)[a-z]+(?:-(?!latest\b)[a-z]+)*")
+_UNNUMBERED_RE = re.compile(r"gemini-[a-z]+(?:-[a-z]+)*")
 _CODENAME_VERSION = (99, 0)
 
 _HIGH_EFFORTS = {"high", "xhigh", "max", "ultra"}
@@ -34,12 +33,23 @@ _THINKING_KEYS = (
 )
 
 
+def _is_codename_release(bare: str) -> bool:
+    """``gemini-helium``: no number in the id, and the models.dev registry lists thinking-effort levels for it.
+    The name alone proves nothing (``gemini-pro``, special-purpose endpoints), so an id the on-disk registry
+    does not know stays unversioned."""
+    if not _UNNUMBERED_RE.fullmatch(bare) or bare.endswith("-latest"):
+        return False
+    from agent.models_dev import models_dev_effort_levels
+
+    return bool(models_dev_effort_levels("google", bare))
+
+
 def gemini_version(model: str) -> tuple[int, int]:
     """(major, minor) of a Gemini model id: ``gemini-4-argon`` -> (4, 0), ``google/gemini-3.8-flash`` ->
     (3, 8); (0, 0) for non-Gemini and unversioned ids (``gemini-flash-latest``, ``gemini-exp-1206``).
     A codename without a number (``gemini-helium``, from 2026-12) is newer than every numbered release."""
     bare = bare_gemini_model_id(model).lower()
-    if _CODENAME_RE.fullmatch(bare):
+    if _is_codename_release(bare):
         return _CODENAME_VERSION
     match = re.match(r"gemini-(\d+)(?:\.(\d+))?", bare)
     return (int(match.group(1)), int(match.group(2) or 0)) if match else (0, 0)

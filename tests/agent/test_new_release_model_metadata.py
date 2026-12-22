@@ -73,17 +73,28 @@ def test_unknown_gpt6_on_codex_never_assumes_the_direct_api_window(registry):
     assert _resolve_codex_oauth_context_length_with_source("gpt-6.4-sol") == (272_000, "fallback")
 
 
+@pytest.fixture
+def google_registry(monkeypatch):
+    effort = {"reasoning_options": [{"type": "effort", "values": ["minimal", "low", "medium", "high", "xhigh"]}]}
+    monkeypatch.setattr(models_dev, "fetch_models_dev", lambda *_a, **_kw: {"google": {"models": {
+        "gemini-helium": effort, "gemini-flash-latest": effort, "gemini-computer-use": {"tool_call": True}}}})
+
+
 @pytest.mark.parametrize("model,codename", [
-    ("gemini-helium", True), ("google/gemini-helium-lite", True), ("gemini-flash-latest", False),
-    ("gemini-pro", False), ("gemini-exp-1206", False), ("gemini-2.5-flash", False)])
-def test_codenamed_gemini_counts_as_the_newest_generation(model, codename):
+    ("gemini-helium", True), ("google/gemini-helium", True), ("gemini-flash-latest", False),
+    ("gemini-computer-use", False), ("gemini-pro", False), ("gemini-exp-1206", False), ("gemini-2.5-flash", False)])
+def test_codenamed_gemini_counts_as_the_newest_generation(google_registry, model, codename):
+    """Only an id the registry lists with effort levels; the shape of the name is not enough."""
     assert (gemini_version(model) >= (4, 0)) is codename
     assert gemini_requires_tool_call_ids(model) is codename
-    if codename:
-        assert gemini_uses_thinking_level(model)
 
 
-def test_effort_reaches_new_gemini_models():
+def test_unnumbered_gemini_stays_unversioned_without_a_registry(registry):
+    assert gemini_version("gemini-helium") == (0, 0)
+
+
+def test_effort_reaches_new_gemini_models(google_registry):
     for model in ("gemini-helium", "gemini-4-xenon"):
+        assert gemini_uses_thinking_level(model)
         assert gemini_thinking_config(model, {"enabled": True, "effort": "high"}) == {
             "includeThoughts": True, "thinkingLevel": "high"}
