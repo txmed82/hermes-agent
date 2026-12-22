@@ -588,6 +588,9 @@ def _kb_poll_board(_kb, slug: str, session_key: str, profile: str, stray: tuple 
         for sub in subs:
             if (sub.get("platform") or "").lower() != "tui" or sub.get("chat_id") != session_key:
                 continue
+            if _kbn.desktop_creator_sub(sub):
+                # One consumer even across reconnect: the local authority FIFO.
+                continue
             sub_ident = dict(task_id=sub["task_id"], platform=sub["platform"], chat_id=sub["chat_id"],
                              thread_id=sub.get("thread_id") or "")
             _old, _new, events = _kbn.claim_unseen_events_for_sub(conn, kinds=_KANBAN_NOTIFY_KINDS, **sub_ident)

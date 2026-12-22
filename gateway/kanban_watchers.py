@@ -113,6 +113,10 @@ class GatewayKanbanWatchersMixin:
                     notifier_profile=notifier_profile, gc_due=_gc_due, gc_retention_days=_retention,
                 )
                 for d in deliveries:
+                    if 'desktop' in d:
+                        from gateway.desktop_kanban import deliver
+                        await deliver(self, d['desktop'])
+                        continue
                     await _KanbanNotification(
                         self, d, platform_cls=_Platform, sub_fail_counts=sub_fail_counts,
                     ).deliver()

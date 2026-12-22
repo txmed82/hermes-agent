@@ -253,8 +253,10 @@ class _Collector:
         self.gc_retention_days = gc_retention_days
         self.deliveries: list[dict] = []
         self.include_unowned = runner._owns_kanban_dispatcher_lock()
+        from gateway.session_authorities import local_bots
+        self.desktop_profiles = {bot.name for bot in local_bots(runner) if not bot.problem and not bot.retiring}
         self.profile_adapters = getattr(runner, "_profile_adapters", {})
-        self.notifier_profiles = {notifier_profile}
+        self.notifier_profiles = {notifier_profile} if notifier_profile else set()
         self.notifier_profiles.update(str(p).strip() for p in self.profile_adapters if str(p).strip())
         config = getattr(runner, "config", None)
         if getattr(config, "multiplex_profiles", False):
@@ -269,7 +271,7 @@ class _Collector:
             *(_platform_names(m) for m in self.profile_adapters.values()))
 
     def collect(self) -> list[dict]:
-        if not self.active_platforms:
+        if not self.active_platforms and not self.desktop_profiles:
             logger.debug("kanban notifier: no connected adapters; skipping tick")
             return self.deliveries
         # Poll each resolved DB path once: several slugs can map to one DB when
@@ -298,7 +300,8 @@ class _Collector:
         sidecars, checkpoints); a probe failure falls back to the writable open."""
         try:
             count = _kbn().count_notify_subs(
-                board=slug, notifier_profiles=self.notifier_profiles, include_unowned=self.include_unowned)
+                board=slug, notifier_profiles=self.notifier_profiles | self.desktop_profiles,
+                include_unowned=self.include_unowned)
         except Exception as exc:
             logger.debug("kanban notifier: read-only subscription probe failed "
                          "for board %s (%s); falling back to writable open", slug, exc)
@@ -322,6 +325,9 @@ class _Collector:
         """Claim one subscription's unseen events; None when skipped or nothing new."""
         owner_profile = sub.get("notifier_profile") or None
         platform = (sub.get("platform") or "").lower()
+        if platform == 'tui' and _kbn().desktop_creator_sub(sub):
+            from gateway.desktop_kanban import pending
+            return pending(conn, slug, sub)
         if platform not in self.active_platforms:
             logger.debug("kanban notifier: subscription for %s on %s skipped; adapter not connected",
                          sub.get("task_id"), platform or "<missing>")
@@ -357,6 +363,12 @@ class _Collector:
             # process, and init_db() would re-run it on a second connection racing
             # the first.
             subs = _kbn().list_notify_subs(conn, notifier_profiles=self.notifier_profiles, include_unowned=self.include_unowned)
+            # A served home with only cold receipts need not have any messaging adapters.
+            # Do not widen the platform notifier's ownership for that home.
+            cold = self.desktop_profiles - self.notifier_profiles
+            if cold:
+                subs.extend(s for s in _kbn().list_notify_subs(conn, notifier_profiles=cold, include_unowned=False)
+                            if _kbn().desktop_creator_sub(s))
             if not subs:
                 logger.debug("kanban notifier: board %s has no subscriptions", slug)
             for sub in subs:
