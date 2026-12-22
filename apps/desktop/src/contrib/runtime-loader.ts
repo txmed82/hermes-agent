@@ -508,7 +508,14 @@ export async function loadRuntimePlugin(
       try {
         result = trackGatewayEventDisposers(
           dispose => disposers.push(dispose),
-          () => plugin.register(createPluginContext(plugin.id, dispose => disposers.push(dispose), capabilities))
+          () =>
+            plugin.register(
+              createPluginContext(
+                plugin.id,
+                dispose => loaded.get(plugin.id) === disposers && disposers.push(dispose),
+                capabilities
+              )
+            )
         )
       } catch (error) {
         failRegistration(error)

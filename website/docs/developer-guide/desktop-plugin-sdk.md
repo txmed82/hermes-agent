@@ -205,6 +205,9 @@ interface PluginContext {
   addEventListener: (target: EventTarget, type: string, listener: EventListener, options?: AddEventListenerOptions | boolean) => () => void
   /** The curated OS door: native notification, open-external, reveal-in-file-manager, clipboard. */
   os: PluginOs
+  /** What this window can alert for, a per-reply quiet filter, closing a chat's notifications
+   *  (see "Attention"). */
+  attention: PluginAttention
   /** Lines in the core pet's speech bubble, attributed to this plugin (see "Pet bubble"). */
   pet: PluginPet
   /** Script in the preview Browser page — declared capability + per-origin user consent
@@ -1420,6 +1423,10 @@ ctx.os.notify({ title, body?, silent?, icon?, activate?, onActivate?, actions? }
 ctx.os.openExternal(url)                   // OS default handler (browser, mail, spotify:) → Promise<boolean>
 ctx.os.revealPath(path)                    // reveal in Finder / Explorer → Promise<boolean>
 ctx.os.writeClipboard(text)                // system clipboard → Promise<boolean>
+ctx.attention.view()                       // is the user here, which chat is in view, can this window alert for it?
+ctx.attention.onViewChange(fn)             // hear that change → disposer
+ctx.attention.filterReply(fn)              // return 'quiet' to keep one finished reply's notification down → disposer
+ctx.attention.dismiss(storedSessionId, { kinds?, throughRowId? }) // close a chat's OS notifications → Promise<number>
 ctx.files.requestFolder()                  // the app's folder picker → { ok, folder: { id, name, path } | null }
 ctx.files.readText(folder, 'notes/a.md')   // folder = 'data' or a granted folder's id; path is relative
 ctx.pet.say(text, { id?, tone?, ttlMs? })   // line in the core pet's speech bubble → disposer
@@ -1680,6 +1687,98 @@ happens on user click — never from a background event alone.
 The other doors (`openExternal`, `revealPath`, `writeClipboard`) resolve
 `false` instead of throwing when the capability isn't available (older desktop
 shell, plain browser) — branch on the result rather than sniffing the bridge.
+
+### Attention — `ctx.attention` {#attention}
+
+For a plugin that also reaches the user on another device and wants one
+interruption per reply, not two. It answers what this window can alert the user
+for, lets the plugin keep a single reply's notification quiet, and closes the
+notifications of a chat that was read or answered elsewhere.
+
+Newer than some installed Desktops: feature-detect with `ctx.attention?.…`.
+
+```ts
+interface PluginAttentionView {
+  active: boolean                // input evidence younger than a minute
+  away: boolean                  // the computer is locked or suspended
+  basis: 'page' | 'system'       // where the evidence comes from
+  idleSeconds: null | number     // since the newest input; null when none was seen
+  sessionId: null | string       // runtime id of the main chat in view
+  storedSessionId: null | string // its durable id
+  profile: null | string         // backend profile that owns it; null when unknown
+  onScreen: boolean              // window visible and focused, main chat pane in front
+  canAlert: boolean              // onScreen, or this window's own notification for that chat would show
+}
+
+interface PluginReplyNotice {
+  sessionId: string
+  storedSessionId: null | string
+  profile: null | string
+  rowId: null | number           // message.complete's persisted_turn.final_assistant_row_id
+}
+
+interface PluginAttention {
+  view(): PluginAttentionView
+  onViewChange(fn: () => void): () => void
+  filterReply(fn: (notice: PluginReplyNotice) => 'quiet' | 'show'): () => void
+  dismiss(
+    storedSessionId: string,
+    options?: { kinds?: Array<'approval' | 'input' | 'turnDone' | 'turnError'>; throughRowId?: number }
+  ): Promise<number>
+}
+```
+
+```ts
+register(ctx) {
+  const attention = ctx.attention
+  if (!attention) return // older Desktop
+
+  // Report to your own backend whether this window has the user covered.
+  attention.onViewChange(() => {
+    const { active, away, canAlert, profile, storedSessionId } = attention.view()
+    void ctx.rest('/desk', { method: 'POST', body: { here: active && !away, canAlert, profile, storedSessionId } })
+  })
+
+  // The user has this chat open on their phone: no second alert here.
+  attention.filterReply(({ profile, storedSessionId }) => (openOnPhone(profile, storedSessionId) ? 'quiet' : 'show'))
+
+  // Read on the phone up to this row: take the stale notifications down.
+  ctx.onEvent('plugin.my-plugin.seen', ({ payload }) => {
+    void attention.dismiss(payload.storedSessionId, { throughRowId: payload.row })
+  })
+}
+```
+
+**`view()`** is computed from the same evidence Hermes reports to its own
+backend. With `basis: 'system'` (macOS, Windows) the evidence is input anywhere
+on the computer; with `basis: 'page'` (Linux, browser) it is input inside this
+window. Focus alone never counts as input. Check `away` as well as `active`: on
+Linux a suspend sets `away` while the last input is still recent, and a screen
+lock is not reported at all (it shows as `active` turning false a minute after
+the last input). `sessionId`, `storedSessionId` and `profile` are null together
+when no chat is in view, or when the window's connection could not tell that
+chat from another profile's; `onScreen` then only describes the window.
+`onViewChange` stays silent while nothing but `idleSeconds` moves, and noticing
+that the user went idle can take up to 15 seconds.
+
+**`filterReply()`** is asked about a finished reply only, right before its
+notification would show, after the user's own settings and the
+away-from-Hermes check have passed. Approvals, questions, errors, turns that
+ended in a failure, background jobs and plugin notifications are never put to
+it. Answer synchronously. Only the literal `'quiet'` keeps the notification
+down: a throw, a promise or anything else shows it. If any plugin says
+`'quiet'` it stays quiet, so another plugin's filter may not be asked. The user's
+notification settings are not touched, and `canAlert` ignores filters, so a
+filter based on `canAlert` cannot feed back into itself.
+
+**`dismiss()`** closes notifications Hermes itself raised for that stored
+session, by default the finished replies. It never closes another chat's
+notifications or a plugin's. With `throughRowId`, a finished reply that is newer
+than that row, or whose row is unknown, stays up. It resolves the number closed:
+0 when nothing matched, on an older Desktop app, and in a browser. On macOS and
+Windows the count can include one the user had already swiped away.
+
+All three registrations end with the plugin on disable, unload and reload.
 
 ### Files — `ctx.files` {#plugin-files}
 

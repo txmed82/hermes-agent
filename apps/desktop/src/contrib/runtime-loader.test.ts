@@ -2,7 +2,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { HermesReadDirResult } from '@/global'
 import type * as HermesModule from '@/hermes'
+import { dispatchNativeNotification } from '@/store/native-notifications'
 import { $previewScriptGrants, grantPreviewScript } from '@/store/plugin-preview-grants'
+import { setActiveSessionId } from '@/store/session'
 
 import { emitGatewayEvent } from './events'
 import { $pluginRecords, publishPlugin, setPluginEnabled } from './plugins-store'
@@ -13,6 +15,7 @@ import {
   unloadRuntimePlugin,
   watchRuntimePlugins
 } from './runtime-loader'
+import { routeBlobImportsToDataUrls } from './runtime-loader.test-helpers'
 
 // getStatus would supply the connected backend's hermes_home — a REMOTE path in
 // remote mode. The disk scanner must NOT derive the plugin root from it (#66899).
@@ -387,6 +390,52 @@ describe('plugin source reads (512 KiB preview-cap bug)', () => {
     } finally {
       unloadRuntimePlugin('runtime-event-reload')
       delete counters[marker]
+      restore()
+    }
+  })
+})
+
+describe('reply filters live and die with the runtime plugin', () => {
+  it('reload keeps one filter, unload removes it, and a late one from the unloaded plugin never applies', async () => {
+    const restore = routeBlobImportsToDataUrls()
+    const shared = globalThis as unknown as { __late?: () => void }
+    vi.spyOn(document, 'hasFocus').mockReturnValue(false)
+    window.hermesDesktop.notify = vi.fn(async () => true)
+    let replies = 0
+
+    const replyShown = () => {
+      const sessionId = `loader-reply-${(replies += 1)}`
+      setActiveSessionId(sessionId)
+
+      return dispatchNativeNotification({ kind: 'turnDone', sessionId, title: 'done' })
+    }
+
+    const source = `
+      export default {
+        id: 'runtime-reply-filter',
+        register(ctx) {
+          ctx.attention.filterReply(() => 'quiet')
+          globalThis.__late = () => ctx.attention.filterReply(() => 'quiet')
+        }
+      }
+    `
+
+    try {
+      await loadRuntimePlugin(source, 'first')
+      const lateFromFirst = shared.__late!
+      await loadRuntimePlugin(source, 'second')
+      lateFromFirst()
+      expect(replyShown()).toBe(false)
+
+      unloadRuntimePlugin('runtime-reply-filter')
+      expect(replyShown()).toBe(true)
+      shared.__late!()
+      expect(replyShown()).toBe(true)
+    } finally {
+      unloadRuntimePlugin('runtime-reply-filter')
+      setActiveSessionId(null)
+      delete shared.__late
+      vi.mocked(document.hasFocus).mockRestore()
       restore()
     }
   })

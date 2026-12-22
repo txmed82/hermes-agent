@@ -10,9 +10,10 @@ import { group } from '@/components/pane-shell/tree/model'
 import { $layoutTree } from '@/components/pane-shell/tree/store'
 import { createClientSessionState } from '@/lib/chat-runtime'
 
+import { attentionView, onAttentionViewChange } from './attention'
 import { $browserNotificationPermission } from './browser-notification-permission'
 import { $gateway, setPrimaryGateway, setPrimaryGatewayConnectionId } from './gateway'
-import { setNativeNotifyEnabled, setNativeNotifyKind } from './native-notifications'
+import { addReplyFilter, setNativeNotifyEnabled, setNativeNotifyKind } from './native-notifications'
 import { __resetNativeNotifyBaselineForTests, markNativeNotifyBaseline } from './notify-baseline'
 import { createPresenceReporter, startPresenceReporter } from './presence'
 import {
@@ -388,5 +389,249 @@ describe('can_alert by notification uses the check that sends the notification',
     await settle()
 
     expect(reports(socket)).toEqual([expect.objectContaining({ can_alert: false, sessions: ['rt-1'] })])
+  })
+})
+
+describe('ctx.attention.view says what the reporter would', () => {
+  const NOBODY = {
+    active: false,
+    away: false,
+    basis: 'page',
+    canAlert: false,
+    idleSeconds: null,
+    onScreen: false,
+    profile: null,
+    sessionId: null,
+    storedSessionId: null
+  }
+
+  /** Main's presence source, with the snapshot it last pushed. */
+  function systemSource(first: Record<string, unknown>) {
+    let seq = 0
+    let push = (_snapshot: unknown) => undefined as void
+
+    const sample = (state: Record<string, unknown>) => ({
+      idleSeconds: null,
+      locked: false,
+      sampledAt: Date.now(),
+      seq: (seq += 1),
+      suspended: false,
+      system: false,
+      ...state
+    })
+
+    let current = first
+    window.hermesDesktop = {
+      presence: {
+        get: async () => sample(current),
+        onChange: (callback: typeof push) => {
+          push = callback
+
+          return () => undefined
+        }
+      }
+    } as never
+
+    return (state: Record<string, unknown>) => push(sample((current = state)))
+  }
+
+  const focus = (focused: boolean) => vi.spyOn(document, 'hasFocus').mockReturnValue(focused)
+
+  it('claims nobody is here before the reporter runs', () => {
+    focus(false)
+
+    expect(attentionView()).toEqual(NOBODY)
+  })
+
+  it('names the chat, its stored id and owner profile, with page input as the evidence', async () => {
+    const { gateway } = await openGateway()
+    $gateway.set(gateway)
+    setPrimaryGateway(gateway, 'work')
+    $sessions.set([{ id: 'stored-1', profile: 'work' } as never])
+    focus(true)
+    showChat()
+
+    stop = startPresenceReporter()
+    // Focus alone is never input.
+    expect(attentionView()).toMatchObject({ active: false, idleSeconds: null, onScreen: true })
+    document.dispatchEvent(new Event('keydown'))
+    await settle(5_000)
+
+    expect(attentionView()).toEqual({
+      active: true,
+      away: false,
+      basis: 'page',
+      canAlert: true,
+      idleSeconds: 5,
+      onScreen: true,
+      profile: 'work',
+      sessionId: 'rt-1',
+      storedSessionId: 'stored-1'
+    })
+  })
+
+  it('gives a null profile when the owner is unknown', async () => {
+    const { gateway } = await openGateway()
+    $gateway.set(gateway)
+    showChat()
+
+    expect(attentionView()).toMatchObject({ profile: null, sessionId: 'rt-1', storedSessionId: 'stored-1' })
+  })
+
+  it('names no chat off the chat route', () => {
+    focus(true)
+    showChat()
+    window.location.hash = '#/settings/notifications'
+
+    expect(attentionView()).toMatchObject({ canAlert: true, profile: null, sessionId: null, storedSessionId: null })
+  })
+
+  it('names no chat the backend could not tell from another one', async () => {
+    const { gateway } = await openGateway()
+    setPrimaryGateway(gateway, 'default')
+    setPrimaryGatewayConnectionId('conn-a', 'remote')
+    $gateway.set(gateway)
+    setSessionOwnerHint('stored-1', { connectionId: 'conn-a', profile: 'work' })
+    const riders = await import('./gateway-shared-route')
+    vi.spyOn(riders, 'isPrimaryRider').mockReturnValue(true)
+    focus(false)
+    showChat()
+
+    expect(attentionView()).toMatchObject({ canAlert: false, profile: null, sessionId: null, storedSessionId: null })
+  })
+
+  it('canAlert in the background follows the notification that would fire, and no filter changes it', async () => {
+    const { gateway } = await openGateway()
+    $gateway.set(gateway)
+    focus(false)
+    showChat()
+    const known = notifyingHost()
+    stop = startPresenceReporter()
+    await known
+    const off = addReplyFilter(() => 'quiet')
+
+    expect(attentionView()).toMatchObject({ canAlert: true, onScreen: false })
+    setNativeNotifyKind('turnDone', false)
+    expect(attentionView()).toMatchObject({ canAlert: false, onScreen: false })
+    off()
+  })
+
+  it('a covered main chat is not on screen', () => {
+    focus(true)
+    showChat()
+    $layoutTree.set(group(['workspace', 'files'], { active: 'files', id: 'main' }))
+
+    expect(attentionView()).toMatchObject({ canAlert: false, onScreen: false, sessionId: 'rt-1' })
+  })
+
+  it('reads the OS clock, a lock and a suspend from main', async () => {
+    const push = systemSource({ idleSeconds: 3, system: true })
+    stop = startPresenceReporter()
+    await settle()
+    expect(attentionView()).toMatchObject({ active: true, away: false, basis: 'system', idleSeconds: 3 })
+
+    push({ idleSeconds: 3, locked: true, system: true })
+    expect(attentionView()).toMatchObject({ active: false, away: true })
+
+    // Linux has no idle clock but still says it is going to sleep.
+    push({ suspended: true })
+    expect(attentionView()).toMatchObject({ away: true, basis: 'page' })
+    push({})
+    expect(attentionView()).toMatchObject({ away: false, basis: 'page' })
+  })
+
+  it('announces a change, and not the passing of idle time', async () => {
+    const { gateway } = await openGateway()
+    $gateway.set(gateway)
+    focus(true)
+    showChat()
+    stop = startPresenceReporter()
+    const seen: boolean[] = []
+    const off = onAttentionViewChange(() => seen.push(attentionView().active))
+
+    document.dispatchEvent(new Event('keydown'))
+    await settle()
+    expect(seen).toEqual([true])
+    await settle(45_000)
+    expect(seen).toEqual([true])
+    await settle(30_000)
+    expect(seen).toEqual([true, false])
+
+    window.location.hash = '#/settings/notifications'
+    window.dispatchEvent(new HashChangeEvent('hashchange'))
+    expect(seen).toHaveLength(3)
+    off()
+    window.location.hash = '#/stored-1'
+    window.dispatchEvent(new HashChangeEvent('hashchange'))
+    expect(seen).toHaveLength(3)
+  })
+
+  it('announces the reporter starting with someone here, and stopping', async () => {
+    systemSource({ idleSeconds: 3, system: true })
+    const heard = vi.fn()
+    const off = onAttentionViewChange(heard)
+
+    stop = startPresenceReporter()
+    await settle()
+    expect(heard).toHaveBeenCalledTimes(1)
+    stop()
+    stop = null
+    expect(heard).toHaveBeenCalledTimes(2)
+    off()
+  })
+
+  it('a throwing listener stops neither the others nor the reports', async () => {
+    const { gateway, socket } = await openGateway()
+    $gateway.set(gateway)
+    focus(true)
+    showChat()
+    stop = startPresenceReporter()
+    vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    const heard = vi.fn()
+
+    const offs = [
+      onAttentionViewChange(() => {
+        throw new Error('plugin bug')
+      }),
+      onAttentionViewChange(heard)
+    ]
+
+    document.dispatchEvent(new Event('keydown'))
+    await settle()
+
+    expect(heard).toHaveBeenCalledTimes(1)
+    expect(reports(socket)).toHaveLength(1)
+    offs.forEach(off => off())
+  })
+
+  it('client.activity is byte-identical with a plugin watching and without one', async () => {
+    const run = async (watch: boolean) => {
+      const { gateway, socket } = await openGateway()
+      $gateway.set(gateway)
+      const focused = focus(true)
+      $layoutTree.set(group(['workspace', 'files'], { active: 'workspace', id: 'main' }))
+      showChat()
+      const off = watch ? [onAttentionViewChange(() => void attentionView()), addReplyFilter(() => 'quiet')] : []
+      const end = startPresenceReporter()
+
+      document.dispatchEvent(new Event('keydown'))
+      await settle(50_000)
+      document.dispatchEvent(new Event('keydown'))
+      await settle(50_000)
+      $layoutTree.set(group(['workspace', 'files'], { active: 'files', id: 'main' }))
+      await settle(20_000)
+      focused.mockReturnValue(false)
+      window.dispatchEvent(new Event('blur'))
+      await settle(60_000)
+      end()
+      off.forEach(dispose => dispose())
+
+      return JSON.stringify(reports(socket))
+    }
+
+    const without = await run(false)
+
+    expect(JSON.parse(without).length).toBeGreaterThan(2)
+    expect(await run(true)).toBe(without)
   })
 })

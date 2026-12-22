@@ -142,6 +142,14 @@ The ONLY import surface is `@hermes/plugin-sdk` (plus `react` /
   `ctx.os.openExternal(url)`, `ctx.os.revealPath(path)`, and
   `ctx.os.writeClipboard(text)` resolve `false` (never throw) when the
   capability isn't available.
+- `ctx.attention?.…` — for plugins that also alert the user on another device
+  (feature-detect; newer than some Desktops). `view()` says whether the user is
+  here, which chat is in view and whether this window can alert for it;
+  `onViewChange(fn)` hears that change; `filterReply(fn)` keeps ONE finished
+  reply's OS notification down when `fn(notice)` synchronously returns
+  `'quiet'` (never asked about approvals, questions or errors);
+  `dismiss(storedSessionId, { kinds?, throughRowId? })` closes the OS
+  notifications Hermes raised for that chat and resolves the count.
 - `ctx.pet.say(text, { id?, tone?: 'info'|'wait'|'error', ttlMs? })` — a short
   plain-text line in the core pet's speech bubble (in-window and popped out),
   labelled with your plugin name; returns a disposer. 120-char cap, TTL default

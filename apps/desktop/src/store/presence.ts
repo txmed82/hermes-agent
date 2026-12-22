@@ -105,6 +105,8 @@ export interface PresenceReporterDeps {
   /** Where page input is listened for (the document). */
   inputTarget: EventTarget
   system?: PresenceSystemSource
+  /** Called after every evaluation, once its reports are out. */
+  evaluated?: () => void
   /** Monotonic milliseconds: a wall-clock change must not make old input look fresh. */
   now?: () => number
 }
@@ -121,6 +123,8 @@ export interface PresenceReporter {
   refresh: () => void
   evidence: () => PresenceEvidence
   inputAge: () => PresenceInputAge
+  /** The computer is locked or suspended. */
+  away: () => boolean
   /** A connection reopened: whatever it was told is gone, so the next claim goes out at once. */
   reconnected: () => void
   stop: () => void
@@ -269,11 +273,12 @@ export function createPresenceReporter(deps: PresenceReporterDeps): PresenceRepo
     }
   }
 
-  const evaluate = () => {
+  const away = () => snapshot.locked || snapshot.suspended
+
+  const report = () => {
     const current = evidence()
     const wasActive = active
     const view = deps.view()
-    const away = snapshot.locked || snapshot.suspended
     active = current.active
 
     for (const channel of told.keys()) {
@@ -282,7 +287,7 @@ export function createPresenceReporter(deps: PresenceReporterDeps): PresenceRepo
       }
     }
 
-    if (away) {
+    if (away()) {
       return reportAway(view, current)
     }
 
@@ -298,6 +303,11 @@ export function createPresenceReporter(deps: PresenceReporterDeps): PresenceRepo
     if (target && view.kind === 'session') {
       claim(target, view.sessionId, current, wasActive)
     }
+  }
+
+  const evaluate = () => {
+    report()
+    deps.evaluated?.()
   }
 
   // Main samples in order; a reply or push older than the newest adopted one is ignored, so a late
@@ -382,6 +392,7 @@ export function createPresenceReporter(deps: PresenceReporterDeps): PresenceRepo
     refresh,
     evidence,
     inputAge,
+    away,
     reconnected: () => {
       for (const statement of told.values()) {
         statement.at = Number.NEGATIVE_INFINITY
@@ -410,7 +421,24 @@ export function createPresenceReporter(deps: PresenceReporterDeps): PresenceRepo
 const documentVisible = () => document.visibilityState === 'visible'
 const documentFocused = () => document.hasFocus()
 
+/** The main chat's reply would be on screen in front of the user. */
+export const replyOnScreen = () => documentVisible() && documentFocused() && mainChatShowing()
+
+/** The user sees the reply on screen, or this client would hand its own notification to a host that
+ *  can show it. */
+export const windowCanAlert = (sessionId: null | string) =>
+  replyOnScreen() || (sessionId !== null && turnDoneNotificationWouldFire(sessionId))
+
 let windowReporter: PresenceReporter | null = null
+const evaluatedListeners = new Set<() => void>()
+const announceEvaluated = () => evaluatedListeners.forEach(listener => listener())
+
+/** Hear every evaluation of this window's presence, and its reporter starting or stopping. */
+export function onWindowPresenceEvaluated(listener: () => void): () => void {
+  evaluatedListeners.add(listener)
+
+  return () => void evaluatedListeners.delete(listener)
+}
 
 /** This window's reporter, for the settings readout; null until the gateway boot starts it. */
 export function windowPresenceReporter(): PresenceReporter | null {
@@ -425,10 +453,8 @@ export function refreshWindowPresence(): void {
 /** Start this window's reporter; called once by the hook that owns the gateway connection. */
 export function startPresenceReporter(): () => void {
   const reporter = createPresenceReporter({
-    // The user sees the reply on screen, or this client would hand its own notification to a host
-    // that can show it.
-    canAlert: sessionId =>
-      (documentVisible() && documentFocused() && mainChatShowing()) || turnDoneNotificationWouldFire(sessionId),
+    canAlert: windowCanAlert,
+    evaluated: announceEvaluated,
     focused: documentFocused,
     inputTarget: document,
     system: window.hermesDesktop?.presence,
@@ -488,6 +514,7 @@ export function startPresenceReporter(): () => void {
   window.addEventListener('blur', onView)
   document.addEventListener('visibilitychange', onView)
   windowReporter = reporter
+  announceEvaluated()
 
   return () => {
     stopped = true
@@ -500,6 +527,7 @@ export function startPresenceReporter(): () => void {
 
     if (windowReporter === reporter) {
       windowReporter = null
+      announceEvaluated()
     }
   }
 }

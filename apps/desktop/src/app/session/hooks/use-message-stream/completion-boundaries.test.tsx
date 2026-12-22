@@ -11,6 +11,7 @@ import {
   readInFlightTurnJournal,
   recoverInFlightTurnJournal
 } from '@/lib/inflight-turn-journal'
+import { addReplyFilter } from '@/store/native-notifications'
 import { $messages, setActiveSessionId, setMessages } from '@/store/session'
 import { $sessionStates } from '@/store/session-states'
 
@@ -436,3 +437,34 @@ it.each(['fallback', 'stream', 'tool-interim'] as const)(
     h.dispose()
   }
 )
+
+it('puts a finished reply to the plugin filter with its stored row, and a failed turn to none', async () => {
+  const focus = vi.spyOn(document, 'hasFocus').mockReturnValue(false)
+  const decide = vi.fn(() => 'quiet' as const)
+  const off = addReplyFilter(decide)
+  const h = mount()
+
+  try {
+    await h.submit()
+    // Past the notification throttle, which earlier tests spent for this session on their own fake clocks.
+    vi.setSystemTime(Date.now() + 3_600_000)
+    await h.send('message.start')
+    await h.send('message.complete', {
+      text: ANSWER,
+      persisted_turn: { row_ids: [71, 73], user_row_id: 71, final_assistant_row_id: 73, complete: true }
+    })
+    await h.send('message.start')
+    await h.send('message.complete', { text: ANSWER })
+    await h.send('message.start')
+    await h.send('message.complete', { error: 'provider down', status: 'error', text: 'provider down' })
+
+    expect(decide.mock.calls).toEqual([
+      [expect.objectContaining({ rowId: 73, sessionId: SID, storedSessionId: STORED })],
+      [expect.objectContaining({ rowId: null, sessionId: SID })]
+    ])
+  } finally {
+    off()
+    h.dispose()
+    focus.mockRestore()
+  }
+})

@@ -3,8 +3,8 @@ import { BrowserWindow, ipcMain, Notification } from 'electron'
 import { createEventDeduper } from './event-dedupe'
 import { resolveNotificationAction } from './notification-actions'
 import { createLinuxNotifications } from './notification-linux'
-import { createNotificationRegistry } from './notification-registry'
-import type { HermesNotification } from './notification-types'
+import { createNotificationRegistry, type NotificationOrigin } from './notification-registry'
+import { DISMISSIBLE_NOTIFICATION_KINDS, type HermesNotification, type NotificationDismissal } from './notification-types'
 
 interface NotificationHost {
   getMainWindow: () => BrowserWindow | null
@@ -28,6 +28,37 @@ export function requestAttention(window: BrowserWindow | null | undefined): void
       window.flashFrame(false)
     }
   })
+}
+
+const isRowId = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) > 0
+
+/** The match a renderer's dismissal asks for, or null when any part of it is malformed: a request that
+ *  cannot be read closes nothing. */
+function dismissalMatch(request: unknown): ((origin: NotificationOrigin) => boolean) | null {
+  const { kinds, storedSessionId, throughRowId } = (request ?? {}) as Partial<
+    Record<keyof NotificationDismissal, unknown>
+  >
+
+  if (
+    typeof storedSessionId !== 'string' ||
+    !storedSessionId ||
+    !Array.isArray(kinds) ||
+    !kinds.every(kind => DISMISSIBLE_NOTIFICATION_KINDS.includes(kind))
+  ) {
+    return null
+  }
+
+  const inChat = (origin: NotificationOrigin) =>
+    origin.storedSessionId === storedSessionId && kinds.includes(origin.kind)
+
+  if (throughRowId === undefined) {
+    return inChat
+  }
+
+  return isRowId(throughRowId)
+    ? origin =>
+        inChat(origin) && (origin.kind !== 'turnDone' || (origin.rowId !== null && origin.rowId <= throughRowId))
+    : null
 }
 
 export function registerNativeNotifications({
@@ -126,7 +157,17 @@ export function registerNativeNotifications({
         tag: payload?.tag
       })
     })
-    notifications.retain(notification)
+
+    // Only a notification that names its stored session can be closed for it later.
+    const origin: NotificationOrigin | undefined = payload?.focusSessionId
+      ? {
+          kind: payload.kind ?? '',
+          rowId: isRowId(payload.rowId) ? payload.rowId : null,
+          storedSessionId: payload.focusSessionId
+        }
+      : undefined
+
+    notifications.retain(notification, origin)
 
     // The toast is transient; flash the taskbar/dock entry until the window is focused.
     requestAttention(targetWindow())
@@ -134,6 +175,11 @@ export function registerNativeNotifications({
     // Peers share the actual outcome, including pending/failed Linux delivery.
     const delivery = Promise.resolve(notification.show()).then(result => result !== false)
     deliveries.set(key, delivery)
+
+    if (origin) {
+      origin.delivery = delivery
+    }
+
     setTimeout(() => {
       if (deliveries.get(key) === delivery) {
         deliveries.delete(key)
@@ -145,6 +191,11 @@ export function registerNativeNotifications({
   // Read-only, so the renderer can tell ahead of time whether `hermes:notify` could show anything.
   // Linux asks the session bus for a notification service each time it is asked.
   ipcMain.handle('hermes:notify:supported', () => (linux ? linux.available() : supported()))
+  ipcMain.handle('hermes:notify:dismiss', (_event, request: unknown) => {
+    const matches = dismissalMatch(request)
+
+    return matches ? notifications.dismiss(matches) : 0
+  })
 
   return { dispose: () => linux?.dispose() }
 }

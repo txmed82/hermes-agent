@@ -5,7 +5,10 @@ import { createClientSessionState } from '@/lib/chat-runtime'
 import { $gateway } from './gateway'
 import { setHapticsMuted } from './haptics'
 import {
+  $nativeNotifyPrefs,
+  addReplyFilter,
   clearPluginNotifyHandlers,
+  dismissNativeNotifications,
   dispatchNativeNotification,
   dispatchPluginNativeNotification,
   invokePluginNotifyAction,
@@ -14,12 +17,13 @@ import {
   respondToApprovalAction,
   sendTestNativeNotification,
   setNativeNotifyEnabled,
-  setNativeNotifyKind
+  setNativeNotifyKind,
+  turnDoneNotificationWouldFire
 } from './native-notifications'
 import { __resetNativeNotifyBaselineForTests, markNativeNotifyBaseline } from './notify-baseline'
 import { $approvalRequest, APPROVAL_RESPOND_REQUEST_TIMEOUT_MS, clearAllPrompts, setApprovalRequest } from './prompts'
 import { markSessionGone, resetBackgroundPollingGuard } from './runtime-gone'
-import { setActiveSessionId } from './session'
+import { setActiveSessionId, setSessionOwnerHint } from './session'
 import { dropSessionState, publishSessionState } from './session-states'
 
 const desktopWindow = window as unknown as { hermesDesktop?: Window['hermesDesktop'] }
@@ -404,5 +408,194 @@ describe('app sounds mute', () => {
 
   it('leaves OS notification sound alone when not muted', () => {
     expect(fire()).toEqual([undefined, undefined])
+  })
+})
+
+describe('addReplyFilter (ctx.attention.filterReply)', () => {
+  const offs: (() => void)[] = []
+
+  const filter = (decide: Parameters<typeof addReplyFilter>[0]) => {
+    const spy = vi.fn(decide)
+    offs.push(addReplyFilter(spy))
+
+    return spy
+  }
+
+  /** A finished reply in the chat this backgrounded window has open. */
+  const finishReply = (sessionId = freshSession(), extra: { failed?: boolean; rowId?: null | number } = {}) => {
+    setActiveSessionId(sessionId)
+
+    return dispatchNativeNotification({ kind: 'turnDone', sessionId, title: 'done', ...extra })
+  }
+
+  afterEach(() => offs.splice(0).forEach(off => off()))
+
+  it('keeps the reply quiet on the literal quiet, and names the chat, its owner and the row', () => {
+    const runtimeId = freshSession()
+    publishSessionState(runtimeId, createClientSessionState('stored-quiet'))
+    setSessionOwnerHint('stored-quiet', { connectionId: 'conn-a', profile: 'desk-name', targetProfile: 'work' })
+    const decide = filter(() => 'quiet')
+
+    try {
+      expect(finishReply(runtimeId, { rowId: 42 })).toBe(false)
+      expect(notify).not.toHaveBeenCalled()
+      expect(decide.mock.calls).toEqual([
+        [{ profile: 'work', rowId: 42, sessionId: runtimeId, storedSessionId: 'stored-quiet' }]
+      ])
+    } finally {
+      dropSessionState(runtimeId)
+    }
+  })
+
+  it('gives null for the row, stored id and profile it does not know', () => {
+    setActiveSessionId(null)
+    const decide = filter(() => 'show')
+    const sessionId = freshSession()
+
+    expect(finishReply(sessionId)).toBe(true)
+    expect(decide).toHaveBeenCalledWith({ profile: null, rowId: null, sessionId, storedSessionId: null })
+  })
+
+  it.each([
+    ['show', () => 'show'],
+    ['nothing', () => undefined],
+    ['true', () => true],
+    ['another word', () => 'QUIET'],
+    ['a promise of quiet', () => Promise.resolve('quiet')],
+    [
+      'a throw',
+      () => {
+        throw new Error('plugin bug')
+      }
+    ]
+  ])('shows the reply when the filter answers %s', (_name, decide) => {
+    vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    filter(decide as never)
+
+    expect(finishReply()).toBe(true)
+    expect(notify).toHaveBeenCalledTimes(1)
+    vi.mocked(console.error).mockRestore()
+  })
+
+  it('two plugins: any quiet wins, whatever the other answers and in either order', () => {
+    const show = filter(() => 'show')
+    const off = addReplyFilter(() => 'quiet')
+    expect(finishReply()).toBe(false)
+    expect(show).toHaveBeenCalled()
+    off()
+
+    expect(finishReply()).toBe(true)
+
+    offs.splice(0).forEach(remove => remove())
+    filter(() => 'quiet')
+    filter(() => {
+      throw new Error('plugin bug')
+    })
+    expect(finishReply()).toBe(false)
+  })
+
+  it('a removed filter is no longer asked', () => {
+    const decide = vi.fn(() => 'quiet' as const)
+    addReplyFilter(decide)()
+
+    expect(finishReply()).toBe(true)
+    expect(decide).not.toHaveBeenCalled()
+  })
+
+  it.each(NATIVE_NOTIFICATION_KINDS.filter(kind => kind !== 'turnDone'))('never asks about %s', kind => {
+    const decide = filter(() => 'quiet')
+    const sessionId = freshSession()
+    setActiveSessionId(sessionId)
+
+    expect(dispatchNativeNotification({ kind, sessionId, title: kind })).toBe(true)
+    expect(dispatchNativeNotification({ global: true, kind, tag: `global-${sessionId}`, title: kind })).toBe(true)
+    expect(decide).not.toHaveBeenCalled()
+  })
+
+  it('never asks about a turn that ended in a failure', () => {
+    const decide = filter(() => 'quiet')
+
+    expect(finishReply(freshSession(), { failed: true })).toBe(true)
+    expect(decide).not.toHaveBeenCalled()
+  })
+
+  it('is asked only once every guard has passed', () => {
+    const decide = filter(() => 'quiet')
+
+    setNativeNotifyKind('turnDone', false)
+    finishReply()
+    setNativeNotifyKind('turnDone', true)
+    setNativeNotifyEnabled(false)
+    finishReply()
+    setNativeNotifyEnabled(true)
+    setWindowState({ focused: true, hidden: false })
+    finishReply()
+    setWindowState({ focused: false, hidden: true })
+    setActiveSessionId('another')
+    dispatchNativeNotification({ kind: 'turnDone', sessionId: freshSession(), title: 'done' })
+    markNativeNotifyBaseline()
+    finishReply()
+
+    expect(decide).not.toHaveBeenCalled()
+  })
+
+  it('does not spend the throttle on a quiet reply, nor ask again about a replay of a shown one', () => {
+    const sessionId = freshSession()
+    const off = addReplyFilter(() => 'quiet')
+    expect(finishReply(sessionId)).toBe(false)
+    off()
+    expect(finishReply(sessionId)).toBe(true)
+
+    const decide = filter(() => 'quiet')
+    expect(finishReply(sessionId)).toBe(false)
+    expect(decide).not.toHaveBeenCalled()
+  })
+
+  it('leaves the preferences and turnDoneNotificationWouldFire alone', async () => {
+    const supported = Promise.resolve(true)
+    desktopWindow.hermesDesktop = { notify, notifySupported: () => supported } as unknown as Window['hermesDesktop']
+    const sessionId = freshSession()
+    setActiveSessionId(sessionId)
+    turnDoneNotificationWouldFire(sessionId)
+    await supported
+    const prefs = $nativeNotifyPrefs.get()
+    const written = vi.fn()
+    const off = $nativeNotifyPrefs.listen(written)
+    const decide = filter(() => 'quiet')
+
+    expect(turnDoneNotificationWouldFire(sessionId)).toBe(true)
+    expect(decide).not.toHaveBeenCalled()
+    expect(finishReply(sessionId)).toBe(false)
+    expect(turnDoneNotificationWouldFire(sessionId)).toBe(true)
+    expect($nativeNotifyPrefs.get()).toBe(prefs)
+    expect(written).not.toHaveBeenCalled()
+    off()
+  })
+})
+
+describe('dismissNativeNotifications (ctx.attention.dismiss)', () => {
+  const bridge = (dismissNotifications?: unknown) =>
+    (desktopWindow.hermesDesktop = { dismissNotifications, notify } as unknown as Window['hermesDesktop'])
+
+  it('asks main for finished replies by default and resolves the count it closed', async () => {
+    const dismiss = vi.fn().mockResolvedValue(2)
+    bridge(dismiss)
+
+    await expect(dismissNativeNotifications('stored-1')).resolves.toBe(2)
+    await dismissNativeNotifications('stored-1', { kinds: ['approval', 'input'], throughRowId: 7 })
+
+    expect(dismiss.mock.calls).toEqual([
+      [{ kinds: ['turnDone'], storedSessionId: 'stored-1', throughRowId: undefined }],
+      [{ kinds: ['approval', 'input'], storedSessionId: 'stored-1', throughRowId: 7 }]
+    ])
+  })
+
+  it('resolves 0 without a bridge, on an older shell or in a browser, and when main refuses', async () => {
+    delete desktopWindow.hermesDesktop
+    await expect(dismissNativeNotifications('stored-1')).resolves.toBe(0)
+    bridge()
+    await expect(dismissNativeNotifications('stored-1')).resolves.toBe(0)
+    bridge(vi.fn().mockRejectedValue(new Error("No handler registered for 'hermes:notify:dismiss'")))
+    await expect(dismissNativeNotifications('stored-1')).resolves.toBe(0)
   })
 })

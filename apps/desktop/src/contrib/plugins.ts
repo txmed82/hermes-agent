@@ -59,12 +59,19 @@ export function discoverBundledPlugins(): void {
 
     const activate = () => {
       disposers.forEach(dispose => dispose())
-      disposers = []
+      const current: (() => void)[] = []
+      disposers = current
+
+      // Tells the context whether this activation is still the live one.
+      const onDispose = (dispose: () => void) => {
+        disposers.push(dispose)
+
+        return disposers === current
+      }
 
       try {
-        trackGatewayEventDisposers(
-          dispose => disposers.push(dispose),
-          () => plugin.register(createPluginContext(plugin.id, dispose => disposers.push(dispose), capabilities))
+        trackGatewayEventDisposers(onDispose, () =>
+          plugin.register(createPluginContext(plugin.id, onDispose, capabilities))
         )
         publishPlugin({ ...record, status: 'loaded' })
       } catch (error) {
