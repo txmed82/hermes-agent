@@ -199,7 +199,11 @@ def _oneshot_agent_and_session(cli):
 
 
 def _invoke_interrupted_session_end(agent, session_id, reason: str, **extra) -> None:
-    """Best-effort ``on_session_end`` hook for a turn cut short (never raises)."""
+    """Best-effort ``on_session_end`` hook for a turn cut short (never raises). Not for one that already
+    announced its own end (a turn that raised and is then torn down is one turn), nor for one cut off before it
+    had an id: the agent still carries the previous turn's, whose end was announced already."""
+    if getattr(agent, "_turn_end_announced", False) is True or getattr(agent, "_turn_id_bound", None) is False:
+        return
     with suppress(Exception):
         from hermes_cli.lifecycle import invoke_hook as _invoke_hook
         _invoke_hook(

@@ -112,6 +112,45 @@ def _invoke_hook_safely(name: str, logger: logging.Logger, **kwargs) -> list:
         return []
 
 
+def announce_turn_end(
+    agent: Any, *, task_id: str, turn_id: str, completed: bool, failed: bool, interrupted: bool,
+    turn_exit_reason: Any,
+) -> None:
+    """Fire ``on_session_end`` for this turn, once. ``run_conversation`` clears the mark at turn start and
+    calls :func:`announce_early_turn_end` for the exits that never reach ``finalize_turn``."""
+    if getattr(agent, "_turn_end_announced", False) is True:
+        return
+    agent._turn_end_announced = True
+    if getattr(agent, "_persist_disabled", False):
+        return
+    _invoke_hook_safely(
+        "on_session_end", logging.getLogger("agent.conversation_loop"),
+        session_id=agent.session_id, task_id=task_id, turn_id=turn_id, completed=completed,
+        failed=failed, interrupted=interrupted, turn_exit_reason=turn_exit_reason,
+        model=agent.model, platform=getattr(agent, "platform", None) or "",
+    )
+
+
+def announce_early_turn_end(agent: Any, result: Any = None, error: Optional[BaseException] = None) -> None:
+    """``on_session_end`` for a turn that ended before ``finalize_turn``: the provider refused the request,
+    retries ran out, a preflight gave up, or the turn raised. Its hooks are promised for every outcome, and a
+    notifier has no other sign that such a turn is over. No-op when the turn was already announced or never
+    got an identity (it raised while being set up)."""
+    if getattr(agent, "_turn_id_bound", False) is not True:
+        return
+    turn_id = str(getattr(agent, "_current_turn_id", "") or "")
+    result = result if isinstance(result, dict) else {}
+    interrupted = bool(result.get("interrupted")) or isinstance(error, InterruptedError)
+    # The result's own verdict stands: a deferred compaction carries an error text for the user, yet did not fail.
+    failed = not interrupted and (error is not None or bool(result["failed"] if "failed" in result else result.get("error")))
+    announce_turn_end(
+        agent, task_id=str(getattr(agent, "_current_task_id", "") or ""), turn_id=turn_id,
+        completed=bool(result.get("completed")) and not failed and not interrupted, failed=failed, interrupted=interrupted,
+        turn_exit_reason=result.get("turn_exit_reason") or result.get("failure_reason")
+        or ("interrupted" if interrupted else "error" if failed else "early_exit"),
+    )
+
+
 def _guarded_cleanup(label: str, fn: Callable[[], Any], errors: list[str], logger) -> None:
     """Post-loop cleanup must never lose the response: each step is guarded
     independently and errors surface via ``cleanup_errors`` (#8049)."""
@@ -925,19 +964,10 @@ def finalize_turn(
 
     # Memory provider on_session_end()/shutdown_all() are NOT called here:
     # run_conversation() runs once per message; CLI/gateway own session-end cleanup.
-    if not getattr(agent, "_persist_disabled", False):
-        _invoke_hook_safely(
-            "on_session_end", logger,
-            session_id=agent.session_id,
-            task_id=effective_task_id,
-            turn_id=turn_id,
-            completed=completed,
-            failed=failed,
-            interrupted=interrupted,
-            turn_exit_reason=_turn_exit_reason,
-            model=agent.model,
-            platform=_platform,
-        )
+    announce_turn_end(
+        agent, task_id=effective_task_id, turn_id=turn_id, completed=completed, failed=failed,
+        interrupted=interrupted, turn_exit_reason=_turn_exit_reason,
+    )
 
     agent._turn_preflight_display_snapshot = None
     agent._turn_received_provider_response = False
