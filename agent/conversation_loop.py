@@ -1860,6 +1860,7 @@ def run_conversation(
     agent._turn_end_announced = False
     agent._turn_id_before = getattr(agent, "_current_turn_id", None)
     turn_tool_tally.reset(agent)
+    raised: Exception | None = None
     # Images attached natively to this user turn stay visible to vision_analyze for the turn, so
     # it does not embed the same pixels a second time into the same request (#76411).
     with native_turn_images(user_message):
@@ -1882,13 +1883,16 @@ def run_conversation(
                 prelude=prelude,
             )
         except Exception as exc:
-            announce_early_turn_end(agent, error=exc)
+            raised = exc
             raise
         finally:
             end_voice_turn_route(agent)
             # Every turn exit (early returns included): a machine session stops warming; a chat a
             # person types into keeps its budget of keep-alives while idle (prompt_cache_lifecycle).
             end_turn_prompt_cache_warming(agent)
+            if raised is not None:  # last, so the hook names the session's own model as every other exit does
+                announce_early_turn_end(agent, error=raised)
+                raised = None
     fence_result_reply(result)
     # Joined before settle_held_final so a held transform sees the lead, unless a collapsed partial already ran it.
     from agent.primary_auth_fallback import lead_failed_turn_with_primary_auth

@@ -130,6 +130,41 @@ def test_a_turn_that_raises_is_announced_and_still_raises(turn, error, failed):
     assert "boom" not in json.dumps(end, default=str)
 
 
+def test_shutdown_after_a_raised_turn_does_not_report_it_again(turn):
+    from hermes_cli.cli_shutdown import _invoke_interrupted_session_end
+    agent, run, ends = turn
+
+    def shutdown():
+        with patch("hermes_cli.lifecycle.invoke_hook", side_effect=lambda name, **kw: ends.append(kw) or []):
+            _invoke_interrupted_session_end(agent, "s-end", "shutdown")
+
+    with patch("agent.conversation_loop._run_api_retry_loop", side_effect=RuntimeError("boom")), pytest.raises(RuntimeError):
+        run()
+    shutdown()
+    assert [(e["failed"], e["interrupted"]) for e in ends] == [(True, False)]
+    # Cut off in the middle, nothing has been said about the turn yet: that is what the shutdown hook is for.
+    ends.clear()
+    with patch("agent.conversation_loop._run_api_retry_loop", side_effect=KeyboardInterrupt), pytest.raises(KeyboardInterrupt):
+        run()
+    shutdown()
+    (end,) = ends
+    assert end["interrupted"] and end["reason"] == "shutdown"
+
+
+def test_a_raised_voice_turn_names_the_sessions_model(turn):
+    agent, run, ends = turn
+
+    def on_voice_route(a, s):
+        a.model = "voice-model"
+        raise RuntimeError("boom")
+
+    with patch("agent.conversation_loop._run_api_retry_loop", side_effect=on_voice_route), \
+         patch("agent.voice_turn_route.end_voice_turn_route", side_effect=lambda a: setattr(a, "model", "test-model")), \
+         pytest.raises(RuntimeError):
+        run()
+    assert [e["model"] for e in ends] == ["test-model"]
+
+
 def test_a_turn_that_never_began_is_not_announced(turn):
     _, run, ends = turn
     run()
