@@ -1849,7 +1849,7 @@ def run_conversation(
     addresses, after every history rewrite including post-turn micro-compaction.
     """
     from agent.turn_context import export_current_turn_boundary
-    from agent.turn_finalizer import fence_result_reply, settle_held_final
+    from agent.turn_finalizer import announce_early_turn_end, fence_result_reply, settle_held_final
     from agent.prompt_cache_lifecycle import end_turn_prompt_cache_warming
     from agent import turn_tool_tally
     from agent.voice_turn_route import end_voice_turn_route
@@ -1857,6 +1857,8 @@ def run_conversation(
 
     # Steer / redirect / interrupt set this mid-turn; the result reports whether the turn ran untouched.
     agent._turn_user_intervened = False
+    agent._turn_end_announced = False
+    agent._turn_id_before = getattr(agent, "_current_turn_id", None)
     turn_tool_tally.reset(agent)
     # Images attached natively to this user turn stay visible to vision_analyze for the turn, so
     # it does not embed the same pixels a second time into the same request (#76411).
@@ -1879,6 +1881,9 @@ def run_conversation(
                 title_user_message=title_user_message,
                 prelude=prelude,
             )
+        except Exception as exc:
+            announce_early_turn_end(agent, error=exc)
+            raise
         finally:
             end_voice_turn_route(agent)
             # Every turn exit (early returns included): a machine session stops warming; a chat a
@@ -1894,6 +1899,7 @@ def run_conversation(
         result["user_intervened"] = bool(getattr(agent, "_turn_user_intervened", False))
     turn_tool_tally.export(agent, result)
     _close_durable_failed_turn(agent, result)
+    announce_early_turn_end(agent, result)
     return result
 
 
