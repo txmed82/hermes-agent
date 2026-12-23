@@ -171,6 +171,9 @@ def test_a_turn_that_never_began_is_not_announced(turn):
     ends.clear()
     with patch("agent.conversation_loop.build_turn_context", side_effect=RuntimeError("setup")), pytest.raises(RuntimeError):
         run()
+    from hermes_cli.cli_shutdown import _invoke_interrupted_session_end
+    with patch("hermes_cli.lifecycle.invoke_hook", side_effect=lambda name, **kw: ends.append(kw) or []):
+        _invoke_interrupted_session_end(turn[0], "s-end", "shutdown")
     assert ends == [], "it has no turn id of its own; the previous turn's must not be reported again"
 
 
