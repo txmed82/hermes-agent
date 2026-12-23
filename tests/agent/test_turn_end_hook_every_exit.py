@@ -111,11 +111,19 @@ def test_an_answered_turn_is_announced_once(turn):
     assert (end["failed"], end["completed"], end["interrupted"]) == (False, True, False)
 
 
-def test_a_turn_id_reserved_by_the_caller_is_announced(turn):
-    """The gateway sets ``_relay_pending_turn_id`` before the run; the agent may carry that very id already."""
+def test_a_turn_id_reserved_before_the_run_is_announced(turn):
+    """``AIAgent.run_conversation`` reserves the id (``_relay_pending_turn_id``) before the loop binds it."""
+    from agent import conversation_loop
     agent, run, ends = turn
-    agent._current_turn_id = agent._relay_pending_turn_id = "reserved-1"
-    run(401)
+    bind = conversation_loop.build_turn_context
+
+    def bind_the_same_id(a, *args, **kw):
+        a._current_turn_id = a._relay_pending_turn_id = "reserved-1"
+        return bind(a, *args, **kw)
+
+    agent._current_turn_id = "reserved-1"
+    with patch("agent.conversation_loop.build_turn_context", side_effect=bind_the_same_id):
+        run(401)
     assert [(e["turn_id"], e["failed"]) for e in ends] == [("reserved-1", True)]
 
 
