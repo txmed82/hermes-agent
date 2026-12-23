@@ -111,6 +111,14 @@ def test_an_answered_turn_is_announced_once(turn):
     assert (end["failed"], end["completed"], end["interrupted"]) == (False, True, False)
 
 
+def test_a_turn_id_reserved_by_the_caller_is_announced(turn):
+    """The gateway sets ``_relay_pending_turn_id`` before the run; the agent may carry that very id already."""
+    agent, run, ends = turn
+    agent._current_turn_id = agent._relay_pending_turn_id = "reserved-1"
+    run(401)
+    assert [(e["turn_id"], e["failed"]) for e in ends] == [("reserved-1", True)]
+
+
 def test_every_turn_of_a_kept_agent_gets_its_own(turn):
     _, run, ends = turn
     run(401)

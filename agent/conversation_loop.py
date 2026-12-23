@@ -1858,7 +1858,7 @@ def run_conversation(
     # Steer / redirect / interrupt set this mid-turn; the result reports whether the turn ran untouched.
     agent._turn_user_intervened = False
     agent._turn_end_announced = False
-    agent._turn_id_before = getattr(agent, "_current_turn_id", None)
+    agent._turn_id_bound = False
     turn_tool_tally.reset(agent)
     raised: Exception | None = None
     # Images attached natively to this user turn stay visible to vision_analyze for the turn, so

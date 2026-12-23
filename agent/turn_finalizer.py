@@ -136,9 +136,9 @@ def announce_early_turn_end(agent: Any, result: Any = None, error: Optional[Base
     retries ran out, a preflight gave up, or the turn raised. Its hooks are promised for every outcome, and a
     notifier has no other sign that such a turn is over. No-op when the turn was already announced or never
     got an identity (it raised while being set up)."""
-    turn_id = str(getattr(agent, "_current_turn_id", "") or "")
-    if not turn_id or turn_id == getattr(agent, "_turn_id_before", None):
+    if getattr(agent, "_turn_id_bound", False) is not True:
         return
+    turn_id = str(getattr(agent, "_current_turn_id", "") or "")
     result = result if isinstance(result, dict) else {}
     interrupted = bool(result.get("interrupted")) or isinstance(error, InterruptedError)
     # The result's own verdict stands: a deferred compaction carries an error text for the user, yet did not fail.
