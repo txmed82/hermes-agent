@@ -141,7 +141,8 @@ def announce_early_turn_end(agent: Any, result: Any = None, error: Optional[Base
         return
     result = result if isinstance(result, dict) else {}
     interrupted = bool(result.get("interrupted")) or isinstance(error, InterruptedError)
-    failed = not interrupted and (error is not None or bool(result.get("failed") or result.get("error")))
+    # The result's own verdict stands: a deferred compaction carries an error text for the user, yet did not fail.
+    failed = not interrupted and (error is not None or bool(result["failed"] if "failed" in result else result.get("error")))
     announce_turn_end(
         agent, task_id=str(getattr(agent, "_current_task_id", "") or ""), turn_id=turn_id,
         completed=bool(result.get("completed")) and not failed and not interrupted, failed=failed, interrupted=interrupted,

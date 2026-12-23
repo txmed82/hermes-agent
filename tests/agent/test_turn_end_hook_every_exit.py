@@ -91,6 +91,19 @@ def test_a_refused_request_ends_the_turn_for_plugins_too(turn, status):
     assert "refused" not in json.dumps(end, default=str), "identifiers and outcome only, no provider text"
 
 
+def test_a_turn_put_off_without_failing_is_not_reported_as_failed(turn):
+    """``_compression_deferred_result``: an error text for the user, ``failed=False``, returned before finalize."""
+    from agent.conversation_loop import _compression_deferred_result
+    agent, run, ends = turn
+    with patch("agent.conversation_loop._run_api_retry_loop",
+               side_effect=lambda a, s: _compression_deferred_result(a, s.messages, 0)):
+        result = run()
+    assert result["error"] and result["failed"] is False and result["compression_deferred"]
+    (end,) = ends
+    assert (end["failed"], end["completed"], end["interrupted"]) == (False, False, False)
+    assert end["turn_exit_reason"] != "error"
+
+
 def test_an_answered_turn_is_announced_once(turn):
     _, run, ends = turn
     assert run()["final_response"] == "ANSWER"
