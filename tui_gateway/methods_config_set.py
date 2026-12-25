@@ -146,7 +146,8 @@ def _stash_pending_model_switch(rid, key, value, session, confirmed, parsed, *, 
         # here, or a provider-keyed price check passes now and drops the queued pick later.
         agent = session.get("agent")
         mirror = _metadata_mirror(session) if agent is None else {}
-        guard_provider = pending_provider or getattr(agent, "provider", "") or mirror.get("provider") or ""
+        guard_provider = (pending_provider or getattr(agent, "provider", "") or mirror.get("provider")
+                          or _session_default_route(session)[1])
         pending_warning = _pending_switch_selection_warning(pending_model, guard_provider, agent, mirror=mirror)
         if pending_warning is not None:
             return _cfgset_model_ok(rid, key, pending_model, pending_warning, pending_warning, deferred=False)
@@ -177,7 +178,7 @@ def _cfgset_guarded(fn):
 # ── per-key handlers
 
 @_cfgset_guarded
-def _set_model(rid, params, key, value, session, *, show_pending=True):
+def _set_model(rid, params, key, value, session, *, legacy_slash=False):
     """Live/deferred model switch; see _apply_model_switch and _apply_pending_model_switch."""
     if not value:
         return _err(rid, 4002, "model value required")
@@ -192,12 +193,11 @@ def _set_model(rid, params, key, value, session, *, show_pending=True):
         # turn) on the old model: checkmark shows the pick, requests keep the old
         # model. The stash crosses the boundary in the turn frame and the child's
         # turn thread applies it (_apply_pending_model_switch).
-        slash_waits_for_turn = not show_pending and (
-            session.get("pending_model_switch") is not None
-            or (session.get("agent") is None and not session.get("agent_error")))
+        slash_waits_for_turn = legacy_slash and (
+            session.get("pending_model_switch") is not None or _session_uses_compute_host(session))
         if session.get("running") or session.get("_compute_host_active") or slash_waits_for_turn:
             return _stash_pending_model_switch(rid, key, value, session, confirmed, parsed_flags,
-                                               show_pending=show_pending)
+                                               show_pending=not legacy_slash)
         explicit_provider = parsed_flags.explicit_provider
         failed_agent_init = session.get("agent") is None and session.get("agent_error") is not None
         failed_ready = session.get("agent_ready") if failed_agent_init else None
@@ -209,7 +209,7 @@ def _set_model(rid, params, key, value, session, *, show_pending=True):
         failed_agent_init = (
             failed_agent_init and session.get("agent") is None and session.get("agent_error") is not None
             and session.get("agent_ready") is failed_ready and failed_ready.is_set())
-        if session.get("agent") is None and not explicit_provider.strip() and not failed_agent_init:
+        if session.get("agent") is None and (legacy_slash or not explicit_provider.strip()) and not failed_agent_init:
             _start_agent_build(sid, session)
             if init_err := _cfgset_await_agent(session, rid):
                 return init_err

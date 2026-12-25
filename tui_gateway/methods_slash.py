@@ -430,7 +430,7 @@ def _execute_live_slash_model(rid, sid: str, session: dict, arg: str) -> dict:
             return _err(rid, 4001, "session not found")
         with _transcript_claim(session), _session_profile_runtime_scope(session):
             return _set_model(rid, {**params, "confirm_expensive_model": confirmed}, "model", arg, session,
-                              show_pending=False)
+                              legacy_slash=True)
 
     from hermes_cli.config_backend import ConfigWriteError
     try:

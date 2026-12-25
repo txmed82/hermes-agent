@@ -122,6 +122,19 @@ def test_global_slash_pick_still_updates_the_profile_default(chat, monkeypatch):
     assert (pick.new_model, pick.target_provider) == NEW
 
 
+def test_idle_local_prebuild_global_pick_does_not_wait_for_a_prompt(chat, monkeypatch):
+    record, _, _, _ = chat
+    agent = record.pop("agent")
+    saved = []
+    monkeypatch.setattr(server, "_start_agent_build", lambda sid, session: session.update(agent=agent))
+    monkeypatch.setattr(server, "_wait_agent", lambda *args: None)
+    monkeypatch.setattr("hermes_cli.model_switch.persist_model_selection", saved.append)
+    response = PantheonPeer("Switch anyway").switch(COMMAND + " --global")
+    assert "Saved as the profile default" in response["result"]["output"]
+    assert len(saved) == 1
+    assert (agent.model, agent.provider) == NEW
+
+
 def test_cancel_does_not_report_success_or_switch(chat):
     record, store, _, _ = chat
     response = PantheonPeer(None).switch()
