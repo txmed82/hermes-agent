@@ -173,10 +173,10 @@ def test_isolated_pick_waits_for_the_turn_that_actually_carried_it(chat, monkeyp
     server._submit_prompt_to_compute_host("earlier", SID, parent, "earlier prompt")
     assert done[0][0]["pending_model_switch"] is None
 
-    # The client can pick as soon as the host emits session.info, before the parent receives turn.end.
+    # Pantheon can pick on message.complete, before either session.info or turn.end.
     monkeypatch.setattr(server, "write_json", lambda *args: True)
-    server._relay_compute_host_rpc({"method": "event", "params": {"type": "session.info", "session_id": SID,
-        "payload": {"model": OLD[0], "provider": OLD[1], "usage": {"context_used": 370_000}}}})
+    server._relay_compute_host_rpc({"method": "event", "params": {"type": "message.complete", "session_id": SID,
+        "payload": {"status": "complete", "usage": {"model": OLD[0], "context_used": 370_000}}}})
 
     peer = PantheonPeer("Switch anyway")
     response = peer.switch()
