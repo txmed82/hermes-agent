@@ -9,6 +9,7 @@ from __future__ import annotations
 import contextlib
 
 from .method_ctx import HandlerRegistry, bind_module
+from .transport import current_transport
 
 _registry = HandlerRegistry()
 
@@ -399,6 +400,79 @@ def _live_slash_command_output(sid: str, session: Optional[dict], name: str, arg
 
 
 # ── Side-effect mirroring ────────────────────────────────────────────
+
+def _live_slash_rpc_result(rid, sid: str, session: dict, name: str, arg: str) -> dict | None:
+    """Answer live-owned commands; leave all remaining commands to the worker router."""
+    from hermes_cli.codex_runtime_switch import runtime_flag_args
+
+    if (output := _live_slash_command_output(sid, session, name, arg)) is not None:
+        return _ok(rid, {"output": output or "(no output)"})
+    if name == "model" and runtime_flag_args(arg) is None:
+        return _execute_live_slash_model(rid, sid, session, arg)
+    return None
+
+
+def _confirm_slash_model(sid: str, message: str) -> bool:
+    from tui_gateway import server_requests
+
+    transport = current_transport()
+    if transport is None or not server_requests.answers_requests(transport):
+        return False
+    qid, accept = "model-switch", "Switch anyway"
+    # Use Pantheon's existing clarify card and pin consent to the socket that made the pick.
+    # A legacy client waits 120s for slash.exec; leave time for the confirmed retry.
+    answer = server_requests.send("clarify", sid, {"questions": [{
+        "qid": qid, "question": message, "choices": [accept, "Cancel"], "multi_select": False,
+    }]}, timeout=60, transport=transport)
+    if not answer or answer.get("outcome") not in (None, "submitted"):
+        return False
+    answers = answer.get("answers")
+    return isinstance(answers, dict) and answers.get(qid) == accept
+
+
+def _execute_live_slash_model(rid, sid: str, session: dict, arg: str) -> dict:
+    """One setter decides both the actual switch and what slash.exec can report."""
+    params = {"session_id": sid, "key": "model", "value": arg}
+
+    def apply(confirmed: bool) -> dict:
+        # Never hold a lease claim over the user's deliberation. Recheck ownership and session
+        # identity before applying the answer, including when all we can do is queue a pick.
+        if _sessions.get(sid) is not session:
+            return _err(rid, 4001, "session not found")
+        with _transcript_claim(session), _session_profile_runtime_scope(session):
+            return _set_model(rid, {**params, "confirm_expensive_model": confirmed}, "model", arg, session,
+                              legacy_slash=True)
+
+    from hermes_cli.config_backend import ConfigWriteError
+    try:
+        response = apply(False)
+        if (result := response.get("result")) and result.get("confirm_required"):
+            message = result["confirm_message"]
+            if not _confirm_slash_model(sid, message):
+                return _ok(rid, {"output": "Model switch cancelled.", "warning": message})
+            response = apply(True)
+    except SessionNotOwned as exc:
+        return _session_not_owned_err(rid, exc)
+    except ManagedKeyError as exc:
+        return _err(rid, 4030, str(exc))
+    except ConfigWriteError as exc:
+        return _err(rid, 4002, str(exc))
+    if "error" in response:
+        return response
+    result = response["result"]
+    model = result["value"]
+    if result.get("deferred"):
+        output = f"Model switch to {model} queued for the next turn."
+    elif arg.strip().lower() == "reset":
+        output = result["warning"]
+        return _ok(rid, {"output": output})
+    else:
+        output = f"Model switched to {model}"
+        output += " for the next turn only." if result.get("scope") == "once" else "."
+        if result.get("scope") == "global":
+            output += " Saved as the profile default."
+    return _ok(rid, {"output": output, **({"warning": result["warning"]} if result.get("warning") else {})})
+
 
 # Read-then-mutate live agent/session state that a running turn is using; rejected
 # while running (parity with session.compress / session.undo and the gateway's

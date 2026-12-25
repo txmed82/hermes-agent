@@ -117,12 +117,14 @@ def _cfgset_model_ok(rid, key, value, warning="", confirm_message="", scope="ses
                confirm_message=confirm_message, scope=scope, **extra)
 
 
-def _stash_pending_model_switch(rid, key, value, session, confirmed, parsed):
+def _stash_pending_model_switch(rid, key, value, session, confirmed, parsed, *, show_pending=True):
     """No live swap while a turn streams (agent.switch_model() mutates fields the worker thread
     reads every iteration): stash the pick for the NEXT turn start. Selection guards run HERE (the
     only moment a confirm round-trip is possible; an unconfirmed stashed pick is dropped at turn
     start) — on a warning nothing is stashed."""
-    from hermes_cli.model_switch import resolve_persist_behavior
+    from hermes_cli.model_switch import MODEL_SWITCH_ERROR_TEXT, resolve_persist_behavior
+    if parsed.errors:
+        return _err(rid, 4002, MODEL_SWITCH_ERROR_TEXT[parsed.errors[0]])
     # A persisting pick that writes a pinned key is refused NOW, not acked and dropped at turn start.
     # resolve_persist_behavior, not --global alone: persist_switch_by_default counts. Only the keys it
     # always writes: a conditional clear depends on the route resolved at turn start, where
@@ -142,15 +144,23 @@ def _stash_pending_model_switch(rid, key, value, session, confirmed, parsed):
     if not confirmed and not is_reset:
         # A bare pick resolves against the live provider at turn start; guard on that same provider
         # here, or a provider-keyed price check passes now and drops the queued pick later.
-        agent = session.get("agent")
-        guard_provider = pending_provider or (getattr(agent, "provider", "") or "").strip()
-        pending_warning = _pending_switch_selection_warning(pending_model, guard_provider, agent)
+        # A serving-process agent can still exist after isolated inference began; its cache size
+        # and provider are not authoritative. Match the route and occupancy the child reported.
+        host_owned = session.get("_compute_host_active") or session.get("_compute_host_turn_id")
+        agent = None if host_owned else session.get("agent")
+        mirror = _metadata_mirror(session) if agent is None else {}
+        guard_provider = (pending_provider or getattr(agent, "provider", "") or mirror.get("provider")
+                          or _session_default_route(session)[1])
+        pending_warning = _pending_switch_selection_warning(pending_model, guard_provider, agent, mirror=mirror)
+
         if pending_warning is not None:
             return _cfgset_model_ok(rid, key, pending_model, pending_warning, pending_warning, deferred=False)
-    # display_*: _session_info shows the user's pick while pending, not the live old model.
-    session["pending_model_switch"] = {
-        "raw": value, "confirm_expensive_model": confirmed,
-        "display_model": pending_model, "display_provider": pending_provider}
+    # Structured picker consumers keep their existing preview; slash clients show the live route.
+    with _history_lock(session):
+        session["pending_model_switch"] = {
+            "pick_id": uuid.uuid4().hex,
+            "raw": value, "confirm_expensive_model": confirmed,
+            "display_model": pending_model, "display_provider": pending_provider, "show_pending": show_pending}
     return _cfgset_model_ok(rid, key, pending_model, deferred=True)
 
 
@@ -160,9 +170,9 @@ def _cfgset_guarded(fn):
     unguarded setters'."""
     from hermes_cli.config_backend import ConfigWriteError
 
-    def setter(rid, params, key, value, session):
+    def setter(rid, params, key, value, session, **kwargs):
         try:
-            return fn(rid, params, key, value, session)
+            return fn(rid, params, key, value, session, **kwargs)
         except (ConfigWriteError, SessionNotOwned):
             raise
         except Exception as e:
@@ -173,7 +183,7 @@ def _cfgset_guarded(fn):
 # ── per-key handlers
 
 @_cfgset_guarded
-def _set_model(rid, params, key, value, session):
+def _set_model(rid, params, key, value, session, *, legacy_slash=False):
     """Live/deferred model switch; see _apply_model_switch and _apply_pending_model_switch."""
     if not value:
         return _err(rid, 4002, "model value required")
@@ -188,8 +198,11 @@ def _set_model(rid, params, key, value, session):
         # turn) on the old model: checkmark shows the pick, requests keep the old
         # model. The stash crosses the boundary in the turn frame and the child's
         # turn thread applies it (_apply_pending_model_switch).
-        if session.get("running") or session.get("_compute_host_active"):
-            return _stash_pending_model_switch(rid, key, value, session, confirmed, parsed_flags)
+        slash_waits_for_turn = legacy_slash and (
+            session.get("pending_model_switch") is not None or _session_uses_compute_host(session))
+        if session.get("running") or session.get("_compute_host_active") or slash_waits_for_turn:
+            return _stash_pending_model_switch(rid, key, value, session, confirmed, parsed_flags,
+                                               show_pending=not legacy_slash)
         explicit_provider = parsed_flags.explicit_provider
         failed_agent_init = session.get("agent") is None and session.get("agent_error") is not None
         failed_ready = session.get("agent_ready") if failed_agent_init else None
@@ -201,7 +214,7 @@ def _set_model(rid, params, key, value, session):
         failed_agent_init = (
             failed_agent_init and session.get("agent") is None and session.get("agent_error") is not None
             and session.get("agent_ready") is failed_ready and failed_ready.is_set())
-        if session.get("agent") is None and not explicit_provider.strip() and not failed_agent_init:
+        if session.get("agent") is None and (legacy_slash or not explicit_provider.strip()) and not failed_agent_init:
             _start_agent_build(sid, session)
             if init_err := _cfgset_await_agent(session, rid):
                 return init_err

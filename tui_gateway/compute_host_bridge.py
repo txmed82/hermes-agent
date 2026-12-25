@@ -55,6 +55,8 @@ def _compute_host_turn_frame(
         history = list(session.get("history", []))
         history_version = int(session.get("history_version", 0))
         attached_images = list(image_paths if image_paths is not None else session.get("attached_images", []))
+        pending_model_switch = session.get("pending_model_switch")
+        pending_model_switch = pending_model_switch.copy() if pending_model_switch is not None else None
     return {
         "type": "turn.start", "sid": sid, "request_id": rid,
         "session_key": session.get("session_key") or sid, "text": text,
@@ -73,7 +75,7 @@ def _compute_host_turn_frame(
         # pop-and-drop it against agent=None. COPIED (not popped): the stash is
         # cleared only after a successful isolated turn (_on_compute_host_turn_done),
         # so the fail-open in-process path can still apply it if the host dispatch fails.
-        "pending_model_switch": session.get("pending_model_switch"),
+        "pending_model_switch": pending_model_switch,
         "reasoning_config_override": session.get("create_reasoning_override"),
         "service_tier_override": session.get("create_service_tier_override"),
         "source": _session_source(session), "attached_images": attached_images,
@@ -144,6 +146,12 @@ def _relay_compute_host_rpc(message: dict) -> bool:
         # on this process's stdio; fan it out to every connected client like a local broadcast.
         _broadcast_global_event(str(params.get("type") or ""), params.get("payload"))
         return True
+    if isinstance(params, dict) and params.get("type") == "session.info" and message.get("method") == "event":
+        session = _sessions.get(str(params.get("session_id") or ""))
+        if session is not None and (session.get("_compute_host_active") or session.get("_compute_host_turn_id")):
+            # Clients can act on session.info before turn.end reaches the parent. Guard picks and
+            # answer header refreshes from the same route/occupancy the client has just seen.
+            _apply_compute_host_metadata_mirror(session, {"session_info": params.get("payload")})
     if isinstance(message, dict) and isinstance(message.get("id"), str) and message.get("method") not in (None, "event"):
         # A server request minted by the child: remember it against its session until it is answered/withdrawn.
         session = _sessions.get(str((params or {}).get("session_id") or "")) if isinstance(params, dict) else None
@@ -292,18 +300,19 @@ def _apply_compute_host_metadata_mirror(session: dict, frame: dict | None) -> No
         session["_metadata_mirror_updated_at"] = time.time()
 
 
-def _on_compute_host_turn_done(rid: str, sid: str, session: dict, frame: dict) -> None:
+def _on_compute_host_turn_done(rid: str, sid: str, session: dict, frame: dict, *, sent_model_switch=None) -> None:
     with session["history_lock"]:
         _compute_host_adopt_frame_meta(session, frame)
+        # The snapshot includes an id unique to the pick. Do not retire an edited or newly
+        # queued pick, even if the user picked the same model again during the turn.
+        if (frame.get("type") != "turn.error" and sent_model_switch is not None
+                and session.get("pending_model_switch") == sent_model_switch):
+            session.pop("pending_model_switch", None)
         session["running"] = False
         session["last_active"] = time.time()
         _clear_inflight_turn(session)
         session.pop("_compute_host_open_request", None)
-    # The isolated turn carried the queued model switch to the compute host, whose
-    # turn thread applied it. Clear the server-side stash so it isn't re-forwarded
-    # (kept on error so the fail-open in-process path can still apply it).
-    if frame.get("type") != "turn.error":
-        session.pop("pending_model_switch", None)
+
     if frame.get("type") == "turn.error":
         message = str(frame.get("message") or "compute host turn failed")
         _emit("message.complete", sid, {"text": f"Error: {message}", "status": "error"})
@@ -340,7 +349,7 @@ def _submit_prompt_to_compute_host(
                     return
                 session.pop("_compute_host_turn_id", None)
                 session.pop("_compute_host_activity_ns", None)
-            _on_compute_host_turn_done(rid, sid, session, done)
+            _on_compute_host_turn_done(rid, sid, session, done, sent_model_switch=frame.get("pending_model_switch"))
     try:
         _get_compute_host_supervisor(cfg).submit_turn(frame, on_complete=_complete)
     except Exception as exc:

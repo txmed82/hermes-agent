@@ -520,7 +520,12 @@ def _sync_agent_model_with_config(sid: str, session: dict) -> None:
             platform="tui", user_config=getattr(session.get("agent"), "_notification_config", None))
 
 
-def _pending_switch_selection_warning(model: str, provider: str, agent: Any = None) -> str | None:
+def _visible_pending_model_switch(session: dict) -> dict:
+    pending = session.get("pending_model_switch") or {}
+    return pending if pending.get("show_pending", True) else {}
+
+
+def _pending_switch_selection_warning(model: str, provider: str, agent: Any = None, *, mirror: dict | None = None) -> str | None:
     """Selection-guard message for a model queued mid-turn, or ``None``. Runs BEFORE the pick is
     stashed (the client can still turn the response into a confirm prompt); only pre-resolution
     inputs exist for the model guards, so they can only under-fire — ``_apply_model_switch`` is the
@@ -530,9 +535,13 @@ def _pending_switch_selection_warning(model: str, provider: str, agent: Any = No
         return None
     try:
         from hermes_cli.model_selection_guards import (
-            combined_selection_warning, selection_context_for_agent)
+            SelectionContext, combined_selection_warning, selection_context_for_agent)
+        context = selection_context_for_agent(agent)
+        if agent is None and mirror:
+            usage = mirror.get("usage") or {}
+            context = SelectionContext(context_tokens=usage.get("context_used"), current_model=mirror.get("model"))
         warning = combined_selection_warning(
-            model, provider=provider or None, selection_context=selection_context_for_agent(agent))
+            model, provider=provider or None, selection_context=context)
     except Exception:
         return None
     return warning.message if warning is not None else None
