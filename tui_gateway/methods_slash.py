@@ -401,6 +401,17 @@ def _live_slash_command_output(sid: str, session: Optional[dict], name: str, arg
 
 # ── Side-effect mirroring ────────────────────────────────────────────
 
+def _live_slash_rpc_result(rid, sid: str, session: dict, name: str, arg: str) -> dict | None:
+    """Answer live-owned commands; leave all remaining commands to the worker router."""
+    from hermes_cli.codex_runtime_switch import runtime_flag_args
+
+    if (output := _live_slash_command_output(sid, session, name, arg)) is not None:
+        return _ok(rid, {"output": output or "(no output)"})
+    if name == "model" and runtime_flag_args(arg) is None:
+        return _execute_live_slash_model(rid, sid, session, arg)
+    return None
+
+
 def _confirm_slash_model(sid: str, message: str) -> bool:
     from tui_gateway import server_requests
 

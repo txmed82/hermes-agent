@@ -56,6 +56,7 @@ def _compute_host_turn_frame(
         history_version = int(session.get("history_version", 0))
         attached_images = list(image_paths if image_paths is not None else session.get("attached_images", []))
         pending_model_switch = session.get("pending_model_switch")
+        pending_model_switch = pending_model_switch.copy() if pending_model_switch is not None else None
     return {
         "type": "turn.start", "sid": sid, "request_id": rid,
         "session_key": session.get("session_key") or sid, "text": text,
@@ -302,9 +303,10 @@ def _apply_compute_host_metadata_mirror(session: dict, frame: dict | None) -> No
 def _on_compute_host_turn_done(rid: str, sid: str, session: dict, frame: dict, *, sent_model_switch=None) -> None:
     with session["history_lock"]:
         _compute_host_adopt_frame_meta(session, frame)
-        # Retire only the pick this turn carried, not one queued while it was running.
+        # The snapshot includes an id unique to the pick. Do not retire an edited or newly
+        # queued pick, even if the user picked the same model again during the turn.
         if (frame.get("type") != "turn.error" and sent_model_switch is not None
-                and session.get("pending_model_switch") is sent_model_switch):
+                and session.get("pending_model_switch") == sent_model_switch):
             session.pop("pending_model_switch", None)
         session["running"] = False
         session["last_active"] = time.time()

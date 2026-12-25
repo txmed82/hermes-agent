@@ -1396,11 +1396,6 @@ def _turn_started_at(session: dict | None) -> float | None:
     return float(inflight["started_at"]) if isinstance(inflight, dict) and inflight.get("started_at") else None
 
 
-def _visible_pending_model_switch(session: dict) -> dict:
-    pending = session.get("pending_model_switch") or {}
-    return pending if pending.get("show_pending", True) else {}
-
-
 def _live_session_identity(session: dict) -> tuple[str, str]:
     """``(model, provider)`` the live session actually runs — the same precedence ``_session_info`` reports:
     a switch queued mid-turn, the metadata mirror, the built agent, the composer override a deferred record

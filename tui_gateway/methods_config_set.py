@@ -158,6 +158,7 @@ def _stash_pending_model_switch(rid, key, value, session, confirmed, parsed, *, 
     # Structured picker consumers keep their existing preview; slash clients show the live route.
     with _history_lock(session):
         session["pending_model_switch"] = {
+            "pick_id": uuid.uuid4().hex,
             "raw": value, "confirm_expensive_model": confirmed,
             "display_model": pending_model, "display_provider": pending_provider, "show_pending": show_pending}
     return _cfgset_model_ok(rid, key, pending_model, deferred=True)

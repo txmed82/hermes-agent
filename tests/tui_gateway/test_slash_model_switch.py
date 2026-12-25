@@ -97,7 +97,8 @@ class PantheonPeer:
             reset_transport(token)
 
 
-def test_confirmed_slash_model_matches_header_store_and_next_turn(chat, turn_env):
+@pytest.mark.usefixtures("turn_env")
+def test_confirmed_slash_model_matches_header_store_and_next_turn(chat):
     record, store, calls, events = chat
     peer = PantheonPeer("Switch anyway")
     response = peer.switch()
@@ -154,7 +155,8 @@ def test_confirmed_runtime_refusal_is_not_success(chat):
     assert (record["agent"].model, record["agent"].provider) == OLD
 
 
-def test_isolated_pick_waits_for_the_turn_that_actually_carried_it(chat, turn_env, monkeypatch):
+@pytest.mark.usefixtures("turn_env")
+def test_isolated_pick_waits_for_the_turn_that_actually_carried_it(chat, monkeypatch):
     from tui_gateway.compute_host import ComputeHost
 
     child, store, calls, _ = chat

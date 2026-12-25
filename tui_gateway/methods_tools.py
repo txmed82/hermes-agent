@@ -1052,12 +1052,8 @@ def _(rid, params: dict) -> dict:
     sid = params.get("session_id", "")
     if retired := _tools_mod("hermes_cli.commands").retired_command_notice(base):
         return _ok(rid, {"output": retired})  # renamed: runs nothing, no slash worker
-    live_output = _live_slash_command_output(sid, session, base, arg)
-    if live_output is not None:
-        return _ok(rid, {"output": live_output or "(no output)"})
-    from hermes_cli.codex_runtime_switch import runtime_flag_args
-    if base == "model" and runtime_flag_args(arg) is None:
-        return _execute_live_slash_model(rid, sid, session, arg)
+    if live_reply := _live_slash_rpc_result(rid, sid, session, base, arg):
+        return live_reply
     if base in _WORKER_BLOCKED_COMMANDS and _is_snapshot_restore(arg):
         return _err(rid, 4018, "snapshot restore mutates live config/state; use command.dispatch for /backup snapshot restore")
     # Pending-input built-ins route straight to command.dispatch (some clients fail the
@@ -1090,7 +1086,7 @@ def _(rid, params: dict) -> dict:
         return err
     writes = base in {"compress", "compact"}
     try:
-        with _transcript_claim(session) if writes and session else contextlib.nullcontext():
+        with _transcript_claim(session) if writes else contextlib.nullcontext():
             output = worker.run(cmd)
         if seed := (worker.pop_seed() if hasattr(worker, "pop_seed") else ""):
             # /prompt//blueprint composed a next-turn prompt in the worker; route it as a

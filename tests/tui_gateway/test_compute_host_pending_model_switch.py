@@ -80,3 +80,14 @@ def test_compute_host_turn_done_clears_pending_switch_on_success(monkeypatch):
         assert session["pending_model_switch"]["raw"] == "anthropic/claude-sonnet-4.6"
     finally:
         server._sessions.pop("sid-done", None)
+
+
+def test_isolated_turn_does_not_consume_a_pick_changed_after_dispatch(monkeypatch):
+    monkeypatch.setattr(server, "_emit", lambda *args: None)
+    session = _session(running=True, pending_model_switch={"raw": "first/model"})
+    frame = server._compute_host_turn_frame("r1", "sid", session, "hello")
+    session["pending_model_switch"]["raw"] = "second/model"
+    server._on_compute_host_turn_done("r1", "sid", session, {"type": "turn.end", "session_info_emitted": True},
+                                      sent_model_switch=frame["pending_model_switch"])
+    assert session["pending_model_switch"]["raw"] == "second/model"
+    assert frame["pending_model_switch"]["raw"] == "first/model"

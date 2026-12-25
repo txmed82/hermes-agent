@@ -520,6 +520,11 @@ def _sync_agent_model_with_config(sid: str, session: dict) -> None:
             platform="tui", user_config=getattr(session.get("agent"), "_notification_config", None))
 
 
+def _visible_pending_model_switch(session: dict) -> dict:
+    pending = session.get("pending_model_switch") or {}
+    return pending if pending.get("show_pending", True) else {}
+
+
 def _pending_switch_selection_warning(model: str, provider: str, agent: Any = None, *, mirror: dict | None = None) -> str | None:
     """Selection-guard message for a model queued mid-turn, or ``None``. Runs BEFORE the pick is
     stashed (the client can still turn the response into a confirm prompt); only pre-resolution
