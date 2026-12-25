@@ -183,11 +183,25 @@ def _mirror_compute_host_event(params: dict) -> None:
         return
     info = params.get("payload")
     if kind == "message.complete":
-        usage = info.get("usage") if isinstance(info, dict) else None
-        if not isinstance(usage, dict) or not usage.get("context_used"):
+        usage = _completion_context_usage(session, info)
+        if usage is None:
             return
         info = {"usage": usage}
     _apply_compute_host_metadata_mirror(session, {"session_info": info})
+
+
+def _completion_context_usage(session: dict, payload) -> dict | None:
+    usage = payload.get("usage") if isinstance(payload, dict) else None
+    if not isinstance(usage, dict):
+        return None
+    used = usage.get("context_used")
+    if isinstance(used, bool) or not isinstance(used, int) or used < 0:
+        return None
+    prior = _metadata_mirror(session).get("usage")
+    merged = {**(prior if isinstance(prior, dict) else {}), "context_used": used}
+    if isinstance(usage.get("model"), str) and usage["model"]:
+        merged["model"] = usage["model"]
+    return merged
 
 
 def _open_request_matches(session: dict, request_id) -> bool:
