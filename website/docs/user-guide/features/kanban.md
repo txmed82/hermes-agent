@@ -67,7 +67,8 @@ a repository without required checks needs a local-only contract.
 
 This fork also pins a policy (`hermes-evidence`) for the repositories of one personal
 owner. It applies when GitHub gives no usable list of required checks: its plan refuses
-branch rules on a private repository, or the branch requires no checks. Hermes then judges
+branch rules on a private repository, or the branch requires no checks and has no rule that
+demands other evidence, such as a workflow or a code scan. Hermes then judges
 a merged same-repository PR on the evidence itself, using the `gh` login's admin read:
 
 - the pinned Hermes Review app succeeded on the exact head, and its summary on the PR

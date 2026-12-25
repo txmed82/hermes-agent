@@ -34,10 +34,11 @@ def classify(check: dict, sha: str, outcome: str | None, is_run: bool) -> str:
 def read_head(api, repo: str, number: int, sha: str, branch: str) -> dict:
     """Collect the evidence on ``sha`` and every reason it is not clean.
 
-    ``blockers`` is empty only for a clean head. ``missing`` and ``pending`` blockers can
-    clear by waiting; the others need work. ``unresolved`` quotes comments, so a caller may
+    ``blockers`` is empty only for a clean head that is still the PR's. ``missing``, ``pending``
+    and ``stale`` blockers can clear by reading again; the others need work. ``unresolved`` quotes comments, so a caller may
     show it but must not record it.
     """
+    pull = api(f"repos/{repo}/pulls/{number}")
     blockers: list[dict] = []
 
     def block(kind: str, detail: str) -> None:
@@ -63,14 +64,17 @@ def read_head(api, repo: str, number: int, sha: str, branch: str) -> dict:
             if verdict != "success":
                 block(verdict, f"{name}: {outcome or row.get('status') or 'no result'}")
 
-    pull = api(f"repos/{repo}/pulls/{number}")
     review = _review(api, repo, pull, sha, runs, block)
     ci = _ci(api, repo, pull, sha, branch, runs, block)
     threads = _threads(api, repo, number)
     unresolved = [t for t in threads if t["isResolved"] is not True]
     if unresolved:
         block("review", f"{len(unresolved)} unresolved review thread(s)")
-    return {"checks": checks, "review": review, "ci": ci, "unresolved": unresolved,
+    # Read the PR again last: evidence for a head it has left is never transferable.
+    current = api(f"repos/{repo}/pulls/{number}")
+    if any(p["head"]["sha"] != sha or p["base"]["ref"] != branch for p in (pull, current)):
+        block("stale", "the PR's head or base changed while it was read")
+    return {"pull": current, "checks": checks, "review": review, "ci": ci, "unresolved": unresolved,
             "resolved_threads": len(threads) - len(unresolved), "blockers": blockers}
 
 

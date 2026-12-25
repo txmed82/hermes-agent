@@ -426,7 +426,9 @@ def own_pr(monkeypatch):
             value = [{"total_count": data.get("total", {}).get(endpoint, len(rows)), listings[endpoint]: rows}]
         else:
             value = [data[endpoint]] if "--paginate" in command else data[endpoint]
-        return subprocess.CompletedProcess(command, 0, stdout=json.dumps(value))
+        result = subprocess.CompletedProcess(command, 0, stdout=json.dumps(value))
+        data.get("after", {}).get(endpoint, lambda: None)()
+        return result
 
     monkeypatch.setattr(acceptance.subprocess, "run", gh)
     return data
@@ -508,6 +510,18 @@ def test_required_checks_from_github_still_decide(own_pr):
     assert _accept()["classification"] == "failure"
 
 
+@pytest.mark.parametrize(("rule", "selected"), [
+    ("workflows", False), ("code_scanning", False), ("required_deployments", False), ("not_known_yet", False),
+    ("pull_request", True), ("non_fast_forward", True),
+])
+def test_a_rule_that_demands_evidence_counts_as_a_supplied_requirement(own_pr, rule, selected):
+    _no_required_list(own_pr)
+    own_pr["rules"][0].append({"type": rule})
+    result = _accept()
+    assert result["ok"] is selected and ("policy" in result) is selected
+    assert selected or (result["classification"] == "missing" and rule in result["detail"])
+
+
 @pytest.mark.parametrize("change", ["protected", "contexts", "graphql_rule"])
 def test_plan_refusal_with_a_protected_branch_is_not_waived(own_pr, change):
     ref = own_pr["branches/fix%2Flive"]
@@ -545,6 +559,7 @@ def test_plan_refusal_with_a_protected_branch_is_not_waived(own_pr, change):
     ("run_startup_failure", "failure", "startup_failure"),
     ("run_queued", "pending", "queued"),
     ("head_change", "stale", "changed while collecting"),
+    ("head_change_midway", "stale", "changed while collecting"),
     ("base_change", "stale", "changed while collecting"),
     ("owner_change", "stale", "changed while collecting"),
     ("status_other_head", "infra", "incomplete"),
@@ -591,6 +606,8 @@ def test_hermes_evidence_refuses(own_pr, mutation, kind, reason, public):
         "run_startup_failure": lambda: own_pr["actions/runs"].append({**run, "id": 9, "conclusion": "startup_failure"}),
         "run_queued": lambda: own_pr["actions/runs"].append({**run, "id": 9, "status": "queued", "conclusion": None}),
         "head_change": lambda: own_pr["pulls/7"]["head"].update(sha=_BASE),
+        "head_change_midway": lambda: own_pr.update(after={
+            "actions/runs": lambda: own_pr["pulls/7"]["head"].update(sha=_BASE)}),
         "base_change": lambda: own_pr["pulls/7"]["base"].update(ref="main"),
         "owner_change": lambda: own_pr["pulls/7"]["base"]["repo"].update(owner={"id": 89}),
         "status_other_head": lambda: status.update(sha=_BASE),
@@ -653,6 +670,14 @@ def test_path_filters_cannot_waive_ci_on_a_diff_github_will_not_list(own_pr):
     own_pr["pulls/7"]["changed_files"] = 3000
     own_pr["actions/runs"].clear()
     assert _accept()["classification"] == "missing"
+
+
+def test_shared_reader_itself_refuses_a_head_the_pr_has_left(own_pr):
+    """The merge gate calls it without this module's own re-read."""
+    from hermes_cli.pr_evidence import read_head
+    assert read_head(acceptance._api, "acme/repo", 7, _HEAD, "fix/live")["blockers"] == []
+    own_pr["after"] = {"actions/runs": lambda: own_pr["pulls/7"]["head"].update(sha=_BASE)}
+    assert [b["kind"] for b in read_head(acceptance._api, "acme/repo", 7, _HEAD, "fix/live")["blockers"]] == ["stale"]
 
 
 def test_disabled_workflow_owes_no_run_but_an_unlisted_one_does(own_pr):

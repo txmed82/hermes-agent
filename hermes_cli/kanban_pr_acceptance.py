@@ -195,6 +195,7 @@ def collect_acceptance(contract: str, published_pr: str | None,
             if required or not _hermes_policy(receipt, repo, number, pr, profile_home, plan_refused=True):
                 raise
             return _hermes_acceptance(receipt, repo, number, pr, profile_home)
+        demands = sorted({rule["type"] for page in rules for rule in page} - _RULES_WITHOUT_EVIDENCE)
         for page in rules:
             for rule in page:
                 if rule["type"] == "required_status_checks":
@@ -202,6 +203,9 @@ def collect_acceptance(contract: str, published_pr: str | None,
                                     for r in rule["parameters"]["required_status_checks"])
         receipt["required"] = [{"context": c, "app_id": a} for c, a in sorted(required, key=str)]
         if not required:
+            if demands:
+                receipt["detail"] = f"GitHub requires evidence this reader cannot judge: {', '.join(demands)}."
+                return receipt
             if _hermes_policy(receipt, repo, number, pr, profile_home, plan_refused=False):
                 return _hermes_acceptance(receipt, repo, number, pr, profile_home)
             receipt["detail"] = "No repository-required checks are configured; explicitly use a local-only contract for non-CI tasks."
@@ -263,6 +267,14 @@ def collect_acceptance(contract: str, published_pr: str | None,
 # Repositories of this immutable GitHub user id are judged on Hermes's own evidence when
 # GitHub supplies no required checks. A task cannot select the policy or name the owner.
 _OWNER = 169416900
+# Branch rules that shape a push or a merge without demanding a check. Any other type, known or
+# not (workflows, code_scanning, deployments), is a requirement GitHub did supply.
+_RULES_WITHOUT_EVIDENCE = frozenset({
+    "required_status_checks",  # read separately; an empty one requires nothing
+    "creation", "update", "deletion", "non_fast_forward", "required_linear_history", "required_signatures",
+    "pull_request", "merge_queue", "copilot_code_review", "commit_message_pattern", "commit_author_email_pattern",
+    "committer_email_pattern", "branch_name_pattern", "tag_name_pattern", "file_path_restriction",
+    "max_file_path_length", "file_extension_restriction", "max_file_size"})
 POLICY = "hermes-evidence"
 
 
@@ -311,8 +323,7 @@ def _hermes_acceptance(receipt: dict, repo: str, number: int, pr: dict, profile_
 
     evidence = read_head(api, repo, number, sha, branch)
     receipt.update({key: evidence[key] for key in ("checks", "review", "ci", "resolved_threads")})
-    # Re-read last: evidence for an old head is never transferable.
-    current = api(f"repos/{repo}/pulls/{number}")
+    current = evidence["pull"]  # read again after everything else
     base = current["base"]
     if (current["head"]["sha"] != sha or current["merged"] is not True or base["ref"] != branch
             or base["sha"] != pr["baseRefOid"] or base["repo"]["full_name"] != repo
