@@ -1055,6 +1055,9 @@ def _(rid, params: dict) -> dict:
     live_output = _live_slash_command_output(sid, session, base, arg)
     if live_output is not None:
         return _ok(rid, {"output": live_output or "(no output)"})
+    from hermes_cli.codex_runtime_switch import runtime_flag_args
+    if base == "model" and runtime_flag_args(arg) is None:
+        return _execute_live_slash_model(rid, sid, session, arg)
     if base in _WORKER_BLOCKED_COMMANDS and _is_snapshot_restore(arg):
         return _err(rid, 4018, "snapshot restore mutates live config/state; use command.dispatch for /backup snapshot restore")
     # Pending-input built-ins route straight to command.dispatch (some clients fail the
@@ -1085,10 +1088,7 @@ def _(rid, params: dict) -> dict:
     worker, err = _slash_worker_for(rid, sid, session)
     if err:
         return err
-    # A transcript-writing slash (/model X, /compress) claims the chat BEFORE the worker runs: the worker's CLI
-    # writes the session row first, and the live mirror's gate would refuse only after that.
-    from hermes_cli.codex_runtime_switch import runtime_flag_args  # `/model --runtime` only writes config
-    writes = base in {"compress", "compact"} or (base == "model" and bool(arg.strip()) and runtime_flag_args(arg) is None)
+    writes = base in {"compress", "compact"}
     try:
         with _transcript_claim(session) if writes and session else contextlib.nullcontext():
             output = worker.run(cmd)

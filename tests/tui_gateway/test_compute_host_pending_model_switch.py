@@ -67,14 +67,16 @@ def test_compute_host_turn_done_clears_pending_switch_on_success(monkeypatch):
     server._sessions["sid-done"] = session
     try:
         server._on_compute_host_turn_done(
-            "r1", "sid-done", session, {"type": "turn.end", "session_info_emitted": True})
+            "r1", "sid-done", session, {"type": "turn.end", "session_info_emitted": True},
+            sent_model_switch=session["pending_model_switch"])
         assert "pending_model_switch" not in session
         # An errored turn must KEEP the stash for the fail-open path.
         session["pending_model_switch"] = {"raw": "anthropic/claude-sonnet-4.6"}
         session["running"] = True
         server._on_compute_host_turn_done(
             "r1", "sid-done", session,
-            {"type": "turn.error", "message": "boom", "session_info_emitted": True})
+            {"type": "turn.error", "message": "boom", "session_info_emitted": True},
+            sent_model_switch=session["pending_model_switch"])
         assert session["pending_model_switch"]["raw"] == "anthropic/claude-sonnet-4.6"
     finally:
         server._sessions.pop("sid-done", None)

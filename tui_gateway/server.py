@@ -1396,11 +1396,16 @@ def _turn_started_at(session: dict | None) -> float | None:
     return float(inflight["started_at"]) if isinstance(inflight, dict) and inflight.get("started_at") else None
 
 
+def _visible_pending_model_switch(session: dict) -> dict:
+    pending = session.get("pending_model_switch") or {}
+    return pending if pending.get("show_pending", True) else {}
+
+
 def _live_session_identity(session: dict) -> tuple[str, str]:
     """``(model, provider)`` the live session actually runs — the same precedence ``_session_info`` reports:
     a switch queued mid-turn, the metadata mirror, the built agent, the composer override a deferred record
     carries. The profile default is the LAST resort, never the answer for a chat that made its own pick."""
-    pending = session.get("pending_model_switch") or {}
+    pending = _visible_pending_model_switch(session)
     mirror = _metadata_mirror(session)
     agent = session_runtime_view(session.get("agent"))
     override = session.get("model_override") or {}
@@ -1457,7 +1462,7 @@ def _session_info(agent, session: dict | None = None) -> dict:
         yolo, approval_mode = False, "manual"
     # A switch queued mid-turn applies at next turn start (agent.model still reads the OLD model); report the
     # pending pick so the end-of-turn settle doesn't blip the UI back first.
-    pending_switch = sess.get("pending_model_switch") or {}
+    pending_switch = _visible_pending_model_switch(sess)
     pending_model = str(pending_switch.get("display_model") or "").strip()
     pending_provider = str(pending_switch.get("display_provider") or "").strip()
     provider = mirror.get("provider", getattr(agent, "provider", ""))
