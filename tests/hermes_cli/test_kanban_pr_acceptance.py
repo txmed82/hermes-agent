@@ -371,7 +371,7 @@ def own_pr(monkeypatch):
         "repo": {"nameWithOwner": "acme/repo", "visibility": "PRIVATE", "viewerPermission": "ADMIN",
                  "owner": {"__typename": "User", "databaseId": 169416900}, "pullRequest": pr},
         "threads": [[{"isResolved": True}]],
-        "workflows": {"ci.yml": _CI_TEXT},
+        "workflows": {"ci.yml": _CI_TEXT}, "commit": {"oid": _HEAD},
         "rules": [_PLAN_ERROR.copy()], "error": f"gh: {_PLAN_MESSAGE} (HTTP 403)",
         "branches/fix%2Flive": {"name": "fix/live", "protected": False,
             "protection": {"enabled": False, "required_status_checks": {"checks": [], "contexts": []}}},
@@ -390,7 +390,8 @@ def own_pr(monkeypatch):
             "body": ("<!-- hermes-review:summary -->\n## 🪽 Hermes Review\n\n"
                      f"✅ **No blocking issues** · reviewed [`{_HEAD[:7]}`](https://github.com/acme/repo/commits/{_HEAD})"
                      " with `model`\n### Open findings (1)\n")}],
-        "pulls/7": {"head": {"sha": _HEAD}, "state": "closed", "merged": True, "merge_commit_sha": "c" * 40,
+        "pulls/7": {"number": 7, "head": {"sha": _HEAD}, "state": "closed", "merged": True, "merge_commit_sha": "c" * 40,
+                    "comments": 1, "changed_files": 1,
                     "base": {"ref": "fix/live", "sha": _BASE,
                              "repo": {"full_name": "acme/repo", "owner": {"id": 169416900}}}},
     }
@@ -405,7 +406,7 @@ def own_pr(monkeypatch):
                 "totalCount": data.get("thread_count", sum(map(len, pages))), "nodes": pages[index],
                 "pageInfo": {"hasNextPage": index + 1 < len(pages), "endCursor": str(index + 1)}}}}
         elif ".github/workflows" in query:
-            node = {"object": data["workflows"] and {"entries": [
+            node = {"head": data["commit"], "object": data["workflows"] and {"entries": [
                 {"name": n, "type": "blob", "object": {"text": t, "isTruncated": False}}
                 for n, t in data["workflows"].items()]}}
         else:
@@ -536,10 +537,11 @@ def test_plan_refusal_with_a_protected_branch_is_not_waived(own_pr, change):
     ("summary_other_app", "missing", "no Hermes Review summary"),
     ("thread", "review", "1 unresolved review thread"),
     ("thread_late_page", "review", "1 unresolved review thread"),
-    ("ci_never_ran", "missing", f"no successful CI run from {_CI}"),
+    ("ci_never_ran", "missing", f"no CI run from {_CI}"),
+    ("ci_one_of_two", "missing", "no CI run from .github/workflows/lint.yml"),
     ("ci_all_skipped", "missing", f"no successful CI run from {_CI}"),
-    ("ci_other_workflow", "missing", f"no successful CI run from {_CI}"),
-    ("ci_push_only", "missing", f"no successful CI run from {_CI}"),
+    ("ci_other_workflow", "missing", f"no CI run from {_CI}"),
+    ("ci_push_only", "missing", f"no CI run from {_CI}"),
     ("run_startup_failure", "failure", "startup_failure"),
     ("run_queued", "pending", "queued"),
     ("head_change", "stale", "changed while collecting"),
@@ -548,6 +550,8 @@ def test_plan_refusal_with_a_protected_branch_is_not_waived(own_pr, change):
     ("status_other_head", "infra", "incomplete"),
     ("checks_truncated", "infra", "incomplete"),
     ("threads_truncated", "infra", "incomplete"),
+    ("comments_truncated", "infra", "incomplete"),
+    ("files_truncated", "infra", "incomplete"),
 ])
 @pytest.mark.parametrize("public", [False, True])
 def test_hermes_evidence_refuses(own_pr, mutation, kind, reason, public):
@@ -580,6 +584,7 @@ def test_hermes_evidence_refuses(own_pr, mutation, kind, reason, public):
         "thread": lambda: own_pr.update(threads=[[{"isResolved": False}]]),
         "thread_late_page": lambda: own_pr.update(threads=[[{"isResolved": True}] * 100, [{"isResolved": False}]]),
         "ci_never_ran": lambda: (checks.remove(tests), own_pr["actions/runs"].clear()),
+        "ci_one_of_two": lambda: own_pr["workflows"].update({"lint.yml": "on: pull_request\n"}),
         "ci_all_skipped": lambda: tests.update(conclusion="skipped"),
         "ci_other_workflow": lambda: run.update(path=".github/workflows/labeler.yml"),
         "ci_push_only": lambda: run.update(event="push"),
@@ -591,6 +596,9 @@ def test_hermes_evidence_refuses(own_pr, mutation, kind, reason, public):
         "status_other_head": lambda: status.update(sha=_BASE),
         "checks_truncated": lambda: own_pr.update(total={f"commits/{_HEAD}/check-runs": 3}),
         "threads_truncated": lambda: own_pr.update(thread_count=2),
+        "comments_truncated": lambda: own_pr["pulls/7"].update(comments=2),  # the newest verdict may be missing
+        "files_truncated": lambda: (own_pr["pulls/7"].update(changed_files=2), own_pr["workflows"].update(
+            {"ci.yml": "on:\n  pull_request:\n    paths: ['docs/**']\n"})),
     }[mutation]()
     result = _accept()
     assert not result["ok"] and result["policy"] == "hermes-evidence"
@@ -615,6 +623,7 @@ def test_optional_checks_may_end_neutral_or_skipped(own_pr, conclusion):
     ("on:\n  pull_request:\n    branches-ignore: ['fix/*']", False),
     ("on:\n  pull_request:\n    types: [labeled, closed]", False),
     ("on:\n  pull_request:\n    types: [labeled, synchronize]", True),
+    ("on:\n  pull_request:\n    types: [opened, reopened]", False),  # does not start on a later push
     ("on:\n  pull_request:\n    paths: ['docs/**']", False),
     ("on:\n  pull_request:\n    paths: ['**/app.py']", True),
     ("on:\n  pull_request:\n    paths: ['src/**', '!src/*.py']", False),
@@ -629,6 +638,21 @@ def test_ci_is_owed_only_where_github_would_start_it(own_pr, on, owed):
     result = _accept()
     assert result["ok"] is not owed, result
     assert result["ci"]["expected"] == ([_CI] if owed else [])
+
+
+def test_a_workflow_that_skips_itself_needs_another_that_did_not(own_pr):
+    own_pr["workflows"]["lint.yml"] = "on: pull_request\n"
+    own_pr["actions/runs"].append({**own_pr["actions/runs"][0], "id": 9, "path": ".github/workflows/lint.yml",
+                                   "check_suite_id": 3, "conclusion": "skipped"})
+    result = _accept()
+    assert result["ok"] and result["ci"]["ran"] == [_CI], result
+
+
+def test_path_filters_cannot_waive_ci_on_a_diff_github_will_not_list(own_pr):
+    own_pr["workflows"]["ci.yml"] = "on:\n  pull_request:\n    paths: ['docs/**']\n"
+    own_pr["pulls/7"]["changed_files"] = 3000
+    own_pr["actions/runs"].clear()
+    assert _accept()["classification"] == "missing"
 
 
 def test_disabled_workflow_owes_no_run_but_an_unlisted_one_does(own_pr):
@@ -646,3 +670,5 @@ def test_repo_without_workflows_needs_only_the_review(own_pr):
     own_pr["actions/runs"].clear()
     del own_pr[f"commits/{_HEAD}/check-runs"][1]
     assert _accept()["ok"]
+    own_pr["commit"] = None  # GitHub cannot read the head, so nothing says it has no workflows
+    assert _accept()["classification"] == "infra"

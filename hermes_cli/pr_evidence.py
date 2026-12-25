@@ -18,9 +18,6 @@ ACTIONS_APP = 15368
 SUMMARY_MARKER = "<!-- hermes-review:summary -->"
 # GitHub itself treats these three as passing; the review alone must be a real success.
 PASSING = frozenset({"success", "neutral", "skipped"})
-# The activity types that announce a new head. A workflow listening only to others
-# (labeled, closed) owes no run for the code under review.
-_HEAD_EVENTS = frozenset({"opened", "synchronize", "reopened"})
 _MAX_FILES = 3000  # GitHub stops listing a PR's files here
 
 
@@ -66,8 +63,9 @@ def read_head(api, repo: str, number: int, sha: str, branch: str) -> dict:
             if verdict != "success":
                 block(verdict, f"{name}: {outcome or row.get('status') or 'no result'}")
 
-    review = _review(api, repo, number, sha, runs, block)
-    ci = _ci(api, repo, number, sha, branch, runs, block)
+    pull = api(f"repos/{repo}/pulls/{number}")
+    review = _review(api, repo, pull, sha, runs, block)
+    ci = _ci(api, repo, pull, sha, branch, runs, block)
     threads = _threads(api, repo, number)
     unresolved = [t for t in threads if t["isResolved"] is not True]
     if unresolved:
@@ -85,7 +83,7 @@ def _listing(api, endpoint: str, key: str) -> list[dict]:
     return rows
 
 
-def _review(api, repo: str, number: int, sha: str, runs: list[dict], block) -> dict | None:
+def _review(api, repo: str, pull: dict, sha: str, runs: list[dict], block) -> dict | None:
     named = [r for r in runs if r["name"] == REVIEW]
     genuine = [r for r in named if (r.get("app") or {}).get("id") == REVIEW_APP]
     if len(genuine) != len(named):
@@ -100,8 +98,11 @@ def _review(api, repo: str, number: int, sha: str, runs: list[dict], block) -> d
         block("review", f"{REVIEW} did not finish ({run['conclusion']})")
     # A check belongs to a commit, not necessarily to this PR, so the app's own summary on
     # this PR must name the head as well. Its text is private and is never recorded.
-    pages = api(f"repos/{repo}/issues/{number}/comments?per_page=100", paginate=True)
-    summaries = [c for page in pages for c in page
+    pages = api(f"repos/{repo}/issues/{pull['number']}/comments?per_page=100", paginate=True)
+    comments = [c for page in pages for c in page]
+    if len(comments) != pull["comments"]:
+        raise ValueError("Incomplete comments")  # a newer verdict could be among the missing ones
+    summaries = [c for c in comments
                  if (c.get("performed_via_github_app") or {}).get("id") == REVIEW_APP
                  and (c["body"] or "").startswith(SUMMARY_MARKER)]
     lines = max(summaries, key=lambda c: c["id"])["body"].splitlines() if summaries else []
@@ -130,7 +131,7 @@ def _threads(api, repo: str, number: int) -> list[dict]:
     return threads
 
 
-def _ci(api, repo: str, number: int, sha: str, branch: str, runs: list[dict], block) -> dict:
+def _ci(api, repo: str, pull: dict, sha: str, branch: str, runs: list[dict], block) -> dict:
     """Actions evidence: which workflows owe this PR a run, and which really ran."""
     actions = _listing(api, f"repos/{repo}/actions/runs?head_sha={sha}&per_page=100", "workflow_runs")
     for run in actions:
@@ -139,7 +140,7 @@ def _ci(api, repo: str, number: int, sha: str, branch: str, runs: list[dict], bl
             block("pending", f"workflow {run['path']}: {run['status']}")
         elif run["conclusion"] not in PASSING:
             block("failure", f"workflow {run['path']}: {run['conclusion']}")
-    triggered = _triggered_workflows(api, repo, number, sha, branch)
+    triggered = _triggered_workflows(api, repo, pull, sha, branch)
     disabled: list[str] = []
     if triggered:
         states = {w["path"]: w["state"] for w in
@@ -147,30 +148,45 @@ def _ci(api, repo: str, number: int, sha: str, branch: str, runs: list[dict], bl
         # GitHub never starts a disabled workflow. One it has not listed yet is still owed.
         disabled = [p for p in triggered if states.get(p, "").startswith("disabled")]
     expected = [p for p in triggered if p not in disabled]
-    # A run whose jobs were all skipped tested nothing, so ask for one that did work.
+    on_head = [(run["path"].split("@")[0], run) for run in actions
+               if run["event"] == "pull_request" and run["head_sha"] == sha]
+    # A workflow may skip its own jobs, but a run whose jobs were all skipped tested nothing,
+    # so each one must have started and at least one must have done work.
     worked = {(r.get("check_suite") or {}).get("id") for r in runs
               if (r.get("app") or {}).get("id") == ACTIONS_APP and r["conclusion"] == "success"}
-    ran = sorted({path for run in actions if run["event"] == "pull_request" and run["head_sha"] == sha
-                  and run["conclusion"] == "success" and run["check_suite_id"] in worked
-                  and (path := run["path"].split("@")[0]) in expected})
-    if expected and not ran:
+    ran = sorted({path for path, run in on_head if path in expected
+                  and run["conclusion"] == "success" and run["check_suite_id"] in worked})
+    absent = [path for path in expected if path not in {started for started, _ in on_head}]
+    if absent:
+        block("missing", f"no CI run from {', '.join(absent)}")
+    elif expected and not ran:
         block("missing", f"no successful CI run from {', '.join(expected)}")
     return {"expected": expected, "ran": ran, "disabled": disabled}
 
 
-def _triggered_workflows(api, repo: str, number: int, sha: str, branch: str) -> list[str]:
+def _triggered_workflows(api, repo: str, pull: dict, sha: str, branch: str) -> list[str]:
+    """Workflows in the head tree that GitHub starts whenever this PR gets a new head."""
     owner, name = repo.split("/")
     query = (f'{{repository(owner:{json.dumps(owner)},name:{json.dumps(name)}){{'
+             f'head:object(oid:"{sha}"){{oid}} '
              f'object(expression:"{sha}:.github/workflows"){{... on Tree{{entries{{'
              'name type object{... on Blob{text isTruncated}}}}}}}')
-    tree = api("graphql", query=query)["data"]["repository"]["object"]
-    files: list[str] | None = None
+    data = api("graphql", query=query)["data"]["repository"]
+    if data["head"] is None:  # else an unreadable commit would look like one without workflows
+        raise ValueError("Head commit is unreadable")
+    tree = data["object"]
+    files: list[str] = []
 
-    def changed() -> list[str]:
-        nonlocal files
-        if files is None:
-            pages = api(f"repos/{repo}/pulls/{number}/files?per_page=100", paginate=True)
-            files = [n for page in pages for f in page for n in (f["filename"], f.get("previous_filename")) if n]
+    def changed() -> list[str] | None:
+        """Every path the PR touches, or None when it has more than GitHub lists."""
+        if pull["changed_files"] >= _MAX_FILES:
+            return None
+        if not files:
+            pages = api(f"repos/{repo}/pulls/{pull['number']}/files?per_page=100", paginate=True)
+            rows = [f for page in pages for f in page]
+            if len(rows) != pull["changed_files"]:
+                raise ValueError("Incomplete changed files")
+            files.extend(n for f in rows for n in (f["filename"], f.get("previous_filename")) if n)
         return files
 
     return sorted(f".github/workflows/{e['name']}" for e in (tree or {}).get("entries", [])
@@ -179,7 +195,11 @@ def _triggered_workflows(api, repo: str, number: int, sha: str, branch: str) -> 
 
 
 def _triggers(blob: dict, branch: str, changed) -> bool:
-    """Does GitHub start this workflow for a PR into ``branch``? Unreadable means yes."""
+    """Does GitHub start this workflow for each new head of a PR into ``branch``? Unreadable means yes.
+
+    Without ``synchronize`` it starts only when a PR is opened, labeled or the like, so a head
+    pushed later legitimately has no run from it.
+    """
     text = blob.get("text")
     if text is None or blob.get("isTruncated"):
         return True
@@ -194,7 +214,7 @@ def _triggers(blob: dict, branch: str, changed) -> bool:
         if "pull_request" not in on:
             return False
         rule = on["pull_request"] or {}
-        if ("types" in rule and not _HEAD_EVENTS & set(_strings(rule["types"]))
+        if ("types" in rule and "synchronize" not in _strings(rule["types"])
                 or "branches" in rule and not _selected(rule["branches"], branch)
                 or "branches-ignore" in rule and _selected(rule["branches-ignore"], branch)):
             return False
@@ -203,7 +223,7 @@ def _triggers(blob: dict, branch: str, changed) -> bool:
     if "paths" not in rule and "paths-ignore" not in rule:
         return True
     files = changed()
-    if len(files) >= _MAX_FILES:
+    if files is None:
         return True
     try:
         if "paths" in rule:

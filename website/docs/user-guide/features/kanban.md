@@ -75,8 +75,9 @@ a merged same-repository PR on the evidence itself, using the `gh` login's admin
   and resolved);
 - every check run, commit status and Actions run on that head ended in success, neutral or
   skipped;
-- at least one Actions run did real work and succeeded, when an enabled workflow in the
-  head tree starts on `pull_request` for that base branch and the changed paths;
+- every enabled workflow in the head tree that starts on each push to a pull request into
+  that base branch, with those changed paths, started on that head, and at least one of
+  them did real work and succeeded;
 - no review thread is unresolved;
 - the head and base are unchanged when read again at the end.
 
