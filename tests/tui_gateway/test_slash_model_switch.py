@@ -173,10 +173,12 @@ def test_isolated_pick_waits_for_the_turn_that_actually_carried_it(chat, monkeyp
     server._submit_prompt_to_compute_host("earlier", SID, parent, "earlier prompt")
     assert done[0][0]["pending_model_switch"] is None
 
-    # The client can pick as soon as the host emits session.info, before the parent receives turn.end.
+    # Pantheon can pick on message.complete, before either session.info or turn.end.
     monkeypatch.setattr(server, "write_json", lambda *args: True)
-    server._relay_compute_host_rpc({"method": "event", "params": {"type": "session.info", "session_id": SID,
-        "payload": {"model": OLD[0], "provider": OLD[1], "usage": {"context_used": 370_000}}}})
+    parent["_metadata_mirror"] = {"usage": {"context_max": 500_000}}
+    server._relay_compute_host_rpc({"method": "event", "params": {"type": "message.complete", "session_id": SID,
+        "payload": {"status": "complete", "usage": {"model": OLD[0], "context_used": 370_000}}}})
+    assert parent["_metadata_mirror"]["usage"]["context_max"] == 500_000
 
     peer = PantheonPeer("Switch anyway")
     response = peer.switch()
@@ -203,3 +205,21 @@ def test_isolated_pick_waits_for_the_turn_that_actually_carried_it(chat, monkeyp
     header = _request("config.get", key="provider")["result"]
     assert (header["model"], header["provider"]) == NEW
     assert "pending_model_switch" not in parent
+
+
+def test_compute_completion_with_zero_context_clears_previous_occupancy(chat):
+    session, _, _, _ = chat
+    session["_compute_host_active"] = True
+    session["_metadata_mirror"] = {"usage": {"context_used": 370_000, "context_max": 500_000}}
+    server._mirror_compute_host_event({"type": "message.complete", "session_id": SID,
+                                       "payload": {"usage": {"context_used": 0}}})
+    assert session["_metadata_mirror"]["usage"] == {"context_used": 0, "context_max": 500_000}
+
+
+def test_compute_first_completion_keeps_reported_context_window(chat):
+    session, _, _, _ = chat
+    session["_compute_host_active"] = True
+    server._mirror_compute_host_event({"type": "message.complete", "session_id": SID, "payload": {
+        "usage": {"context_used": 370_000.0, "context_max": 600_000, "context_source": "provider_usage"}}})
+    assert session["_metadata_mirror"]["usage"] == {
+        "context_used": 370_000, "context_max": 600_000, "context_source": "provider_usage"}

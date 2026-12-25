@@ -539,7 +539,8 @@ def _pending_switch_selection_warning(model: str, provider: str, agent: Any = No
         context = selection_context_for_agent(agent)
         if agent is None and mirror:
             usage = mirror.get("usage") or {}
-            context = SelectionContext(context_tokens=usage.get("context_used"), current_model=mirror.get("model"))
+            context = SelectionContext(context_tokens=usage.get("context_used"),
+                                       current_model=usage.get("model") or mirror.get("model"))
         warning = combined_selection_warning(
             model, provider=provider or None, selection_context=context)
     except Exception:

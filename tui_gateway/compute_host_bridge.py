@@ -146,12 +146,8 @@ def _relay_compute_host_rpc(message: dict) -> bool:
         # on this process's stdio; fan it out to every connected client like a local broadcast.
         _broadcast_global_event(str(params.get("type") or ""), params.get("payload"))
         return True
-    if isinstance(params, dict) and params.get("type") == "session.info" and message.get("method") == "event":
-        session = _sessions.get(str(params.get("session_id") or ""))
-        if session is not None and (session.get("_compute_host_active") or session.get("_compute_host_turn_id")):
-            # Clients can act on session.info before turn.end reaches the parent. Guard picks and
-            # answer header refreshes from the same route/occupancy the client has just seen.
-            _apply_compute_host_metadata_mirror(session, {"session_info": params.get("payload")})
+    if isinstance(params, dict) and message.get("method") == "event":
+        _mirror_compute_host_event(params)
     if isinstance(message, dict) and isinstance(message.get("id"), str) and message.get("method") not in (None, "event"):
         # A server request minted by the child: remember it against its session until it is answered/withdrawn.
         session = _sessions.get(str((params or {}).get("session_id") or "")) if isinstance(params, dict) else None
@@ -175,6 +171,41 @@ def _relay_compute_host_rpc(message: dict) -> bool:
 
 def _history_lock(session: dict):
     return session.get("history_lock", threading.Lock())
+
+
+def _mirror_compute_host_event(params: dict) -> None:
+    """Publish occupancy before forwarding the reply that lets Pantheon open a new pick."""
+    kind = params.get("type")
+    if kind not in ("session.info", "message.complete"):
+        return
+    session = _sessions.get(str(params.get("session_id") or ""))
+    if session is None or not (session.get("_compute_host_active") or session.get("_compute_host_turn_id")):
+        return
+    info = params.get("payload")
+    if kind == "message.complete":
+        usage = _completion_context_usage(session, info)
+        if usage is None:
+            return
+        info = {"usage": usage}
+    _apply_compute_host_metadata_mirror(session, {"session_info": info})
+
+
+def _completion_context_usage(session: dict, payload) -> dict | None:
+    from math import isfinite
+
+    usage = payload.get("usage") if isinstance(payload, dict) else None
+    if not isinstance(usage, dict):
+        return None
+    used = usage.get("context_used")
+    if isinstance(used, float) and isfinite(used) and used >= 0:
+        used = int(used)
+    if isinstance(used, bool) or not isinstance(used, int) or used < 0:
+        return None
+    prior = _metadata_mirror(session).get("usage")
+    # Completion and session.info use the same usage shape. Missing optional fields do not
+    # erase the prior snapshot, and the header's top-level model/provider remain untouched.
+    reported = {key: value for key, value in usage.items() if value is not None}
+    return {**(prior if isinstance(prior, dict) else {}), **reported, "context_used": used}
 
 
 def _open_request_matches(session: dict, request_id) -> bool:
