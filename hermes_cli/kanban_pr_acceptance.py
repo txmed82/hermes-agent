@@ -16,6 +16,8 @@ import subprocess
 from pathlib import Path
 from urllib.parse import quote
 
+from hermes_cli.pr_evidence import REVIEW, REVIEW_APP, classify, read_head
+
 _REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 _PR = re.compile(r"https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/([1-9][0-9]*)")
 
@@ -190,7 +192,9 @@ def collect_acceptance(contract: str, published_pr: str | None,
             rules = _api(f"repos/{repo}/rules/branches/{quote(branch, safe='')}?per_page=100",
                          paginate=True, profile_home=profile_home)
         except _PlanLimited:
-            return _personal_acceptance(receipt, repo, number, pr, profile_home)
+            if required or not _hermes_policy(receipt, repo, number, pr, profile_home, plan_refused=True):
+                raise
+            return _hermes_acceptance(receipt, repo, number, pr, profile_home)
         for page in rules:
             for rule in page:
                 if rule["type"] == "required_status_checks":
@@ -198,6 +202,8 @@ def collect_acceptance(contract: str, published_pr: str | None,
                                     for r in rule["parameters"]["required_status_checks"])
         receipt["required"] = [{"context": c, "app_id": a} for c, a in sorted(required, key=str)]
         if not required:
+            if _hermes_policy(receipt, repo, number, pr, profile_home, plan_refused=False):
+                return _hermes_acceptance(receipt, repo, number, pr, profile_home)
             receipt["detail"] = "No repository-required checks are configured; explicitly use a local-only contract for non-CI tasks."
             return receipt
         pages = _api(f"repos/{repo}/commits/{sha}/check-runs?per_page=100&filter=latest",
@@ -224,7 +230,7 @@ def collect_acceptance(contract: str, published_pr: str | None,
             for check in selected:
                 is_run = "conclusion" in check
                 outcome = check.get("conclusion") if is_run else check["state"]
-                classification = _classify(check, sha, outcome, is_run)
+                classification = classify(check, sha, outcome, is_run)
                 outcomes.append(classification)
                 receipt["checks"].append({"name": context, "id": check["id"],
                     "url": check.get("html_url") or check.get("target_url"),
@@ -239,9 +245,8 @@ def collect_acceptance(contract: str, published_pr: str | None,
         receipt["ok"] = receipt["classification"] == "success"
         return receipt
     except _PlanLimited:
-        detail = ("Personal plan policy selected; required check or review evidence incomplete or conflicting."
-                  if "policy" in receipt else "GitHub plan limits branch rules; no verified alternative policy.")
-        receipt.update(classification="policy", detail=detail)
+        receipt.update(classification="policy",
+                       detail="GitHub plan limits branch rules; no verified alternative policy.")
         return receipt
     except _GateAuthError as exc:
         login = f"assignee profile {assignee!r}'s gh login" if assignee else "the ambient gh login"
@@ -255,124 +260,71 @@ def collect_acceptance(contract: str, published_pr: str | None,
         return receipt
 
 
-# Fork policy, scoped by immutable GitHub user and App IDs, not names supplied
-# by a task. Never infer an empty required set from a failed rules read.
-_PERSONAL_OWNER = 169416900
-_REVIEW_APP = 5660439
-_REVIEW = "Hermes Review"
+# Repositories of this immutable GitHub user id are judged on Hermes's own evidence when
+# GitHub supplies no required checks. A task cannot select the policy or name the owner.
+_OWNER = 169416900
+POLICY = "hermes-evidence"
 
 
-def _complete(rows: list, count: int) -> bool:
-    return (isinstance(rows, list) and type(count) is int and len(rows) == count
-            and all(type(row["id"]) is int and row["id"] > 0 for row in rows)
-            and len({row["id"] for row in rows}) == count)
+def _hermes_policy(receipt: dict, repo: str, number: int, pr: dict, profile_home: str | None,
+                   *, plan_refused: bool) -> bool:
+    """Select the policy for a merged same-repo PR of the pinned owner, or leave the receipt alone.
 
-
-def _personal_policy(repo: str, number: int, pr: dict, profile_home: str | None) -> dict:
-    sha, base = pr["headRefOid"], pr["baseRefOid"]
-    if (pr["state"] != "MERGED" or pr["baseRef"]["branchProtectionRule"] is not None
-            or not re.fullmatch(r"[0-9a-f]{40}", base)):
-        raise _PlanLimited
+    Only an admin login sees branch protection, so any other login's empty list proves nothing.
+    """
+    base, branch = pr.get("baseRefOid"), pr["baseRefName"]
+    if pr["state"] != "MERGED" or not pr.get("baseRef") or not re.fullmatch(r"[0-9a-f]{40}", base or ""):
+        return False
     owner, name = repo.split("/")
     query = f'''{{repository(owner:{json.dumps(owner)},name:{json.dumps(name)}){{
         nameWithOwner visibility viewerPermission owner{{__typename ... on User{{databaseId}}}}
-        head:object(expression:"{sha}:.github/workflows"){{oid}}
-        base:object(expression:"{base}:.github/workflows"){{oid}}
-        pullRequest(number:{number}){{headRefOid baseRefName baseRefOid state isCrossRepository
-          baseRef{{name target{{oid}} branchProtectionRule{{id}}}}
-          reviewThreads(first:100){{totalCount pageInfo{{hasNextPage}} nodes{{isResolved}}}}
-        }}
+        pullRequest(number:{number}){{headRefOid baseRefName baseRefOid state isCrossRepository}}
     }}}}'''
     data = _api("graphql", query=query, profile_home=profile_home)["data"]["repository"]
     current = data["pullRequest"]
-    if (data["nameWithOwner"] != repo or data["visibility"] != "PRIVATE" or data["viewerPermission"] != "ADMIN"
-            or data["owner"]["__typename"] != "User" or data["owner"]["databaseId"] != _PERSONAL_OWNER
-            or current["isCrossRepository"] is not False or current["baseRef"]["branchProtectionRule"] is not None
-            or any(current[k] != pr[k] for k in ("headRefOid", "baseRefName", "baseRefOid", "state"))
-            or data["head"] is not None or data["base"] is not None):
-        raise _PlanLimited
-    threads = current["reviewThreads"]
-    if (threads["pageInfo"]["hasNextPage"] is not False or not isinstance(threads["nodes"], list)
-            or type(threads["totalCount"]) is not int or len(threads["nodes"]) != threads["totalCount"]
-            or any(t["isResolved"] is not True for t in threads["nodes"])):
-        raise _PlanLimited
-    branch = pr["baseRefName"]
+    if (data["nameWithOwner"] != repo or data["viewerPermission"] != "ADMIN"
+            or data["owner"]["__typename"] != "User" or data["owner"]["databaseId"] != _OWNER
+            or current["isCrossRepository"] is not False
+            or any(current[k] != pr[k] for k in ("headRefOid", "baseRefName", "baseRefOid", "state"))):
+        return False
     ref = _api(f"repos/{repo}/branches/{quote(branch, safe='')}", profile_home=profile_home)
     protection = ref["protection"]
     checks = protection["required_status_checks"]
-    if (not branch or current["baseRef"]["name"] != branch or ref["name"] != branch
-            or not re.fullmatch(r"[0-9a-f]{40}", ref["commit"]["sha"])
-            or ref["commit"]["sha"] != current["baseRef"]["target"]["oid"]
-            or ref["protected"] is not False or protection["enabled"] is not False
-            or checks["enforcement_level"] != "off" or checks["checks"] != [] or checks["contexts"] != []):
-        raise _PlanLimited
-    # Job names alone cannot prove coverage for a workflow-bearing repository.
-    for route, key in (("workflows", "workflows"), (f"runs?head_sha={sha}", "workflow_runs")):
-        inventory = _api(f"repos/{repo}/actions/{route}", profile_home=profile_home)
-        if not _complete(inventory[key], inventory["total_count"]) or inventory[key]:
-            raise _PlanLimited
-    return {"policy": "personal-plan-review", "base_ref": branch, "base_sha": base,
-            "required": [{"context": _REVIEW, "app_id": _REVIEW_APP}], "resolved_threads": threads["totalCount"]}
-
-
-def _clean_summary(comments: list, repo: str, sha: str) -> bool:
-    # A check belongs to a commit, not necessarily this PR. Require the app's
-    # PR-local summary as well, without persisting its private text.
-    bodies = [c["body"] for c in comments if (c.get("performed_via_github_app") or {}).get("id") == _REVIEW_APP
-              and c["body"].startswith("<!-- hermes-review:summary -->\n")]
-    if len(bodies) != 1:
+    if ref["name"] != branch or checks["checks"] != [] or checks["contexts"] != []:
         return False
-    verdict = f"✅ **No blocking issues** · reviewed [`{sha[:7]}`](https://github.com/{repo}/commits/{sha})"
-    lines = bodies[0].splitlines()
-    return (len(lines) > 3 and lines[3].startswith(verdict)
-            and [line for line in lines if line.startswith("### Open findings")] == ["### Open findings (0)"])
+    # The plan refusal hides why a branch is protected, so then it must not be protected at all.
+    if plan_refused and (data["visibility"] != "PRIVATE" or ref["protected"] is not False
+                         or protection["enabled"] is not False):
+        return False
+    receipt.update(policy=POLICY, base_ref=branch, base_sha=base,
+                   policy_reason="GitHub's plan refuses branch rules for this repository" if plan_refused
+                   else "GitHub requires no checks on this branch",
+                   required=[{"context": REVIEW, "app_id": REVIEW_APP}])
+    return True
 
 
-def _personal_acceptance(receipt: dict, repo: str, number: int, pr: dict, profile_home: str | None) -> dict:
-    receipt.update(_personal_policy(repo, number, pr, profile_home))
-    sha = pr["headRefOid"]
-    commit = f"repos/{repo}/commits/{sha}"
-    pages = _api(f"{commit}/check-runs?per_page=100&filter=latest", paginate=True, profile_home=profile_home)
-    runs = [r for page in pages for r in page["check_runs"]]
-    if not runs or any(not _complete(runs, page["total_count"]) for page in pages):
-        raise _PlanLimited
-    # Combined status supplies the latest entry per context and a count.
-    combined = _api(f"{commit}/status?per_page=100", profile_home=profile_home)
-    statuses = combined["statuses"]
-    if (combined["sha"] != sha or not _complete(statuses, combined["total_count"])
-            or len({s["context"] for s in statuses}) != len(statuses)
-            or combined["state"] != ("success" if statuses else "pending")):
-        raise _PlanLimited
-    for is_run, rows in ((True, runs), (False, statuses)):
-        for row in rows:
-            context = row["name" if is_run else "context"]
-            if not isinstance(context, str) or not context.strip():
-                raise _PlanLimited
-            outcome = row["conclusion" if is_run else "state"]
-            observed_sha = row["head_sha"] if is_run else combined["sha"]
-            classification = _classify(row if is_run else combined, sha, outcome, is_run)
-            receipt["checks"].append({"id": row["id"], "name": context, "head_sha": observed_sha,
-                                      "classification": classification, "conclusion": outcome})
-            if classification != "success":
-                receipt["classification"] = classification
-                return receipt
-    reviews = [r for r in runs if r["name"] == _REVIEW]
-    if (len(reviews) != 1 or reviews[0]["app"]["id"] != _REVIEW_APP
-            or reviews[0]["output"]["title"] != "No blocking issues (0 open findings)"):
-        raise _PlanLimited
-    pages = _api(f"repos/{repo}/issues/{number}/comments?per_page=100", paginate=True, profile_home=profile_home)
-    comments = [c for page in pages for c in page]
-    current = _api(f"repos/{repo}/pulls/{number}", profile_home=profile_home)
+def _hermes_acceptance(receipt: dict, repo: str, number: int, pr: dict, profile_home: str | None) -> dict:
+    sha, branch = pr["headRefOid"], pr["baseRefName"]
+
+    def api(endpoint, **kwargs):
+        return _api(endpoint, profile_home=profile_home, **kwargs)
+
+    evidence = read_head(api, repo, number, sha, branch)
+    receipt.update({key: evidence[key] for key in ("checks", "review", "ci", "resolved_threads")})
+    # Re-read last: evidence for an old head is never transferable.
+    current = api(f"repos/{repo}/pulls/{number}")
     base = current["base"]
-    target = base["repo"]
-    if (current["number"] != number or current["head"]["sha"] != sha or current["state"] != "closed"
-            or current["merged"] is not True or base["ref"] != pr["baseRefName"] or base["sha"] != pr["baseRefOid"]
-            or target["full_name"] != repo or target["owner"]["id"] != _PERSONAL_OWNER
-            or target["owner"]["type"] != "User" or target["private"] is not True or target["visibility"] != "private"):
+    if (current["head"]["sha"] != sha or current["merged"] is not True or base["ref"] != branch
+            or base["sha"] != pr["baseRefOid"] or base["repo"]["full_name"] != repo
+            or base["repo"]["owner"]["id"] != _OWNER):
         receipt.update(classification="stale", detail="PR head/base changed while collecting evidence; retry.")
         return receipt
-    if not _complete(comments, current["comments"]) or not _clean_summary(comments, repo, sha):
-        raise _PlanLimited
+    receipt["merge_sha"] = current["merge_commit_sha"]
+    blockers = evidence["blockers"]
+    if blockers:
+        receipt.update(classification=blockers[0]["kind"],
+                       detail="Not clean on Hermes's own evidence: " + "; ".join(b["detail"] for b in blockers) + ".")
+        return receipt
     receipt.update(ok=True, classification="success")
     return receipt
 
@@ -395,13 +347,3 @@ def _record_unverifiable_status(receipt: dict, status: dict, sha: str, app_id: i
         "the task and workspace while this native capability is unavailable."
     )
     return classification
-
-
-def _classify(check: dict, sha: str, outcome: str | None, is_run: bool) -> str:
-    if check.get("head_sha", check.get("sha")) != sha:
-        return "stale"
-    if is_run and check.get("status") != "completed":
-        return "pending"
-    if outcome is None:
-        return "infra"
-    return {"success": "success", "failure": "failure", "error": "infra", "pending": "pending"}.get(outcome, "infra")

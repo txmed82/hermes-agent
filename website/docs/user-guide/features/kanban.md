@@ -62,16 +62,29 @@ required contexts, paginates exact-head check runs and legacy statuses, then
 re-reads the PR head/base. Optional failed/skipped telemetry does not veto accepted
 required checks. Missing, pending, failed, cancelled, timed-out, stale, skipped or
 neutral **required** evidence cannot complete the card. Neither can zero-run
-acceptance, unreadable policy or GitHub API failures. Without a verified policy,
+acceptance, unreadable policy or GitHub API failures. Apart from the policy below,
 a repository without required checks needs a local-only contract.
 
-This fork also pins a policy for one personal owner. Only GitHub's explicit Pro
-plan refusal on branch rules can select it. It requires an admin read, a merged
-same-repository PR, a private unprotected base, no Actions workflows or head runs,
-and successful exact-head checks and statuses. The pinned Hermes Review app must
-report zero open findings on both the check and the PR summary. All review threads
-must be resolved; truncated evidence blocks completion. A generic 403 or an empty
-rules response never selects this policy.
+This fork also pins a policy (`hermes-evidence`) for the repositories of one personal
+owner. It applies when GitHub gives no usable list of required checks: its plan refuses
+branch rules on a private repository, or the branch requires no checks. Hermes then judges
+a merged same-repository PR on the evidence itself, using the `gh` login's admin read:
+
+- the pinned Hermes Review app succeeded on the exact head, and its summary on the PR
+  says there are no blocking issues for that head (smaller findings may have been answered
+  and resolved);
+- every check run, commit status and Actions run on that head ended in success, neutral or
+  skipped;
+- at least one Actions run did real work and succeeded, when an enabled workflow in the
+  head tree starts on `pull_request` for that base branch and the changed paths;
+- no review thread is unresolved;
+- the head and base are unchanged when read again at the end.
+
+The receipt names the policy, why it applied, and the evidence: checks, review, CI
+workflows expected, run and disabled, and the resolved thread count. Truncated evidence
+blocks completion. A generic 403 never selects this policy, and a list GitHub does supply
+always decides instead. `hermes_cli/pr_evidence.py` holds this definition of a clean PR so
+a merge gate can use the same one.
 
 `gh` must have read access to the evidence; the gate performs no remote writes.
 Acceptance reads run as the **assignee profile's** `gh` login — its `GH_TOKEN` /
