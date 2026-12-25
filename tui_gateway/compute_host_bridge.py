@@ -145,6 +145,12 @@ def _relay_compute_host_rpc(message: dict) -> bool:
         # on this process's stdio; fan it out to every connected client like a local broadcast.
         _broadcast_global_event(str(params.get("type") or ""), params.get("payload"))
         return True
+    if isinstance(params, dict) and params.get("type") == "session.info" and message.get("method") == "event":
+        session = _sessions.get(str(params.get("session_id") or ""))
+        if session is not None and (session.get("_compute_host_active") or session.get("_compute_host_turn_id")):
+            # Clients can act on session.info before turn.end reaches the parent. Guard picks and
+            # answer header refreshes from the same route/occupancy the client has just seen.
+            _apply_compute_host_metadata_mirror(session, {"session_info": params.get("payload")})
     if isinstance(message, dict) and isinstance(message.get("id"), str) and message.get("method") not in (None, "event"):
         # A server request minted by the child: remember it against its session until it is answered/withdrawn.
         session = _sessions.get(str((params or {}).get("session_id") or "")) if isinstance(params, dict) else None

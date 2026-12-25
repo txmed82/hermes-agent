@@ -144,11 +144,15 @@ def _stash_pending_model_switch(rid, key, value, session, confirmed, parsed, *, 
     if not confirmed and not is_reset:
         # A bare pick resolves against the live provider at turn start; guard on that same provider
         # here, or a provider-keyed price check passes now and drops the queued pick later.
-        agent = session.get("agent")
+        # A serving-process agent can still exist after isolated inference began; its cache size
+        # and provider are not authoritative. Match the route and occupancy the child reported.
+        host_owned = session.get("_compute_host_active") or session.get("_compute_host_turn_id")
+        agent = None if host_owned else session.get("agent")
         mirror = _metadata_mirror(session) if agent is None else {}
         guard_provider = (pending_provider or getattr(agent, "provider", "") or mirror.get("provider")
                           or _session_default_route(session)[1])
         pending_warning = _pending_switch_selection_warning(pending_model, guard_provider, agent, mirror=mirror)
+
         if pending_warning is not None:
             return _cfgset_model_ok(rid, key, pending_model, pending_warning, pending_warning, deferred=False)
     # Structured picker consumers keep their existing preview; slash clients show the live route.
