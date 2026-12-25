@@ -399,6 +399,7 @@ def own_pr(monkeypatch):
                 "actions/workflows": "workflows"}
 
     def graphql(query):
+        assert query.count("{") == query.count("}"), query  # GitHub refuses an unbalanced document
         if "reviewThreads" in query:
             pages = data["threads"]
             index = int(query.split('after:"')[1].split('"')[0]) if "after:" in query else 0
