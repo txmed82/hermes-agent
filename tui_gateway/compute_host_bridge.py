@@ -191,17 +191,21 @@ def _mirror_compute_host_event(params: dict) -> None:
 
 
 def _completion_context_usage(session: dict, payload) -> dict | None:
+    from math import isfinite
+
     usage = payload.get("usage") if isinstance(payload, dict) else None
     if not isinstance(usage, dict):
         return None
     used = usage.get("context_used")
+    if isinstance(used, float) and isfinite(used) and used >= 0:
+        used = int(used)
     if isinstance(used, bool) or not isinstance(used, int) or used < 0:
         return None
     prior = _metadata_mirror(session).get("usage")
-    merged = {**(prior if isinstance(prior, dict) else {}), "context_used": used}
-    if isinstance(usage.get("model"), str) and usage["model"]:
-        merged["model"] = usage["model"]
-    return merged
+    # Completion and session.info use the same usage shape. Missing optional fields do not
+    # erase the prior snapshot, and the header's top-level model/provider remain untouched.
+    reported = {key: value for key, value in usage.items() if value is not None}
+    return {**(prior if isinstance(prior, dict) else {}), **reported, "context_used": used}
 
 
 def _open_request_matches(session: dict, request_id) -> bool:

@@ -214,3 +214,12 @@ def test_compute_completion_with_zero_context_clears_previous_occupancy(chat):
     server._mirror_compute_host_event({"type": "message.complete", "session_id": SID,
                                        "payload": {"usage": {"context_used": 0}}})
     assert session["_metadata_mirror"]["usage"] == {"context_used": 0, "context_max": 500_000}
+
+
+def test_compute_first_completion_keeps_reported_context_window(chat):
+    session, _, _, _ = chat
+    session["_compute_host_active"] = True
+    server._mirror_compute_host_event({"type": "message.complete", "session_id": SID, "payload": {
+        "usage": {"context_used": 370_000.0, "context_max": 600_000, "context_source": "provider_usage"}}})
+    assert session["_metadata_mirror"]["usage"] == {
+        "context_used": 370_000, "context_max": 600_000, "context_source": "provider_usage"}
