@@ -357,50 +357,93 @@ _PLAN_ERROR = {"status": "403", "message": _PLAN_MESSAGE,
 _URL = "https://github.com/acme/repo/pull/7"
 
 
-@pytest.fixture
-def private_pr(monkeypatch):
-    head, base, tip = "a" * 40, "b" * 40, "c" * 40
-    pr = {"headRefOid": head, "baseRefName": "fix/live", "baseRefOid": base, "state": "MERGED",
-          "isCrossRepository": False, "baseRef": {"name": "fix/live", "target": {"oid": tip},
-                                                   "branchProtectionRule": None},
-          "reviewThreads": {"totalCount": 1, "pageInfo": {"hasNextPage": False},
-                            "nodes": [{"isResolved": True}]}}
-    repo = {"nameWithOwner": "acme/repo", "visibility": "PRIVATE", "viewerPermission": "ADMIN",
-            "owner": {"__typename": "User", "databaseId": 169416900}, "pullRequest": pr}
-    data = {"graphql": {"data": {"repository": repo}}, "rules": [_PLAN_ERROR.copy()],
-            "error": f"gh: {_PLAN_MESSAGE} (HTTP 403)"}
+_HEAD, _BASE = "a" * 40, "b" * 40
+_CI = ".github/workflows/ci.yml"
+_CI_TEXT = "on:\n  pull_request:\n    branches: ['fix/**']\njobs: {}\n"
 
-    data.update({
-        "branches/fix%2Flive": {"name": "fix/live", "protected": False, "commit": {"sha": tip},
-            "protection": {"enabled": False, "required_status_checks": {
-                "enforcement_level": "off", "checks": [], "contexts": []}}},
-        "trees": {"data": {"repository": {"head": None, "base": None}}},
-        "actions/workflows": {"total_count": 0, "workflows": []},
-        "actions/runs": {"total_count": 0, "workflow_runs": []},
-        f"commits/{head}/check-runs": [{"total_count": 1, "check_runs": [{
-            "id": 42, "name": "Hermes Review", "app": {"id": 5660439}, "head_sha": head,
-            "status": "completed", "conclusion": "success",
-            "output": {"title": "No blocking issues (0 open findings)"}}]}],
-        f"commits/{head}/status": {"sha": head, "total_count": 0, "statuses": [], "state": "pending"},
-        "issues/7/comments": [[{"id": 5, "performed_via_github_app": {"id": 5660439},
+
+@pytest.fixture
+def own_pr(monkeypatch):
+    """A merged PR in a private repo of the pinned owner: plan refuses rules, CI and review green."""
+    pr = {"headRefOid": _HEAD, "baseRefName": "fix/live", "baseRefOid": _BASE, "state": "MERGED",
+          "isCrossRepository": False, "baseRef": {"branchProtectionRule": None}}
+    data = {
+        "repo": {"nameWithOwner": "acme/repo", "visibility": "PRIVATE", "viewerPermission": "ADMIN",
+                 "owner": {"__typename": "User", "databaseId": 169416900}, "pullRequest": pr},
+        "threads": [[{"isResolved": True}]],
+        "workflows": {"ci.yml": _CI_TEXT}, "commit": {"oid": _HEAD},
+        "rules": [_PLAN_ERROR.copy()], "error": f"gh: {_PLAN_MESSAGE} (HTTP 403)",
+        "branches/fix%2Flive": {"name": "fix/live", "protected": False,
+            "protection": {"enabled": False, "required_status_checks": {"checks": [], "contexts": []}}},
+        f"commits/{_HEAD}/check-runs": [
+            {"id": 42, "name": "Hermes Review", "app": {"id": 5660439}, "head_sha": _HEAD,
+             "check_suite": {"id": 1}, "status": "completed", "conclusion": "success"},
+            {"id": 43, "name": "tests", "app": {"id": 15368}, "head_sha": _HEAD,
+             "check_suite": {"id": 2}, "status": "completed", "conclusion": "success"}],
+        f"commits/{_HEAD}/status": {"sha": _HEAD, "total_count": 0, "statuses": [], "state": "pending"},
+        "actions/runs": [{"id": 7, "path": _CI, "event": "pull_request", "head_sha": _HEAD,
+                          "check_suite_id": 2, "status": "completed", "conclusion": "success"}],
+        "actions/workflows": [{"id": 8, "path": _CI, "state": "active"}],
+        "pulls/7/files": [{"filename": "src/app.py"}],
+        # A minor finding that was answered and resolved still shows as open in the summary's count.
+        "issues/7/comments": [{"id": 5, "performed_via_github_app": {"id": 5660439},
             "body": ("<!-- hermes-review:summary -->\n## 🪽 Hermes Review\n\n"
-                     f"✅ **No blocking issues** · reviewed [`{head[:7]}`](https://github.com/acme/repo/commits/{head})"
-                     " with `model`\n### Open findings (0)\n")}]],
-        "pulls/7": {"number": 7, "head": {"sha": head}, "state": "closed", "merged": True, "comments": 1,
-                    "base": {"ref": "fix/live", "sha": base, "repo": {"full_name": "acme/repo",
-                             "private": True, "visibility": "private", "owner": {"type": "User", "id": 169416900}}}},
-    })
+                     f"✅ **No blocking issues** · reviewed [`{_HEAD[:7]}`](https://github.com/acme/repo/commits/{_HEAD})"
+                     " with `model`\n### Open findings (1)\n")}],
+        "pulls/7": {"number": 7, "head": {"sha": _HEAD}, "state": "closed", "merged": True, "merge_commit_sha": "c" * 40,
+                    "comments": 1, "changed_files": 1,
+                    "base": {"ref": "fix/live", "sha": _BASE,
+                             "repo": {"full_name": "acme/repo", "owner": {"id": 169416900}}}},
+    }
+    listings = {f"commits/{_HEAD}/check-runs": "check_runs", "actions/runs": "workflow_runs",
+                "actions/workflows": "workflows"}
+
+    def graphql(query):
+        assert query.count("{") == query.count("}"), query  # GitHub refuses an unbalanced document
+        if "reviewThreads" in query:
+            pages = data["threads"]
+            index = int(query.split('after:"')[1].split('"')[0]) if "after:" in query else 0
+            node = {"pullRequest": {"reviewThreads": {
+                "totalCount": data.get("thread_count", sum(map(len, pages))), "nodes": pages[index],
+                "pageInfo": {"hasNextPage": index + 1 < len(pages), "endCursor": str(index + 1)}}}}
+        elif ".github/workflows" in query:
+            node = {"head": data["commit"], "object": data["workflows"] and {"entries": [
+                {"name": n, "type": "blob", "object": {"text": t, "isTruncated": False}}
+                for n, t in data["workflows"].items()]}}
+        else:
+            node = data["repo"]
+        return {"data": {"repository": node}}
 
     def gh(command, **kwargs):
         endpoint = command[2].removeprefix("repos/acme/repo/").split("?")[0]
         if endpoint == "rules/branches/fix%2Flive" and data["error"]:
             raise subprocess.CalledProcessError(1, command, output=json.dumps(data["rules"]), stderr=data["error"])
-        if endpoint == "graphql" and "reviewThreads" in command[-1]:
-            repo.update(data["trees"]["data"]["repository"])
-        return subprocess.CompletedProcess(command, 0, stdout=json.dumps(data[endpoint]))
+        if endpoint == "graphql":
+            value = graphql(command[-1])
+        elif endpoint == "rules/branches/fix%2Flive":
+            value = data["rules"]
+        elif endpoint in listings:
+            rows = data[endpoint]
+            value = [{"total_count": data.get("total", {}).get(endpoint, len(rows)), listings[endpoint]: rows}]
+        else:
+            value = [data[endpoint]] if "--paginate" in command else data[endpoint]
+        result = subprocess.CompletedProcess(command, 0, stdout=json.dumps(value))
+        data.get("after", {}).get(endpoint, lambda: None)()
+        return result
 
     monkeypatch.setattr(acceptance.subprocess, "run", gh)
     return data
+
+
+def _no_required_list(data):
+    """The other way GitHub gives nothing usable: a public branch whose rules require no checks."""
+    data.update(error=None, rules=[[{"type": "deletion"}]])
+    data["repo"]["visibility"] = "PUBLIC"
+    data["branches/fix%2Flive"]["protected"] = True
+
+
+def _accept():
+    return acceptance.collect_acceptance(_URL, _URL)
 
 
 @pytest.mark.parametrize(("body", "error", "kind"), [
@@ -411,93 +454,247 @@ def private_pr(monkeypatch):
     ([], "gh: API rate limit exceeded (HTTP 403)", "infra"),
     ([], "gh: private diagnostic (HTTP 429)", "infra"),
 ])
-def test_rules_refusal_requires_exact_plan_evidence(private_pr, body, error, kind):
-    private_pr.update(rules=body, error=error)
-    private_pr["graphql"]["data"]["repository"]["visibility"] = "PUBLIC"
-    result = acceptance.collect_acceptance(_URL, _URL)
+def test_rules_refusal_requires_exact_plan_evidence(own_pr, body, error, kind):
+    own_pr.update(rules=body, error=error)
+    own_pr["repo"]["visibility"] = "PUBLIC"
+    result = _accept()
     assert not result["ok"] and result["classification"] == kind
     assert "private diagnostic" not in json.dumps(result)
 
 
-def test_merged_personal_policy_receipt(private_pr):
-    result = acceptance.collect_acceptance(_URL, _URL)
+@pytest.mark.parametrize("public", [False, True])
+def test_own_repo_without_required_checks_accepts_on_hermes_evidence(own_pr, public):
+    if public:
+        _no_required_list(own_pr)
+    result = _accept()
     assert result["ok"], result
-    assert result["policy"] == "personal-plan-review"
+    assert result["policy"] == "hermes-evidence"
+    assert ("no checks" if public else "plan") in result["policy_reason"]
     assert result["required"] == [{"context": "Hermes Review", "app_id": 5660439}]
-    assert result["checks"][0]["id"] == 42
-    assert result["head_sha"] == "a" * 40 and result["base_ref"] == "fix/live"
+    assert [(c["name"], c["conclusion"]) for c in result["checks"]] == [("Hermes Review", "success"), ("tests", "success")]
+    assert result["review"] == {"id": 42, "app_id": 5660439, "head_sha": _HEAD, "conclusion": "success"}
+    assert result["ci"] == {"expected": [_CI], "ran": [_CI], "disabled": []}
+    assert (result["head_sha"], result["base_ref"], result["merge_sha"]) == (_HEAD, "fix/live", "c" * 40)
     assert result["resolved_threads"] == 1
 
 
 @pytest.mark.parametrize(("key", "value"), [
     ("owner", {"databaseId": 169416900, "__typename": "Organization"}),
     ("owner", {"databaseId": 89, "__typename": "User"}), ("viewerPermission", "READ"),
-    ("nameWithOwner", "other/repo"), ("visibility", "PUBLIC"),
-    ("pullRequest.state", "OPEN"), ("pullRequest.isCrossRepository", True),
-    ("pullRequest.baseRef.branchProtectionRule", {"requiredStatusChecks": [{"context": "ci"}]}),
-    ("pullRequest.baseRef.target.oid", "d" * 40), ("pullRequest.baseRef.name", "main"),
-    ("pullRequest.reviewThreads.nodes", [{"isResolved": False}]),
-    ("pullRequest.reviewThreads.totalCount", 2), ("pullRequest.reviewThreads.pageInfo.hasNextPage", True),
+    ("nameWithOwner", "other/repo"), ("pullRequest.state", "OPEN"), ("pullRequest.isCrossRepository", True),
+    ("pullRequest.baseRef", None),
 ])
-def test_plan_does_not_waive_identity_protection_or_review(private_pr, key, value):
-    node = private_pr["graphql"]["data"]["repository"]
+@pytest.mark.parametrize("public", [False, True])
+def test_policy_is_only_for_merged_same_repo_prs_of_the_pinned_owner(own_pr, key, value, public):
+    if public:
+        _no_required_list(own_pr)
+    node = own_pr["repo"]
     *path, field = key.split(".")
     for part in path:
         node = node[part]
     node[field] = value
-    assert not acceptance.collect_acceptance(_URL, _URL)["ok"]
+    result = _accept()
+    assert not result["ok"] and "policy" not in result
+    assert result["classification"] == ("missing" if public else "policy")
 
 
-@pytest.mark.parametrize("mutation", [
-    "protected", "required", "no_policy", "workflow", "head_workflow", "run", "missing", "partial",
-    "wrong_app", "open_finding", "stale", "summary", "summary_app", "head_change", "base_change",
-    "status_partial", "status_pending", "status_failure", "status_stale", "missing_head",
+def test_required_checks_from_github_still_decide(own_pr):
+    """A supplied list keeps its own rule: only the required check counts, nothing else vetoes."""
+    _no_required_list(own_pr)
+    own_pr["rules"] = [[{"type": "required_status_checks", "parameters": {
+        "required_status_checks": [{"context": "tests", "integration_id": 15368}]}}]]
+    own_pr[f"commits/{_HEAD}/statuses"] = []
+    own_pr[f"commits/{_HEAD}/check-runs"][0]["conclusion"] = "failure"
+    result = _accept()
+    assert result["ok"] and "policy" not in result
+    own_pr[f"commits/{_HEAD}/check-runs"][1]["conclusion"] = "failure"
+    assert _accept()["classification"] == "failure"
+
+
+@pytest.mark.parametrize(("rule", "selected"), [
+    ("workflows", False), ("code_scanning", False), ("required_deployments", False), ("not_known_yet", False),
+    ("pull_request", True), ("non_fast_forward", True),
 ])
-def test_plan_rejects_incomplete_or_conflicting_evidence(private_pr, mutation):
-    head = "a" * 40
-    ref = private_pr["branches/fix%2Flive"]
-    page = private_pr[f"commits/{head}/check-runs"][0]
-    review = page["check_runs"][0]
-    summary = private_pr["issues/7/comments"][0][0]
-    status = private_pr[f"commits/{head}/status"]
-    pr = private_pr["pulls/7"]
-    changes = {
-        "protected": lambda: ref.update(protected=True),
-        "required": lambda: ref["protection"]["required_status_checks"].update(contexts=["extra"]),
-        "no_policy": lambda: private_pr.update(error=None, **{"rules/branches/fix%2Flive": [[]]}),
-        "workflow": lambda: private_pr["actions/workflows"].update(total_count=1, workflows=[{"id": 1}]),
-        "head_workflow": lambda: private_pr["trees"]["data"]["repository"].update(head={"oid": head}),
-        "run": lambda: private_pr["actions/runs"].update(total_count=1),
-        "missing": lambda: page.update(total_count=0, check_runs=[]),
-        "partial": lambda: page.update(total_count=2),
-        "wrong_app": lambda: review.update(app={"id": 7}),
-        "open_finding": lambda: review["output"].update(title="No blocking issues (1 open finding)"),
-        "stale": lambda: review.update(head_sha="b" * 40),
-        "summary": lambda: summary.update(body=summary["body"].replace("(0)", "(1)")),
-        "summary_app": lambda: summary.update(performed_via_github_app=None),
-        "head_change": lambda: pr["head"].update(sha="b" * 40),
-        "base_change": lambda: pr["base"].update(ref="main"),
-        "status_partial": lambda: status.update(total_count=1),
-        "status_pending": lambda: status.update(total_count=1, statuses=[{"id": 19, "context": "ci", "state": "pending"}]),
-        "status_failure": lambda: status.update(total_count=1, state="failure", statuses=[{"id": 19, "context": "ci", "state": "failure"}]),
-        "status_stale": lambda: status.update(sha="b" * 40),
-        "missing_head": lambda: (review.pop("head_sha"), review.update(sha=head)),
-    }
-    changes[mutation]()
-    result = acceptance.collect_acceptance(_URL, _URL)
-    assert not result["ok"]
-    if mutation in {"wrong_app", "summary", "partial"}:
-        assert result["policy"] == "personal-plan-review"
-        assert "evidence" in result["detail"] and "no verified alternative" not in result["detail"]
+def test_a_rule_that_demands_evidence_counts_as_a_supplied_requirement(own_pr, rule, selected):
+    _no_required_list(own_pr)
+    own_pr["rules"][0].append({"type": rule})
+    result = _accept()
+    assert result["ok"] is selected and ("policy" in result) is selected
+    assert selected or (result["classification"] == "missing" and rule in result["detail"])
 
 
-@pytest.mark.parametrize("conclusion", ["success", "neutral", "skipped", "failure", None])
-@pytest.mark.parametrize("extra", [True, False])
-def test_plan_requires_every_check_to_succeed(private_pr, conclusion, extra):
-    page = private_pr[f"commits/{'a' * 40}/check-runs"][0]
-    if extra:
-        page["check_runs"].append({**page["check_runs"][0], "id": 43, "name": "ci"})
-        page["total_count"] += 1
-    page["check_runs"][-1].update(conclusion=conclusion, status="completed" if conclusion else "in_progress")
-    result = acceptance.collect_acceptance(_URL, _URL)
-    assert result["ok"] is (conclusion == "success")
+@pytest.mark.parametrize("change", ["protected", "contexts", "graphql_rule"])
+def test_plan_refusal_with_a_protected_branch_is_not_waived(own_pr, change):
+    ref = own_pr["branches/fix%2Flive"]
+    if change == "protected":
+        ref["protected"] = True
+    elif change == "contexts":
+        ref["protection"]["required_status_checks"]["contexts"] = ["extra"]
+    else:
+        own_pr["repo"]["pullRequest"]["baseRef"]["branchProtectionRule"] = {
+            "requiredStatusChecks": [{"context": "ci"}]}
+    result = _accept()
+    assert result["classification"] == "policy" and "policy" not in result
+
+
+@pytest.mark.parametrize(("mutation", "kind", "reason"), [
+    ("check_failed", "failure", "tests: failure"),
+    ("check_cancelled", "infra", "tests: cancelled"),
+    ("check_pending", "pending", "tests: in_progress"),
+    ("status_failed", "failure", "deploy: failure"),
+    ("status_pending", "pending", "deploy: pending"),
+    ("review_missing", "missing", "no Hermes Review on this head"),
+    ("review_other_app", "review", "another app"),
+    ("review_unfinished", "review", "did not finish (neutral)"),
+    ("review_blocking", "failure", "reports blocking issues"),
+    ("review_old_head", "stale", "Hermes Review"),
+    ("summary_old_head", "missing", "no Hermes Review summary"),
+    ("summary_other_app", "missing", "no Hermes Review summary"),
+    ("thread", "review", "1 unresolved review thread"),
+    ("thread_late_page", "review", "1 unresolved review thread"),
+    ("ci_never_ran", "missing", f"no CI run from {_CI}"),
+    ("ci_one_of_two", "missing", "no CI run from .github/workflows/lint.yml"),
+    ("ci_all_skipped", "missing", f"no successful CI run from {_CI}"),
+    ("ci_other_workflow", "missing", f"no CI run from {_CI}"),
+    ("ci_push_only", "missing", f"no CI run from {_CI}"),
+    ("run_startup_failure", "failure", "startup_failure"),
+    ("run_queued", "pending", "queued"),
+    ("head_change", "stale", "changed while collecting"),
+    ("head_change_midway", "stale", "changed while collecting"),
+    ("base_change", "stale", "changed while collecting"),
+    ("owner_change", "stale", "changed while collecting"),
+    ("status_other_head", "infra", "incomplete"),
+    ("checks_truncated", "infra", "incomplete"),
+    ("threads_truncated", "infra", "incomplete"),
+    ("comments_truncated", "infra", "incomplete"),
+    ("files_truncated", "infra", "incomplete"),
+])
+@pytest.mark.parametrize("public", [False, True])
+def test_hermes_evidence_refuses(own_pr, mutation, kind, reason, public):
+    if public:
+        _no_required_list(own_pr)
+    checks = own_pr[f"commits/{_HEAD}/check-runs"]
+    review, tests = checks
+    status, summary, run = own_pr[f"commits/{_HEAD}/status"], own_pr["issues/7/comments"][0], own_pr["actions/runs"][0]
+
+    def commit_status(state):
+        status.update(total_count=1, state=state, statuses=[{"id": 19, "context": "deploy", "state": state}])
+
+    def blocking():
+        review["conclusion"] = "failure"
+        summary["body"] = summary["body"].replace("✅ **No blocking issues**", "❌ **1 blocking issue**, merge is blocked")
+
+    {
+        "check_failed": lambda: tests.update(conclusion="failure"),
+        "check_cancelled": lambda: tests.update(conclusion="cancelled"),
+        "check_pending": lambda: tests.update(status="in_progress", conclusion=None),
+        "status_failed": lambda: commit_status("failure"),
+        "status_pending": lambda: commit_status("pending"),
+        "review_missing": lambda: checks.remove(review),
+        "review_other_app": lambda: review.update(app={"id": 15368}),
+        "review_unfinished": lambda: review.update(conclusion="neutral"),
+        "review_blocking": blocking,
+        "review_old_head": lambda: review.update(head_sha=_BASE),
+        "summary_old_head": lambda: summary.update(body=summary["body"].replace("a" * 7, "b" * 7)),
+        "summary_other_app": lambda: summary.update(performed_via_github_app=None),
+        "thread": lambda: own_pr.update(threads=[[{"isResolved": False}]]),
+        "thread_late_page": lambda: own_pr.update(threads=[[{"isResolved": True}] * 100, [{"isResolved": False}]]),
+        "ci_never_ran": lambda: (checks.remove(tests), own_pr["actions/runs"].clear()),
+        "ci_one_of_two": lambda: own_pr["workflows"].update({"lint.yml": "on: pull_request\n"}),
+        "ci_all_skipped": lambda: tests.update(conclusion="skipped"),
+        "ci_other_workflow": lambda: run.update(path=".github/workflows/labeler.yml"),
+        "ci_push_only": lambda: run.update(event="push"),
+        "run_startup_failure": lambda: own_pr["actions/runs"].append({**run, "id": 9, "conclusion": "startup_failure"}),
+        "run_queued": lambda: own_pr["actions/runs"].append({**run, "id": 9, "status": "queued", "conclusion": None}),
+        "head_change": lambda: own_pr["pulls/7"]["head"].update(sha=_BASE),
+        "head_change_midway": lambda: own_pr.update(after={
+            "actions/runs": lambda: own_pr["pulls/7"]["head"].update(sha=_BASE)}),
+        "base_change": lambda: own_pr["pulls/7"]["base"].update(ref="main"),
+        "owner_change": lambda: own_pr["pulls/7"]["base"]["repo"].update(owner={"id": 89}),
+        "status_other_head": lambda: status.update(sha=_BASE),
+        "checks_truncated": lambda: own_pr.update(total={f"commits/{_HEAD}/check-runs": 3}),
+        "threads_truncated": lambda: own_pr.update(thread_count=2),
+        "comments_truncated": lambda: own_pr["pulls/7"].update(comments=2),  # the newest verdict may be missing
+        "files_truncated": lambda: (own_pr["pulls/7"].update(changed_files=2), own_pr["workflows"].update(
+            {"ci.yml": "on:\n  pull_request:\n    paths: ['docs/**']\n"})),
+    }[mutation]()
+    result = _accept()
+    assert not result["ok"] and result["policy"] == "hermes-evidence"
+    assert result["classification"] == kind, result
+    assert reason in result["detail"]
+
+
+@pytest.mark.parametrize("conclusion", ["neutral", "skipped"])
+def test_optional_checks_may_end_neutral_or_skipped(own_pr, conclusion):
+    checks = own_pr[f"commits/{_HEAD}/check-runs"]
+    checks.append({**checks[1], "id": 44, "name": "docs", "conclusion": conclusion})
+    assert _accept()["ok"]
+
+
+@pytest.mark.parametrize(("on", "owed"), [
+    ("on: pull_request", True), ("on: [push, pull_request]", True), ("on:\n  pull_request:", True),
+    ("on: push", False), ("on: pull_request_target", False), ("on:\n  push:\n  # pull_request later", False),
+    ("on:\n  pull_request:\n    branches: [main]", False),
+    ("on:\n  pull_request:\n    branches: ['*']", False),  # one star does not cross the slash in fix/live
+    ("on:\n  pull_request:\n    branches: ['**', '!fix/**']", False),
+    ("on:\n  pull_request:\n    branches: ['!fix/**', 'fix/l?ive']", True),
+    ("on:\n  pull_request:\n    branches-ignore: ['fix/*']", False),
+    ("on:\n  pull_request:\n    types: [labeled, closed]", False),
+    ("on:\n  pull_request:\n    types: [labeled, synchronize]", True),
+    ("on:\n  pull_request:\n    types: [opened, reopened]", False),  # does not start on a later push
+    ("on:\n  pull_request:\n    paths: ['docs/**']", False),
+    ("on:\n  pull_request:\n    paths: ['**/app.py']", True),
+    ("on:\n  pull_request:\n    paths: ['src/**', '!src/*.py']", False),
+    ("on:\n  pull_request:\n    paths-ignore: ['src/*.py']", False),
+    ("on:\n  pull_request:\n    paths-ignore: ['*.py']", True),
+    ("on: {pull_request: [", True), ("on:\n  pull_request:\n    branches: ['[z-a]']", True),  # unreadable
+])
+def test_ci_is_owed_only_where_github_would_start_it(own_pr, on, owed):
+    own_pr["workflows"] = {"ci.yml": on + "\n", "README.md": "on: pull_request"}
+    own_pr["actions/runs"].clear()
+    del own_pr[f"commits/{_HEAD}/check-runs"][1]
+    result = _accept()
+    assert result["ok"] is not owed, result
+    assert result["ci"]["expected"] == ([_CI] if owed else [])
+
+
+def test_a_workflow_that_skips_itself_needs_another_that_did_not(own_pr):
+    own_pr["workflows"]["lint.yml"] = "on: pull_request\n"
+    own_pr["actions/runs"].append({**own_pr["actions/runs"][0], "id": 9, "path": ".github/workflows/lint.yml",
+                                   "check_suite_id": 3, "conclusion": "skipped"})
+    result = _accept()
+    assert result["ok"] and result["ci"]["ran"] == [_CI], result
+
+
+def test_path_filters_cannot_waive_ci_on_a_diff_github_will_not_list(own_pr):
+    own_pr["workflows"]["ci.yml"] = "on:\n  pull_request:\n    paths: ['docs/**']\n"
+    own_pr["pulls/7"]["changed_files"] = 3000
+    own_pr["actions/runs"].clear()
+    assert _accept()["classification"] == "missing"
+
+
+def test_shared_reader_itself_refuses_a_head_the_pr_has_left(own_pr):
+    """The merge gate calls it without this module's own re-read."""
+    from hermes_cli.pr_evidence import read_head
+    assert read_head(acceptance._api, "acme/repo", 7, _HEAD, "fix/live")["blockers"] == []
+    own_pr["after"] = {"actions/runs": lambda: own_pr["pulls/7"]["head"].update(sha=_BASE)}
+    assert [b["kind"] for b in read_head(acceptance._api, "acme/repo", 7, _HEAD, "fix/live")["blockers"]] == ["stale"]
+
+
+def test_disabled_workflow_owes_no_run_but_an_unlisted_one_does(own_pr):
+    own_pr["actions/runs"].clear()
+    del own_pr[f"commits/{_HEAD}/check-runs"][1]
+    own_pr["actions/workflows"][0]["state"] = "disabled_manually"
+    result = _accept()
+    assert result["ok"] and result["ci"] == {"expected": [], "ran": [], "disabled": [_CI]}
+    own_pr["actions/workflows"].clear()
+    assert _accept()["classification"] == "missing"
+
+
+def test_repo_without_workflows_needs_only_the_review(own_pr):
+    own_pr.update(workflows=None)
+    own_pr["actions/runs"].clear()
+    del own_pr[f"commits/{_HEAD}/check-runs"][1]
+    assert _accept()["ok"]
+    own_pr["commit"] = None  # GitHub cannot read the head, so nothing says it has no workflows
+    assert _accept()["classification"] == "infra"
