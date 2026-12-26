@@ -11,11 +11,14 @@ import asyncio
 import contextlib
 import re
 from functools import partial
+from os.path import commonprefix
 from pathlib import Path
 import weakref
 from typing import Any, Callable, Optional
 
 from agent.i18n import t
+from agent.redact import redact_for_egress
+from utils.text import sanitize_display_text
 
 from gateway.kanban_watchers_common import _list_boards, _to_thread_process_service, logger
 from gateway.wake import session_owned_by_profile
@@ -75,6 +78,17 @@ def diagnostic_event(ev) -> bool:
 MAX_SEND_FAILURES = 12
 
 _LOCAL_PATH_RE = re.compile(r"(?<![\w:/])(?:/(?:Users|home|private|tmp|var|etc|workspace)/[^\s,;]+|" r"[A-Za-z]:\\[^\s,;]+)")
+_STOP_ROOT = (
+    r"(?:/(?:Users|Volumes|home|root|private|tmp|var|etc|workspace|opt|srv|mnt|media)/"
+    r"|~/|\.{1,2}[/\\]|[A-Za-z]:[\\/]|\\\\|file:///)"
+)
+_STOP_PATH_RE = re.compile(
+    rf'''(?P<quote>["'`]){_STOP_ROOT}[^\r\n]*?(?:(?P=quote)|(?=[\r\n]|\Z))|'''
+    # Include possible continuations of an unquoted path ("Test Disk/a.log",
+    # "File.txt"). Stop before a web URL, and do not eat trailing prose.
+    rf"(?<![\w/]){_STOP_ROOT}[^\s,;]+"
+    r"(?: (?:[^\s,;:/\\.]+ ){0,3}[^\s,;:/\\.]*[/\\.][^\s,;:]+)*"
+)
 
 
 def safe_review_reason(value: Any, limit: int = 160) -> str:
@@ -82,7 +96,11 @@ def safe_review_reason(value: Any, limit: int = 160) -> str:
     from agent.redact import redact_sensitive_text
 
     reason = redact_sensitive_text("" if value is None else str(value), force=True, redact_url_credentials=True)
-    reason = " ".join(_LOCAL_PATH_RE.sub("[local path]", reason).split())
+    return _bounded_reason(reason, limit, _LOCAL_PATH_RE)
+
+
+def _bounded_reason(reason: str, limit: int, paths: re.Pattern[str]) -> str:
+    reason = " ".join(paths.sub("[local path]", reason).split())
     if len(reason) > limit:
         reason = reason[: limit - 1].rstrip() + "…"
     return reason
@@ -405,6 +423,28 @@ def _payload(ev: Any, key: str) -> Any:
     return ev.payload.get(key) if ev.payload and ev.payload.get(key) else None
 
 
+def _clean_diagnostic(raw: str, limit: int) -> str:
+    text = sanitize_display_text(raw)
+    clean = "".join(ch for ch in text if ch.isprintable() or ch.isspace())
+    return _bounded_reason(redact_for_egress(clean, urls=True), limit, _STOP_PATH_RE)
+
+
+def _diagnostic_suffix(ev: Any, key: str, msg_key: str) -> str:
+    raw = str(_payload(ev, key) or "")
+    if not raw:
+        return ""
+    limit = 160
+    # Only the full scrub sees credentials spanning the cutoff. Let the old
+    # preview shorten, never extend, that safe result: whitespace folding or
+    # masking a long path must not pull previously hidden text into the ping.
+    value = _clean_diagnostic(raw, limit)
+    if value and len(raw) > limit:
+        visible = _clean_diagnostic(raw[:limit], limit)
+        if value != visible:
+            value = commonprefix([value, visible])[:limit - 1].rstrip() + "…"
+    return t(msg_key, value=value) if value else ""
+
+
 def _clip(ev: Any, key: str, msg_key: str, limit: int) -> str:
     """Catalog message ``msg_key`` (``{value}`` placeholder) rendered with the truncated payload
     value, or ``""`` when absent."""
@@ -475,7 +515,7 @@ def _fmt_block_loop_detected(ev, n) -> tuple:
         "gateway.kanban.ping.triage", head=n.head,
         why=t("gateway.kanban.ping.triage_decision" if decision else "gateway.kanban.ping.triage_attention"),
         recurrences=_clip(ev, "recurrences", "gateway.kanban.ping.triage_recurrences", 200),
-        reason=_clip(ev, "reason", "gateway.kanban.ping.reason_suffix", 160),
+        reason=_diagnostic_suffix(ev, "reason", "gateway.kanban.ping.reason_suffix"),
     )
     return msg, None, None
 
@@ -486,7 +526,7 @@ def _fmt_gave_up(ev, n) -> tuple:
     failures = _payload(ev, "failures")
     count = (t("gateway.kanban.ping.failed_n_times", count=int(failures)) if failures
              else t("gateway.kanban.ping.kept_failing"))
-    last = _clip(ev, "error", "gateway.kanban.ping.last_error", 160)
+    last = _diagnostic_suffix(ev, "error", "gateway.kanban.ping.last_error")
     return t("gateway.kanban.ping.gave_up", head=n.head, count=count, last=last, task_id=n.task_id), None, None
 
 
@@ -503,7 +543,7 @@ def _fmt_timed_out(ev, n) -> tuple:
 _EVENT_FORMATTERS: dict[str, Callable[[Any, _KanbanNotification], tuple]] = {
     "completed": _fmt_completed,
     "blocked": lambda ev, n: (
-        t("gateway.kanban.ping.blocked", head=n.head, reason=_clip(ev, "reason", "gateway.kanban.ping.reason_suffix", 160)),
+        t("gateway.kanban.ping.blocked", head=n.head, reason=_diagnostic_suffix(ev, "reason", "gateway.kanban.ping.reason_suffix")),
         None, None,
     ),
     "gave_up": _fmt_gave_up,
