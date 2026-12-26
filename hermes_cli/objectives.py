@@ -37,9 +37,13 @@ def _hash(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
 
+def _board_path(conn):
+    return Path(conn.execute("PRAGMA database_list").fetchone()[2]).resolve(strict=True)
+
+
 def _identity(conn, task):
     # Bind to the opened board, not the process's current board or the display slug.
-    path = conn.execute("PRAGMA database_list").fetchone()[2]
+    path = str(_board_path(conn))
     file = Path(path).stat()
     return _hash([path, file.st_dev, file.st_ino, task.id, task.assignee, task.created_at,
                   task.skills, task.reasoning_effort, task.workspace_kind, task.project_id,
@@ -188,7 +192,7 @@ def live(conn, tid, run):
     lock = os.environ.get("HERMES_KANBAN_CLAIM_LOCK")
     path = os.environ.get("HERMES_KANBAN_DB")
     if (not lock or not path or str(run) != os.environ.get("HERMES_KANBAN_RUN_ID")
-            or str(Path(path).resolve()) != conn.execute("PRAGMA database_list").fetchone()[2]
+            or Path(path).resolve() != _board_path(conn)
             or current_profile_name() != state["contract"]["assignee"]):
         return None
     row = conn.execute("""SELECT 1 FROM tasks t JOIN task_runs r ON r.id=t.current_run_id
@@ -280,29 +284,39 @@ def prepare(conn, state, metadata, summary, acceptance):
     proposal = metadata.get("objective") if isinstance(metadata, dict) else None
     contract = state["contract"]
     if (not isinstance(proposal, dict) or set(proposal) != {"endpoint", "evidence"}
-            or proposal.get("endpoint") != contract["endpoint"] or state["judged"]
+            or proposal.get("endpoint") != contract["endpoint"]
             or (acceptance and not acceptance[1]["ok"])):
         return None
     verified = _verify(conn, state, proposal["evidence"], acceptance)
     if verified.keys() != contract["criteria"].keys():
         return None
     tid, run = state["task_id"], state["run_id"]
+    # Retries after a refused terminal CAS may reuse only this exact decision,
+    # not an in-flight request or a verdict on different proof or prose.
+    binding = _hash([contract, tid, run, state["turn"], summary, verified])
+    if state["judged"]:
+        return state if state["judged"] == {"verdict": "done", "binding": binding} else None
     with write_txn(conn):
         current = live(conn, tid, run)
         if not current or current["event_id"] != state["event_id"]:
             return None
-        _save(conn, state, judged=True, assertion=True, verified=verified)
+        _save(conn, state, judged={"verdict": "pending"}, assertion=True, verified=verified)
         reserved = status(conn, tid)
     answer = _ask(reserved, _JUDGE, verified=verified, report=kb.redact_review_value(summary or "")[:1000])
     expected = dict(verdict="done", endpoint=contract["endpoint"], criteria=list(verified))
-    if answer != expected:
-        if answer != {"verdict": "continue"}:
-            with write_txn(conn):
-                current = live(conn, tid, run)
-                if current and current["event_id"] == reserved["event_id"]:
-                    _save(conn, current, wait="needs_input" if answer == {"verdict": "blocked"} else "judge_error")
-        return None
-    return reserved
+    with write_txn(conn):
+        current = live(conn, tid, run)
+        if not current or current["event_id"] != reserved["event_id"]:
+            return None
+        if answer == expected:
+            _save(conn, current, judged={"verdict": "done", "binding": binding})
+            return status(conn, tid)
+        verdict = "continue" if answer == {"verdict": "continue"} else "error"
+        if answer == {"verdict": "blocked"}:
+            verdict = "blocked"
+        wait = {"blocked": "needs_input", "error": "judge_error"}.get(verdict)
+        _save(conn, current, judged={"verdict": verdict}, wait=wait)
+    return None
 
 
 def accept(conn, tid, run, reserved, metadata, acceptance):
@@ -363,7 +377,7 @@ def _progress(conn, state, response):
         return dict(changes, wait="exhausted")
     if not progress and stalls >= 2:
         if not state["challenged"]:
-            return dict(changes, challenged=True)
+            return dict(changes, challenged=True, **plan)
         if not _different(conn, state["task_id"], plan):
             return dict(changes, wait="strategy_required")
     return dict(changes, **plan)

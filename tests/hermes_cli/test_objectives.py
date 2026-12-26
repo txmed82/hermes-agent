@@ -343,12 +343,21 @@ def test_failed_transition_cannot_leave_completed_receipt(board, monkeypatch):
     from hermes_cli import goals, objectives
     tid = create()
     run = claim(board, tid, monkeypatch)
-    monkeypatch.setattr(goals, "_call_goal_judge_llm", lambda *a: verdict())
+    calls = []
+    monkeypatch.setattr(goals, "_call_goal_judge_llm", lambda *a: calls.append(1) or verdict())
     with kb.write_txn(board):
         board.execute("""CREATE TEMP TRIGGER deny BEFORE UPDATE OF status ON tasks
                          WHEN NEW.status='done' BEGIN SELECT RAISE(IGNORE); END""")
-    assert not kb.complete_task(board, tid, summary="verified", metadata=proof(board, tid), expected_run_id=run)
+    meta = proof(board, tid)
+    assert not kb.complete_task(board, tid, summary="verified", metadata=meta, expected_run_id=run)
     assert objectives.status(board, tid)["wait"] is None
+    with kb.write_txn(board):
+        board.execute("DROP TRIGGER deny")
+    assert not kb.complete_task(board, tid, summary="different", metadata=meta, expected_run_id=run)
+    assert not kb.complete_task(board, tid, summary="verified", metadata=proof(board, tid), expected_run_id=run)
+    with connect_closing() as fresh:
+        assert kb.complete_task(fresh, tid, summary="verified", metadata=meta, expected_run_id=run)
+    assert calls == [1]
 
 
 @pytest.mark.parametrize("change", ["neutral", "head", "success"])
@@ -370,3 +379,37 @@ def test_exact_ci_revalidated_after_judgment(board, monkeypatch, change):
     monkeypatch.setattr(goals, "_call_goal_judge_llm", lambda *a: verdict())
     metadata = {"objective": {"endpoint": "positive", "evidence": {}}}
     assert kb.complete_task(board, tid, expected_run_id=run, metadata=metadata, summary="done") == (change == "success")
+
+
+def test_echo_of_second_plan_does_not_count_as_a_challenge(board, monkeypatch):
+    from hermes_cli import goals, objectives
+    tid = create()
+    claim(board, tid, monkeypatch)
+    latest = {"hypothesis": "format drift", "next_check": "read version"}
+    calls, prompts = [], []
+    def challenge(call, system, prompt, timeout):
+        calls.append(json.loads(prompt))
+        return json.dumps(latest)
+    monkeypatch.setattr(goals, "_call_goal_judge_llm", challenge)
+    drive(tid, checkpoint(), lambda prompt: prompts.append(prompt) or checkpoint(**latest))
+    assert len(prompts) == len(calls) == 1
+    assert all(calls[0][key] == value for key, value in latest.items())
+    assert objectives.status(board, tid)["wait"] == "strategy_required"
+
+
+@pytest.mark.platforms("linux", "macos")
+def test_board_alias_binds_step_and_completion(board, monkeypatch):
+    from hermes_cli import goals, objectives
+    tid = create()
+    run = claim(board, tid, monkeypatch)
+    target = kb.kanban_db_path()
+    link = Path.home() / "alias"
+    link.symlink_to(target.parent, target_is_directory=True)
+    alias = link / target.name
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(alias))
+    step = objectives.stepper(tid, run, alias)
+    assert step(checkpoint())
+    monkeypatch.setattr(goals, "_call_goal_judge_llm", lambda *a: verdict())
+    with connect_closing(alias) as other:
+        assert kb.complete_task(other, tid, summary="verified", metadata=proof(other, tid), expected_run_id=run)
+    assert objectives.status(board, tid)["wait"] == "completed"
