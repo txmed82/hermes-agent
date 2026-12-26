@@ -213,7 +213,7 @@ def _profile_author() -> str:
 
 
 _DELEGATED_CHILD_DENIED_ACTIONS: frozenset[str] = frozenset({
-    "init", "create", "swarm", "assign", "reclaim", "reassign", "link", "unlink",
+    "init", "create", "objective", "swarm", "assign", "reclaim", "reassign", "link", "unlink",
     "claim", "comment", "attach", "attach-rm", "complete", "edit", "block",
     "schedule", "unblock", "promote", "archive", "dispatch", "daemon", "repair",
     "heartbeat", "notify-subscribe", "notify-unsubscribe", "specify", "decompose",
@@ -342,6 +342,7 @@ def _cmd_assignees(args: argparse.Namespace) -> int:
 def _cmd_create(args: argparse.Namespace) -> int:
     from agent.delegation_context import is_dispatcher_owned_worker_context
 
+    from hermes_cli.objectives import parse_object
     body = args.body
     body_file = getattr(args, "body_file", None)
     if body is not None and body_file is not None:
@@ -381,6 +382,7 @@ def _cmd_create(args: argparse.Namespace) -> int:
             goal_mode=bool(getattr(args, "goal_mode", False)),
             goal_max_turns=getattr(args, "goal_max_turns", None),
             completion_contract=getattr(args, "completion_contract", None),
+            objective=parse_object(args.objective) if getattr(args, "objective", None) is not None else None,
             initial_status=getattr(args, "initial_status", "running"),
             creator_task_id=(os.environ.get("HERMES_KANBAN_TASK")
                              if is_dispatcher_owned_worker_context() else None),
@@ -844,7 +846,7 @@ def _goal_mode_handoff_rejection(task: Optional[kb.Task], evidence: str):
     disambiguates the guidance the caller gives the worker (``continue`` = not done yet, ``blocked`` =
     judged unachievable — see #100954).
     """
-    if task is None or not task.goal_mode:
+    if task is None or not task.goal_mode or getattr(task, "objective_version", None) is not None:
         return ("done", None)
     try:
         from agent.auxiliary_client import get_text_auxiliary_client
@@ -1355,7 +1357,15 @@ def _cmd_decompose(args: argparse.Namespace) -> int:
                              ("task_id", "ok", "reason", "fanout", "child_ids", "new_title"), _decompose_ok_line)
 
 
+def _cmd_objective(args):
+    from hermes_cli import objectives
+    with kbc.connect_closing() as conn:
+        _print_json(objectives.control(conn, args.task_id, args.action, args.event_id))
+    return 0
+
+
 _HANDLERS = {
+    "objective": _cmd_objective,
     "init": _cmd_init, "create": _cmd_create, "swarm": _cmd_swarm,
     "list": _cmd_list, "ls": _cmd_list, "show": _cmd_show,
     "assign": _cmd_assign, "set-model": _cmd_set_model,

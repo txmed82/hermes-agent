@@ -329,6 +329,9 @@ def render_worker_context(conn: sqlite3.Connection, task_id: str, *, compact: bo
     now = int(time.time())
     lines: list[str] = []
     _ctx_header(lines, task)
+    if task.objective_version is not None:
+        from hermes_cli import objectives
+        lines.extend(objectives.notice(conn, task_id))
     if task.current_run_id is not None:
         claim = _kb._latest_event(conn, task_id, "claimed", task.current_run_id)
         from hermes_cli.handoff import verification_notice

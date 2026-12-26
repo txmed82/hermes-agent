@@ -1625,6 +1625,7 @@ def run_kanban_goal_loop(
     max_turns: int = DEFAULT_MAX_TURNS,
     first_response: str = "",
     log=None,
+    objective_step=None,
 ) -> dict[str, Any]:
     """Drive a kanban worker through a Ralph-style goal loop.
 
@@ -1678,7 +1679,13 @@ def run_kanban_goal_loop(
         from agent.portal_tags import get_affinity_scope, reset_affinity_scope, set_affinity_scope
         affinity_token = None if get_affinity_scope() else set_affinity_scope(f"kanban:{task_id}")
         try:
-            verdict, reason, _parse_failed, _wait, _transport_failed = judge_goal(goal_text, last_response)
+            if objective_step is not None:
+                prompt = objective_step(last_response)
+                if not prompt:
+                    return _result("stopped", "objective checkpoint stopped")
+                verdict, reason, _transport_failed = "objective", "reserved", False
+            else:
+                verdict, reason, _parse_failed, _wait, _transport_failed = judge_goal(goal_text, last_response)
         finally:
             if affinity_token is not None:
                 reset_affinity_scope(affinity_token)
@@ -1708,7 +1715,7 @@ def run_kanban_goal_loop(
                 return _result("blocked_budget", "judged done, never finalized")
             prompt = KANBAN_GOAL_FINALIZE_TEMPLATE.format(reason=_truncate(reason, 400))
             nudged_to_finalize = True
-        else:
+        elif verdict != "objective":
             prompt = KANBAN_GOAL_CONTINUATION_TEMPLATE.format(reason=_truncate(reason, 400))
 
         # Budget check BEFORE spending another turn.

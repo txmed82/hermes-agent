@@ -79,6 +79,8 @@ def _closed(task, run, status, outcome):
 def _checkpoint(conn, grant):
     tid, rid = grant["id"], grant["run_id"]
     task, run = _attempt(conn, tid, rid, grant["assignee"])
+    if "objective_version" in task.keys() and task["objective_version"] is not None:
+        raise ValueError("objective requires an evidence-bound return, not a legacy handoff")
     _closed(task, run, "blocked", "blocked")
     if run["worker_pid"] and (not run["claim_lock"].startswith(kb._host_prefix())
                               or kb._worker_alive(run["worker_pid"], run["worker_started_at"])):

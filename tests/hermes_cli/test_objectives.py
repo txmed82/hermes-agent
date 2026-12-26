@@ -1,0 +1,372 @@
+"""Worker lifecycle tests on an isolated board, no live judge or external writes."""
+import hashlib
+import json
+from pathlib import Path
+
+import pytest
+
+from hermes_cli import kanban_db as kb
+from hermes_cli.kanban_db_connect import connect_closing
+from tools import kanban_tools as tools
+
+
+DATA = b"synthetic round trip"
+DIGEST = hashlib.sha256(DATA).hexdigest()
+SPEC = {
+    "criteria": {"roundtrip": {"check": "recover exact bytes", "sha256": DIGEST}},
+    "constraints": "internal readback only",
+    "stop_rules": "pause if approval needed",
+    "endpoint": "positive",
+    "max_stalls": 4,
+}
+
+
+@pytest.fixture
+def board(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    kb.init_db()
+    with connect_closing() as conn:
+        yield conn
+
+
+def create(**overrides):
+    args = dict(title="Restore and verify the complete artifact", assignee="default",
+                goal_mode=True, max_runtime_seconds=600, goal_max_turns=6, objective=SPEC)
+    response = json.loads(tools._handle_create({**args, **overrides}))
+    assert "task_id" in response, response
+    return response["task_id"]
+
+
+def test_confident_component_report_is_not_completion(board, monkeypatch):
+    tid = create()
+    task = kb.claim_task(board, tid)
+    monkeypatch.setenv("HERMES_KANBAN_TASK", tid)
+    monkeypatch.setenv("HERMES_KANBAN_RUN_ID", str(task.current_run_id))
+    monkeypatch.setattr(tools, "_goal_judge_available", lambda: False)
+    tools._handle_complete({"summary": "Created the directory. Everything is done."})
+    assert kb.get_task(board, tid).status == "running"
+    assert not kb.complete_task(board, tid, summary="success", force=True)
+    assert not kb.request_review(board, tid, summary="success", expected_run_id=task.current_run_id)
+
+
+def claim(board, tid, monkeypatch):
+    task = kb.claim_task(board, tid)
+    assert task
+    for key, value in {"TASK": tid, "RUN_ID": task.current_run_id, "CLAIM_LOCK": task.claim_lock,
+                       "DB": board.execute("PRAGMA database_list").fetchone()[2]}.items():
+        monkeypatch.setenv("HERMES_KANBAN_" + key, str(value))
+    monkeypatch.setenv("HERMES_PROFILE", "default")
+    return task.current_run_id
+
+
+def proof(board, tid, endpoint="positive", data=DATA):
+    aid = kb.store_attachment_bytes(board, tid, "output.bin", data)
+    return {"objective": {"endpoint": endpoint, "evidence": {"roundtrip": aid}}}
+
+
+def verdict(endpoint="positive"):
+    return json.dumps({"verdict": "done", "endpoint": endpoint, "criteria": ["roundtrip"]})
+
+
+def test_complete_only_on_verified_result_and_strict_judgment(board, monkeypatch):
+    from hermes_cli import goals, objectives
+    tid = create()
+    run = claim(board, tid, monkeypatch)
+    seen = []
+
+    def judge(call, system, prompt, timeout):
+        assert not board.in_transaction
+        seen.append(json.loads(prompt))
+        return verdict()
+
+    monkeypatch.setattr(goals, "_call_goal_judge_llm", judge)
+    def finish(meta):
+        return kb.complete_task(board, tid, summary="verified", expected_run_id=run, metadata=meta)
+    assert not finish(proof(board, tid, data=b"partial"))
+    assert not finish(proof(board, tid, "negative"))
+    assert not seen
+    meta = proof(board, tid)
+    assert finish(meta)
+    assert not finish(meta)
+    assert len(seen) == 1
+    assert seen[0]["contract"]["outcome"].startswith("Restore and verify")
+    assert seen[0]["verified"]["roundtrip"]["sha256"] == DIGEST
+    assert objectives.status(board, tid)["wait"] == "completed"
+    assert kb.claim_task(board, tid) is None
+
+
+def checkpoint(**extra):
+    return json.dumps({"failed_approach": "index absent", "hypothesis": "stale path",
+                       "next_check": "inspect index", **extra})
+
+
+def drive(tid, first, turn):
+    from hermes_cli.cli_single_query import _run_kanban_goal_loop_q
+    _run_kanban_goal_loop_q(None, first, run_turn=turn)
+
+
+def test_stall_gets_one_independent_alternative_no_replay(board, monkeypatch):
+    from hermes_cli import goals, objectives
+    tid = create()
+    claim(board, tid, monkeypatch)
+    prompts, calls = [], []
+    def challenge(call, system, prompt, timeout):
+        assert not board.in_transaction
+        calls.append(system)
+        return json.dumps({"hypothesis": "wrong version", "next_check": "compare header"})
+    monkeypatch.setattr(goals, "_call_goal_judge_llm", challenge)
+    def turn(prompt):
+        prompts.append(prompt)
+        return checkpoint()
+    drive(tid, checkpoint(), turn)
+    assert len(prompts) == 2
+    assert len(calls) == 1 and "compare header" in prompts[-1]
+    assert kb.get_task(board, tid).status == "blocked"
+    with connect_closing() as fresh:
+        state = objectives.status(fresh, tid)
+        assert state["turn"] == state["stalls"] == 3
+        assert state["wait"] == "strategy_required"
+        assert state["challenged"] and state["failed_approach"] == "index absent"
+
+
+@pytest.mark.parametrize("wait", ["ambiguous_write", "approval", "privacy", "spend", "kill"])
+def test_hard_stops_never_continue(board, monkeypatch, wait):
+    from hermes_cli import goals, objectives
+    tid = create()
+    claim(board, tid, monkeypatch)
+    monkeypatch.setattr(goals, "_call_goal_judge_llm", lambda *a: pytest.fail("unexpected call"))
+    drive(tid, json.dumps({"wait": wait}), lambda p: pytest.fail("unexpected retry"))
+    assert kb.get_task(board, tid).status == "blocked"
+    assert objectives.status(board, tid)["wait"] == wait
+    assert not kb.unblock_task(board, tid)
+
+
+def test_turn_limit_and_progress_rehydrate(board, monkeypatch):
+    from hermes_cli import goals, objectives
+    tid = create(goal_max_turns=2)
+    claim(board, tid, monkeypatch)
+    monkeypatch.setattr(goals, "_call_goal_judge_llm", lambda *a: pytest.fail("unexpected call"))
+    evidence = proof(board, tid)["objective"]["evidence"]
+    calls = []
+    def turn(prompt):
+        calls.append(prompt)
+        return checkpoint(evidence=evidence)
+    drive(tid, checkpoint(evidence=evidence), turn)
+    state = objectives.status(board, tid)
+    assert state["wait"] == "exhausted" and state["remaining_turns"] == 0
+    assert state["stalls"] == 1 and len(calls) == 1
+    assert state["verified"]["roundtrip"]["sha256"] == DIGEST
+    assert not kb.unblock_task(board, tid)
+
+
+def cli(*words):
+    import argparse
+    from hermes_cli import kanban
+    parser = kanban.build_parser(argparse.ArgumentParser().add_subparsers())
+    return kanban.kanban_command(parser.parse_args(words))
+
+
+def test_cli_control_and_no_legacy_downgrade(board, capsys):
+    assert cli("create", "Recover bytes", "--assignee", "default", "--goal", "--goal-max-turns", "3",
+               "--max-runtime", "10m", "--objective", json.dumps(SPEC), "--json") == 0
+    tid = json.loads(capsys.readouterr().out)["id"]
+    def control(action, *extra):
+        assert cli("objective", tid, action, *extra) == 0
+        return json.loads(capsys.readouterr().out)
+    state = control("pause")
+    assert state["wait"] == "paused" and kb.claim_task(board, tid) is None
+    assert not kb.unblock_task(board, tid)
+    assert cli("objective", tid, "resume", "--event-id", "0") != 0
+    assert control("resume", "--event-id", str(state["event_id"]))["remaining_turns"] == 3
+    assert control("clear")["wait"] == "cleared"
+    assert kb.claim_task(board, tid) is None
+    assert not kb.complete_task(board, tid, summary="force", force=True)
+    assert not cli("objective", tid, "status")
+    shown = json.loads(tools._handle_show({"task_id": tid, "worker_context": "none"}))
+    assert shown["objective"]["wait"] == "cleared"
+
+
+def test_reclaim_requires_reconciliation_and_current_evidence(board, monkeypatch):
+    from hermes_cli import goals, objectives
+    tid = create(goal_max_turns=2)
+    with monkeypatch.context() as worker:
+        old = claim(board, tid, worker)
+        meta = proof(board, tid)
+        assert cli("objective", tid, "clear") != 0
+    assert kb.reclaim_task(board, tid)
+    assert not kb.claim_task(board, tid)
+    state = objectives.status(board, tid)
+    assert state["wait"] == "interrupted" and state["remaining_turns"] == 1
+    assert cli("objective", tid, "resume", "--event-id", str(state["event_id"])) == 0
+    new = claim(board, tid, monkeypatch)
+    assert old != new
+    monkeypatch.setattr(goals, "_call_goal_judge_llm", lambda *a: verdict())
+    for run in (old, new):
+        assert not kb.complete_task(board, tid, summary="stale", expected_run_id=run, metadata=meta)
+    assert kb.complete_task(board, tid, summary="current", expected_run_id=new, metadata=proof(board, tid))
+
+
+def test_deadline_shrinks_across_replacement(board, monkeypatch):
+    from hermes_cli import objectives
+    tid = create()
+    state = objectives.status(board, tid)
+    monkeypatch.setattr(objectives.time, "time", lambda: state["deadline"] - 10)
+    run = claim(board, tid, monkeypatch)
+    assert kb.get_task(board, tid).max_runtime_seconds == 10
+    meta = proof(board, tid)
+    monkeypatch.setattr(objectives.time, "time", lambda: state["deadline"])
+    assert not kb.complete_task(board, tid, summary="late", expected_run_id=run, metadata=meta)
+    drive(tid, checkpoint(), lambda p: pytest.fail("late turn"))
+    assert objectives.status(board, tid)["wait"] == "exhausted"
+
+
+def test_managed_carrier_uses_same_step(board, monkeypatch):
+    from gateway import session_kanban
+    from hermes_cli import goals, objectives
+    tid = create()
+    run = claim(board, tid, monkeypatch)
+    ctx = dict(task_id=tid, run_id=run, db=str(kb.kanban_db_path()), skills=[], context="",
+               goal_mode=True, goal_text="component", goal_max_turns=6, objective_version=1,
+               claim_lock=kb.get_task(board, tid).claim_lock)
+    monkeypatch.setattr(goals, "_call_goal_judge_llm", lambda *a: pytest.fail("legacy loop"))
+    monkeypatch.setattr(session_kanban, "_bound_claim_is_live", lambda ctx: True)
+    class Agent:
+        session_id = "synthetic"
+        def run_conversation(self, *args, **kwargs):
+            return {"completed": True, "final_response": json.dumps({"wait": "approval"})}
+    session_kanban._run_task_turns(Agent(), {"text": "start"}, [], ctx)
+    assert objectives.status(board, tid)["wait"] == "approval"
+
+
+@pytest.mark.parametrize("reply", [None, "OK", '{}', '{"verdict":"neutral"}', verdict("negative"),
+                                   '{"verdict":"continue","verdict":"done","endpoint":"positive","criteria":["roundtrip"]}'])
+def test_neutral_wrong_endpoint_or_missing_judge_never_succeeds(board, monkeypatch, reply):
+    from hermes_cli import goals
+    tid = create()
+    run = claim(board, tid, monkeypatch)
+    calls = []
+    def unavailable(*args):
+        calls.append(1)
+        if reply is None:
+            raise TimeoutError
+        return reply
+    monkeypatch.setattr(goals, "_call_goal_judge_llm", unavailable)
+    meta = proof(board, tid)
+    for _ in range(2):
+        assert not kb.complete_task(board, tid, summary="done", metadata=meta, expected_run_id=run)
+    assert calls == [1]
+    assert kb.get_task(board, tid).status != "done"
+
+
+def test_negative_tool_completion_requires_all_receipts(board, monkeypatch):
+    from hermes_cli import goals
+    both = {**SPEC["criteria"], "negative": {"check": "reference absent", "sha256": hashlib.sha256(b"absent").hexdigest()}}
+    tid = create(objective={**SPEC, "criteria": both, "endpoint": "negative"})
+    claim(board, tid, monkeypatch)
+    calls = []
+    def answer(*args):
+        calls.append(1)
+        return json.dumps(dict(verdict="done", endpoint="negative", criteria=list(both)))
+    monkeypatch.setattr(goals, "_call_goal_judge_llm", answer)
+    meta = proof(board, tid, "negative")
+    args = {"summary": "reference missing", "metadata": meta}
+    tools._handle_complete(args)
+    assert kb.get_task(board, tid).status == "running" and not calls
+    meta["objective"]["evidence"]["negative"] = kb.store_attachment_bytes(board, tid, "answer.bin", b"absent")
+    result = json.loads(tools._handle_complete(args))
+    assert kb.get_task(board, tid).status == "done", result
+    assert calls == [1]
+
+
+@pytest.mark.parametrize("race", ["artifact", "owner", "profile", "board", "contract", "pause"])
+def test_completion_rechecks_identity_after_judge(board, monkeypatch, race):
+    from hermes_cli import goals
+    tid = create()
+    run = claim(board, tid, monkeypatch)
+    meta = proof(board, tid)
+    def judge(*args):
+        if race == "artifact":
+            aid = meta["objective"]["evidence"]["roundtrip"]
+            Path(kb.get_attachment(board, aid).stored_path).write_bytes(b"different")
+        elif race == "owner":
+            assert kb.reclaim_task(board, tid)
+        elif race == "pause":
+            with monkeypatch.context() as operator:
+                operator.delenv("HERMES_KANBAN_TASK")
+                assert cli("objective", tid, "pause") == 0
+        elif race == "board":
+            monkeypatch.setenv("HERMES_KANBAN_DB", str(Path.home() / "other"))
+        elif race == "profile":
+            monkeypatch.setenv("HERMES_PROFILE", "other")
+        else:
+            with kb.write_txn(board):
+                board.execute("UPDATE tasks SET title='different' WHERE id=?", (tid,))
+        return verdict()
+    monkeypatch.setattr(goals, "_call_goal_judge_llm", judge)
+    assert not kb.complete_task(board, tid, summary="done", metadata=meta, expected_run_id=run)
+    assert kb.get_task(board, tid).status != "done"
+
+
+def test_missing_limits_and_downgrade_rejected(board):
+    ordinary = kb.create_task(board, title="atomic", idempotency_key="one")
+    for change in ({"goal_mode": False}, {"goal_max_turns": None}, {"max_runtime_seconds": None},
+                   {"idempotency_key": "one"}, {"objective": {**SPEC, "max_stalls": 0}}):
+        with pytest.raises(ValueError):
+            kb.create_task(board, **dict(dict(title="goal", assignee="default", objective=SPEC,
+                                              goal_mode=True, goal_max_turns=2, max_runtime_seconds=90), **change))
+    assert kb.complete_task(board, ordinary, summary="atomic")
+
+
+def test_unstructured_text_and_sensitive_fields_are_not_checkpoints(board, monkeypatch):
+    from hermes_cli import objectives
+    tid = create()
+    claim(board, tid, monkeypatch)
+    sensitive = "ghp_" + "a" * 40
+    drive(tid, checkpoint(next_check=sensitive), lambda p: pytest.fail("no retry"))
+    state = objectives.status(board, tid)
+    assert state["wait"] == "invalid_checkpoint" and sensitive not in json.dumps(state)
+
+
+def test_ordinary_approval_does_not_downgrade_ambiguous_wait(board, monkeypatch):
+    from hermes_cli import objectives
+    tid = create()
+    with monkeypatch.context() as worker:
+        claim(board, tid, worker)
+        drive(tid, '{"wait":"ambiguous_write","wait":"approval"}', lambda p: pytest.fail("unexpected retry"))
+    state = objectives.status(board, tid)
+    assert state["wait"] in {"ambiguous_write", "invalid_checkpoint"}
+    assert not kb.claim_task(board, tid)
+
+
+def test_failed_transition_cannot_leave_completed_receipt(board, monkeypatch):
+    from hermes_cli import goals, objectives
+    tid = create()
+    run = claim(board, tid, monkeypatch)
+    monkeypatch.setattr(goals, "_call_goal_judge_llm", lambda *a: verdict())
+    with kb.write_txn(board):
+        board.execute("""CREATE TEMP TRIGGER deny BEFORE UPDATE OF status ON tasks
+                         WHEN NEW.status='done' BEGIN SELECT RAISE(IGNORE); END""")
+    assert not kb.complete_task(board, tid, summary="verified", metadata=proof(board, tid), expected_run_id=run)
+    assert objectives.status(board, tid)["wait"] is None
+
+
+@pytest.mark.parametrize("change", ["neutral", "head", "success"])
+def test_exact_ci_revalidated_after_judgment(board, monkeypatch, change):
+    from hermes_cli import goals, kanban_pr_acceptance_store
+    url = "https://github.com/example/fixture/pull/1"
+    spec = {**SPEC, "criteria": {"roundtrip": {"check": "roundtrip test", "ci": "test"}}}
+    tid = create(objective=spec, completion_contract=url)
+    run = claim(board, tid, monkeypatch)
+    calls = []
+    def collect(*args, **kwargs):
+        assert not board.in_transaction
+        calls.append(1)
+        sha = ("b" if change == "head" and len(calls) > 1 else "a") * 40
+        return dict(ok=True, classification="success", pr_url=url, head_sha=sha,
+                    checks=[dict(name="test", head_sha=sha, classification="success",
+                                 conclusion="neutral" if change == "neutral" else "success")])
+    monkeypatch.setattr(kanban_pr_acceptance_store, "collect_acceptance", collect)
+    monkeypatch.setattr(goals, "_call_goal_judge_llm", lambda *a: verdict())
+    metadata = {"objective": {"endpoint": "positive", "evidence": {}}}
+    assert kb.complete_task(board, tid, expected_run_id=run, metadata=metadata, summary="done") == (change == "success")

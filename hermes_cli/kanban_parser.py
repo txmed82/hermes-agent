@@ -205,6 +205,7 @@ _SPECS = [
                   "the worker). Requires --model."),
         _arg("--completion-contract", metavar="CONTRACT",
              help="local-only (default), OWNER/REPO for publication, or exact GitHub PR URL; required CI gates done."),
+        _arg("--objective", metavar="JSON", help="Repeat-safe v1 evidence contract; requires --goal and both caps."),
         _arg("--goal", action="store_true", dest="goal_mode",
              help="Run the worker in a goal loop: after each turn a judge checks the "
                   "response against the card title/body and, if not done, the worker "
@@ -248,6 +249,9 @@ _SPECS = [
     ], aliases=["ls"], help="List tasks"),
     _cmd("show", [_TASK_ID, _json_flag(), *_run_state_args("filter listed runs by task_runs column")],
          help="Show a task with comments + events"),
+    _cmd("objective", [_TASK_ID, _arg("action", choices=("status", "pause", "resume", "clear")),
+                       _arg("--event-id", type=int, help="Exact reconciled checkpoint required for resume")],
+         help="Inspect or control a persistent objective. Clear permanently stops without success."),
     _cmd("assign", [_TASK_ID, _arg("profile", help="Profile name (or 'none' to unassign)")],
          help="Assign or reassign a task"),
     _cmd("set-model", [
