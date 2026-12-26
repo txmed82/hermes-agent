@@ -209,7 +209,7 @@ def verify(conn, grant, condition, run, receipt, fence):
     state = objectives.status(conn, grant["producer"])
     if (not state or state["run_id"] != grant["producer_run"] or state["wait"] != "completed"
             or state["attempt_sha256"] != condition["attempt_sha256"]
-            or state["contract"]["endpoint"] != condition["endpoint"]
+            or objectives.endpoint(state, state["verified"]) != condition["endpoint"]
             or state["judged"] != objectives._decision(state, run["summary"], state["verified"])):
         raise ValueError("unverified outcome")
     event = conn.execute("SELECT id,created_at FROM task_events WHERE task_id=? AND run_id=? AND kind='completed' "
@@ -221,7 +221,8 @@ def verify(conn, grant, condition, run, receipt, fence):
         raise ValueError("out of order result")
     _settled(conn, grant["producer_board"], run)
     metadata = objectives.parse_object(run["metadata"])["objective"]
-    if not fence or not isinstance(metadata["evidence"], dict) or set(metadata["evidence"]) != state["contract"]["criteria"].keys():
+    expected = set() if state["contract"].get("lane") == "decision" else state["contract"]["criteria"].keys()
+    if not fence or not isinstance(metadata["evidence"], dict) or set(metadata["evidence"]) != expected:
         raise ValueError("missing evidence")
     # Bound total byte reads even if many criteria refer to the same file.
     remaining = 1024 * 1024
@@ -247,7 +248,7 @@ def requires_read_phase(conn, task):
         return False
     state = objectives.status(conn, task.id)
     condition = state["contract"].get("return_on", {})
-    return (condition.get("kind") == "interrupted_read_only"
+    return (state["contract"].get("lane") == "decision" or condition.get("kind") == "interrupted_read_only"
             or bool(condition and kb._latest_event(conn, task.id, "handoff_activated", task.current_run_id)))
 
 
@@ -328,9 +329,12 @@ def evidence_phase(context):
         state = objectives.live(conn, context["task_id"], context["run_id"])
         if not state or not kb._latest_event(conn, context["task_id"], "objective_read_finished", context["run_id"]):
             raise ValueError("objective: missing reconciliation")
+    proof_tools = {"kanban_show", "kanban_attachments", "kanban_heartbeat", "kanban_complete"}
+    if state["contract"].get("lane") != "decision":
+        proof_tools.add("kanban_attach")
     return governed_turn_scope(EvidenceTurn(
         deadline=time.monotonic() + state["remaining_seconds"], validate=lambda reply: len(reply) <= 2048,
-        allowed_tools=frozenset({"kanban_show", "kanban_attachments", "kanban_heartbeat", "kanban_attach", "kanban_complete"}),
+        allowed_tools=frozenset(proof_tools),
     ))
 
 

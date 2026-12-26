@@ -245,6 +245,8 @@ def collect_acceptance(contract: str, published_pr: str | None,
         if current["head"]["sha"] != sha or current["base"]["ref"] != branch or (current["state"] == "closed" and not current.get("merged")):
             receipt.update(classification="stale", detail="PR head/base changed while collecting evidence; retry.")
             return receipt
+        if current.get("merge_commit_sha"):
+            _merged_refs(receipt, current)
         receipt["classification"] = next((x for x in outcomes if x != "success"), "missing" if not outcomes else "success")
         receipt["ok"] = receipt["classification"] == "success"
         return receipt
@@ -330,7 +332,7 @@ def _hermes_acceptance(receipt: dict, repo: str, number: int, pr: dict, profile_
             or base["repo"]["owner"]["id"] != _OWNER):
         receipt.update(classification="stale", detail="PR head/base changed while collecting evidence; retry.")
         return receipt
-    receipt["merge_sha"] = current["merge_commit_sha"]
+    _merged_refs(receipt, current)
     blockers = evidence["blockers"]
     if blockers:
         receipt.update(classification=blockers[0]["kind"],
@@ -358,3 +360,10 @@ def _record_unverifiable_status(receipt: dict, status: dict, sha: str, app_id: i
         "the task and workspace while this native capability is unavailable."
     )
     return classification
+
+
+def _merged_refs(receipt, current):
+    if current.get("merged") is True:
+        receipt.update(merge_sha=current["merge_commit_sha"], base_ref=current["base"]["ref"],
+                       head_ref=current["head"].get("ref"),
+                       head_repo=(current["head"].get("repo") or {}).get("full_name"))
