@@ -73,7 +73,7 @@ def _check_criterion(key, item, contract):
 
 
 def validate(spec, goal, turns, seconds, assignee, triage, contract):
-    if not isinstance(spec, dict) or set(spec) != {
+    if not isinstance(spec, dict) or set(spec) - {"return_on"} != {
         "criteria", "constraints", "stop_rules", "endpoint", "max_stalls"
     }:
         raise ValueError("objective: expected criteria, constraints, stop_rules, endpoint, max_stalls")
@@ -84,6 +84,9 @@ def validate(spec, goal, turns, seconds, assignee, triage, contract):
     for value, cap in ((turns, 100), (seconds, 604800), (spec["max_stalls"], 10)):
         if type(value) is not int or not 1 <= value <= cap:
             raise ValueError("objective: require explicit turns 1..100, seconds 1..604800, stalls 1..10")
+    if "return_on" in spec:
+        from hermes_cli import objective_returns
+        objective_returns.validate(spec["return_on"], contract, assignee)
     _text(spec["constraints"], 512)
     _text(spec["stop_rules"], 512)
     criteria = spec["criteria"]
@@ -137,6 +140,10 @@ def status(conn, task_id):
         state["wait"] = "stale"
     elif not state["remaining_seconds"] and not state["wait"]:
         state["wait"] = "exhausted"
+    from hermes_cli import objective_returns
+    state["attempt_sha256"] = objective_returns.attempt_digest(conn, state)
+    if "return_on" in contract:
+        state["recovery"] = objective_returns.audit(conn, task, state)
     return state
 
 
@@ -151,7 +158,14 @@ def before_claim(conn, tid, source):
     task = kb.get_task(conn, tid)
     if not task or task.status != source or source != "ready" or task.claim_lock:
         return False
-    # An interrupted turn has no safe replay proof. Leave it for explicit reconciliation.
+    if state["run_id"] and not state["wait"] and _allowance(state) and "return_on" in state["contract"]:
+        from hermes_cli import objective_returns
+        recovered = objective_returns.recover(conn, state)
+        if recovered is None:
+            return False
+        if recovered:
+            state = status(conn, tid)
+    # All other interruptions require explicit reconciliation.
     wait = state["wait"] or ("interrupted" if state["run_id"] else None)
     if not _allowance(state):
         wait = wait or "exhausted"
@@ -204,14 +218,14 @@ def live(conn, tid, run):
     return state if row else None
 
 
-def _attachment(conn, state, aid, digest):
+def _attachment(conn, state, aid, digest, board=None):
     if type(aid) is not int or aid <= state["attachment_floor"] or aid >= 2**63:
         return None
     item = kb.get_attachment(conn, aid)
     if not item or item.task_id != state["task_id"] or not 0 < item.size <= kb.KANBAN_ATTACHMENT_MAX_BYTES:
         return None
     path = Path(item.stored_path)
-    root = kb.task_attachments_dir(item.task_id)
+    root = kb.task_attachments_dir(item.task_id, board=board)
     try:
         if root.is_symlink() or path.parent != root.resolve() or not stat.S_ISREG(path.lstat().st_mode):
             return None
@@ -238,7 +252,7 @@ def _ci(state, name, acceptance):
     return None
 
 
-def _verify(conn, state, evidence, acceptance=None):
+def _verify(conn, state, evidence, acceptance=None, *, board=None):
     if not isinstance(evidence, dict) or evidence.keys() - state["contract"]["criteria"].keys():
         return {}
     verified = {}
@@ -246,7 +260,7 @@ def _verify(conn, state, evidence, acceptance=None):
         if "ci" in criterion:
             receipt = _ci(state, criterion["ci"], acceptance)
         else:
-            receipt = _attachment(conn, state, evidence.get(key), criterion["sha256"])
+            receipt = _attachment(conn, state, evidence.get(key), criterion["sha256"], board)
         if receipt:
             verified[key] = receipt
     return verified
@@ -435,6 +449,15 @@ def _advance(conn, state, response):
     return _commit_step(conn, pending, plan, reserve=True)
 
 
+def _requests_return(response, condition):
+    try:
+        request = parse_object(response) if isinstance(response, str) and len(response) <= 2048 else {}
+    except (ValueError, RecursionError):
+        return False
+    return (type(request.get("producer_run")) is int
+            and request == {"wait": "dependency", "producer_run": condition["run"]})
+
+
 def stepper(tid, run, db_path):
     def step(response):
         if not db_path or not run or not Path(db_path).is_file():
@@ -442,6 +465,11 @@ def stepper(tid, run, db_path):
         with connect_closing(Path(db_path)) as conn:
             state = live(conn, tid, run)
             if state:
+                condition = state["contract"].get("return_on", {})
+                if condition.get("kind") == "verified_producer" and _requests_return(response, condition):
+                    kb.block_task(conn, tid, reason="objective: verified producer required", kind="dependency",
+                                  expected_run_id=run, objective_return=state["event_id"])
+                    return None
                 state = _advance(conn, state, response)
             if not state or state["wait"] or not state["remaining_seconds"]:
                 current = status(conn, tid)
@@ -458,7 +486,19 @@ def stepper(tid, run, db_path):
 
 def notice(conn, tid):
     state = status(conn, tid)
-    return ["## Persistent objective v1 (internal, repeat-safe only)", json.dumps(state),
+    condition = state["contract"].get("return_on", {})
+    instructions = []
+    if condition:
+        from hermes_cli import objective_returns
+        if objective_returns.requires_read_phase(conn, kb.get_task(conn, tid)):
+            instructions.append("Reconcile first. This turn is read-only: inspect the board and receipts. "
+                                "Return a checkpoint for the first unfinished authorized test or a stop. "
+                                "Later turns allow only board inspection, heartbeat, inline attachment and completion. "
+                                "Never repeat a prior action, infer permission or change the original constraints.")
+    if condition.get("kind") == "verified_producer":
+        instructions.append('Only if the pinned producer is the sole missing dependency, end with '
+                            '{"wait":"dependency","producer_run":' + str(condition["run"]) + '} instead of blocking.')
+    return ["## Persistent objective v1 (internal, repeat-safe only)", json.dumps(state), *instructions,
             'Complete via kanban_complete metadata.objective={"endpoint":"positive or negative",'
             '"evidence":{"criterion_id":current_run_attachment_id}}; CI checks are automatic. '
             'Otherwise end the turn with JSON only: {"failed_approach":"...","hypothesis":"new cause",'
@@ -484,8 +524,10 @@ def control(conn, tid, action, event_id=None):
         with write_txn(conn):
             task = kb.get_task(conn, tid)
             state = status(conn, tid)
+            waiting = (state and state["wait"] == "dependency" and task.status == "blocked"
+                       and task.block_kind == "dependency" and "return_on" in state["contract"])
             if (not state or task.status not in {"ready", "todo", "running", "blocked"}
-                    or state["wait"] in {"cleared", "completed"} or (action == "pause" and state["wait"])):
+                    or state["wait"] in {"cleared", "completed"} or (action == "pause" and state["wait"] and not waiting)):
                 raise ValueError("objective: not active")
             wait = "paused" if action == "pause" else "cleared"
             # Cooperative pause: never release a live claim behind the worker's back.

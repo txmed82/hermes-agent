@@ -40,6 +40,8 @@ def build_kanban_policy(connection, params, config):
                                  (task.id, task.current_run_id)).fetchone()
             if bound and json.loads(bound[0])['request_id'] != 'kanban:' + json.dumps([board, task.id, task.current_run_id], separators=(',', ':')):
                 raise AuthorityRefusal('stale_kanban_claim')
+            from hermes_cli import objective_returns
+            read_phase = objective_returns.requires_read_phase(conn, task)
             context = kb.build_worker_context(conn, task.id)
             skills = list(task.skills or ())
             if kb._retry_status_for_run(conn, task.id, task.current_run_id) == 'review':
@@ -56,6 +58,8 @@ def build_kanban_policy(connection, params, config):
         objective_version=task.objective_version,
         goal_text='\n\n'.join(p for p in (task.title, task.body) if p), context=context,
         max_runtime_seconds=task.max_runtime_seconds, accept_hooks=True)
+    if read_phase:
+        context['objective_read_phase'] = True
     context['db'] = str(path)
     request = json.loads(policy.request_json)
     request.update(source='kanban', board=board, task_id=task.id, run_id=task.current_run_id)
@@ -322,6 +326,10 @@ def _record_worker_result(context, code, last_output):
     from hermes_cli.kanban_db_connect import connect_closing
     from hermes_cli import kanban_db as kb
     with connect_closing(Path(context['db'])) as conn, kb.write_txn(conn):
+        if (context.get('objective_read_phase') and kb._latest_event(
+                conn, context['task_id'], 'objective_owner_eof', context['run_id'])):
+            # The owner's pipe closed before the read settled. No result was delivered.
+            return
         if _bound_worker_matches(conn, context):
             # Closing a run clears its claim/PID and replaces metadata; keep the
             # result in the immutable attempt event stream instead.
@@ -415,7 +423,12 @@ def _run_task_turns(agent, frame, history, context):
     if missing and not loaded:
         raise ValueError('kanban_skills_unavailable')
     prompt = '\n\n'.join(p for p in (skills, context['context'], frame['text']) if p)
-    result = agent.run_conversation(prompt, conversation_history=history, turn_author=KANBAN_TURN_AUTHOR)
+    phase = contextlib.nullcontext()
+    if context.get('objective_read_phase'):
+        from hermes_cli.objective_returns import read_phase
+        phase = read_phase(context)
+    with phase:
+        result = agent.run_conversation(prompt, conversation_history=history, turn_author=KANBAN_TURN_AUTHOR)
 
     def recover(nudge):
         nonlocal result
@@ -448,8 +461,13 @@ def _run_task_turns(agent, frame, history, context):
             kb.block_task(conn, context['task_id'], reason=reason, expected_run_id=context['run_id'])
     def turn(prompt):
         nonlocal result
-        result = agent.run_conversation(prompt, conversation_history=_stored_conversation(agent),
-                                        turn_author=KANBAN_TURN_AUTHOR)
+        scope = contextlib.nullcontext()
+        if context.get('objective_read_phase'):
+            from hermes_cli.objective_returns import evidence_phase
+            scope = evidence_phase(context)
+        with scope:
+            result = agent.run_conversation(prompt, conversation_history=_stored_conversation(agent),
+                                            turn_author=KANBAN_TURN_AUTHOR)
         if options and turn_exit_code(result, kanban_worker=True) != 0:
             return {'failed': True}
         return result.get('final_response', '')

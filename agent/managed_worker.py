@@ -242,7 +242,8 @@ def _die_with_owner():
 
 
 class WorkerControls:
-    def __init__(self, channel, route, stream=None):
+    def __init__(self, channel, route, stream=None, *, kanban=None):
+        self.kanban = kanban
         self.channel, self.route = channel, route
         self.stream = stream if stream is not None else sys.stdin.buffer
         self.agent = None
@@ -289,6 +290,15 @@ class WorkerControls:
                             state['answer'] = frame['value']
                             state['event'].set()
         except (EOFError, OSError, ValueError) as exc:
+            kanban = getattr(self, 'kanban', None)
+            if (isinstance(exc, EOFError) and not self.stopped.is_set() and kanban
+                    and kanban.get('objective_read_phase')):
+                # A delivered Stop or an invalid frame is never owner-loss proof.
+                try:
+                    from hermes_cli.objective_returns import record_owner_eof
+                    record_owner_eof(kanban)
+                except Exception as error:  # health: allow BLE001 -- never delay shutdown to retry a witness
+                    logger.warning("Unable to attest interrupted read (%s)", type(error).__name__)
             self.stop()
             # The owner is gone (EOF/OSError) — before the hard-exit SIGKILLs this process group, give
             # in-flight background subagents a bounded chance to finish + persist a real result.
@@ -433,7 +443,12 @@ def execute(frame, channel, controls_in=None):
     os.environ['HERMES_GATEWAY_SESSION'] = '1'
     from gateway.session_worker_construct import checkpoint_agent_kwargs, construct_kwargs, routing_agent_kwargs
     construct = {'ephemeral_system_prompt': policy.skills_prompt, **construct_kwargs(frame)}
-    controls = WorkerControls(channel, frame['route'], controls_in)
+    options = {}
+    if serialized := getattr(policy, 'kanban_json', None):
+        kanban = json.loads(serialized)
+        if kanban.get('objective_read_phase'):
+            options['kanban'] = kanban
+    controls = WorkerControls(channel, frame['route'], controls_in, **options)
     register_gateway_notify(frame['route'], controls.approval)
     agent = None
     turn_done = threading.Event()  # ends forward_activity

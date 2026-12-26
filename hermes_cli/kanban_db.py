@@ -1155,6 +1155,8 @@ def create_task(
             raise ValueError("objective: do not alias an existing task via idempotency_key")
         objectives.validate(objective, goal_mode, goal_max_turns, max_runtime_seconds,
                             _canonical_assignee(assignee), triage, completion_contract)
+        if "return_on" in objective and (created_by != _canonical_assignee(assignee) or creator_task_id):
+            raise ValueError("objective: only the original owner can authorize a return")
     model_override, provider_override = _validate_model_override(model_override, provider_override)
     reasoning_effort = normalize_reasoning_effort(reasoning_effort)
     assignee = _canonical_assignee(assignee)
@@ -3128,6 +3130,7 @@ def edit_task(
 def block_task(
     conn: sqlite3.Connection, task_id: str, *, reason: Optional[str] = None,
     kind: Optional[str] = None, expected_run_id: Optional[int] = None,
+    objective_return: Optional[int] = None,
 ) -> bool:
     """``running``/``ready`` -> ``blocked`` (or ``todo`` / ``triage``, see
     :func:`_route_block`). ``kind='dependency'`` with no incomplete parent is
@@ -3187,7 +3190,17 @@ def block_task(
             kind, reason, source_status, prev_kind=_row_get(cur_row, "block_kind"),
             prev_recurrences=int(_row_get(cur_row, "block_recurrences") or 0),
         )
-        if rekind_reason:
+        grant = None
+        if objective_return is not None and rekind_reason == "no_open_parent" and event_kind == "blocked":
+            from hermes_cli import objective_returns
+            grant = objective_returns.authorize(conn, task_id, expected_run_id, objective_return)
+        if grant:
+            # A pinned cross-board dependency has a real return path. Don't consume
+            # an input recurrence or let local parent promotion satisfy the wait.
+            set_sql, params = "block_kind = ?", ("dependency",)
+            payload = dict(reason=reason, source_status=source_status, kind="dependency",
+                           checkpoint_run=expected_run_id, objective_return=objective_return)
+        elif rekind_reason:
             payload["requested_kind"] = requested_kind
             payload["rekind_reason"] = rekind_reason
             if expected_run_id is not None:
@@ -3214,6 +3227,9 @@ def block_task(
         from hermes_cli import objectives
         objectives.stopped(conn, task_id, "dependency" if requested_kind == "dependency" else "needs_input")
         _append_event(conn, task_id, event_kind, payload, run_id=run_id)
+        if grant:
+            from hermes_cli import objective_returns
+            objective_returns.park(conn, grant)
         blocked_task = get_task(conn, task_id)
     _fire_task_hook("kanban_task_blocked", blocked_task, task_id, run_id, reason=reason)
     return True

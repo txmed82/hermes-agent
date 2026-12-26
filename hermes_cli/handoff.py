@@ -7,7 +7,7 @@ import os
 import re
 import sqlite3
 import time
-from contextlib import closing
+from contextlib import closing, ExitStack
 
 from agent.delegation_context import explicit_board_intent_is_pinned
 from hermes_cli import kanban_db as kb
@@ -77,10 +77,16 @@ def _closed(task, run, status, outcome):
 
 
 def _checkpoint(conn, grant):
+    from hermes_cli import objective_returns
     tid, rid = grant["id"], grant["run_id"]
     task, run = _attempt(conn, tid, rid, grant["assignee"])
+    condition = None
     if "objective_version" in task.keys() and task["objective_version"] is not None:
-        raise ValueError("objective requires an evidence-bound return, not a legacy handoff")
+        if "contract" not in grant.keys() or not str(grant["contract"]).startswith(objective_returns.PREFIX):
+            raise ValueError("objective requires an evidence-bound return, not a legacy handoff")
+        condition = objective_returns.checkpoint(conn, grant, run)
+    elif "contract" in grant.keys() and str(grant["contract"]).startswith(objective_returns.PREFIX):
+        raise ValueError("missing objective")
     _closed(task, run, "blocked", "blocked")
     if run["worker_pid"] and (not run["claim_lock"].startswith(kb._host_prefix())
                               or kb._worker_alive(run["worker_pid"], run["worker_started_at"])):
@@ -90,18 +96,24 @@ def _checkpoint(conn, grant):
     event = conn.execute(
         "SELECT id, kind, run_id, payload FROM task_events WHERE task_id=? "
         "AND kind NOT IN ('terminal_worker_reaped','handoff_waiting','skipped_nonspawnable',"
-        "'respawn_guarded','commented') ORDER BY id DESC LIMIT 1", (tid,),
+        "'respawn_guarded','commented') AND (?=0 OR kind NOT IN ('worker_result','spawned')) "
+        "ORDER BY id DESC LIMIT 1", (tid, int(bool(condition))),
     ).fetchone()
     if not event or (event["id"], event["kind"], event["run_id"]) != (grant["checkpoint"], "blocked", rid):
         raise ValueError("stale checkpoint")
     data = kb._json_dict(event["payload"])
-    if (task["block_kind"] != "needs_input" or data.get("kind") != "needs_input"
+    if condition:
+        if (task["block_kind"] != "dependency" or data.get("kind") != "dependency"
+                or data.get("source_status") != "ready" or data.get("checkpoint_run") != rid
+                or type(data.get("objective_return")) is not int):
+            raise ValueError("not a cross-board checkpoint")
+    elif (task["block_kind"] != "needs_input" or data.get("kind") != "needs_input"
             or data.get("requested_kind") != "dependency" or data.get("rekind_reason") != "no_open_parent"
             or data.get("source_status") != "ready" or data.get("checkpoint_run") != rid
             or task["block_recurrences"] != 1 or task["goal_mode"] and task["goal_max_turns"] is not None
             and task["goal_max_turns"] < 1):
         raise ValueError("expected run-bound dependency-only checkpoint")
-    return task
+    return task, condition
 
 
 def _receipt(conn, grant, task, run):
@@ -133,16 +145,17 @@ def _receipt(conn, grant, task, run):
     return result
 
 
-def _snapshot(conn, grant):
+def _snapshot(conn, grant, fence=None):
     if _restricted():
         raise PermissionError("a pinned worker cannot inspect a producer")
     target = _board(grant["board"])
     if str(target) != _main_db_file(conn) or grant["producer_board"] == grant["board"]:
         raise ValueError("board mismatch")
-    consumer = _checkpoint(conn, grant)
+    consumer, condition = _checkpoint(conn, grant)
     source = _board(grant["producer_board"])
     # Never init/migrate/repair a producer or take a second writer lock.
-    with closing(connect_tracked(source.as_uri() + "?mode=ro", uri=True, timeout=0.2)) as other:
+    reader = fence.open(source) if fence else closing(connect_tracked(source.as_uri() + "?mode=ro", uri=True, timeout=0.2))
+    with reader as other:
         other.row_factory = sqlite3.Row
         other.execute("BEGIN")
         producer, run = _attempt(other, grant["producer"], grant["producer_run"], grant["assignee"])
@@ -150,6 +163,15 @@ def _snapshot(conn, grant):
             raise ValueError("origin or tenant mismatch")
         receipt = _receipt(other, grant, producer, run)
         contract = producer["completion_contract"] or "local-only"
+        if condition:
+            from hermes_cli import objective_returns
+            if contract != "local-only":
+                raise ValueError("unsupported producer contract")
+            if receipt:
+                receipt = objective_returns.verify(other, grant, condition, run, receipt, fence)
+                stop = conn.execute("SELECT created_at FROM task_events WHERE id=?", (grant["checkpoint"],)).fetchone()
+                receipt["eligible_at"] = max(stop[0], receipt["completed_at"])
+            return grant["fingerprint"], grant["contract"], receipt
         identity = [tuple(consumer), run["claim_lock"], run["started_at"], producer["created_at"],
                     producer["title"], producer["body"], kb.parent_ids(conn, consumer["id"])]
         for path in (target, source):
@@ -172,6 +194,15 @@ def _cancel(args):
     return "Verification cancelled; task state unchanged."
 
 
+def register(conn, grant):
+    conn.execute(_TABLE)
+    conn.execute("INSERT INTO verification_waits VALUES "
+                 "(:checkpoint,:id,:assignee,:run_id,:board,:producer_board,:producer,:producer_run,"
+                 ":fingerprint,:contract,:expires)", grant)
+    payload = {k: v for k, v in grant.items() if k not in {"fingerprint", "contract"}}
+    kb._append_event(conn, grant["id"], "handoff_waiting", payload, run_id=grant["run_id"])
+
+
 def command(args):
     if _restricted():
         raise PermissionError("handoff is operator-only")
@@ -191,21 +222,20 @@ def command(args):
             conn.row_factory = sqlite3.Row
             with write_txn(conn):
                 digest, contract, _ = _snapshot(conn, grant)
-                conn.execute(_TABLE)
-                conn.execute("INSERT INTO verification_waits VALUES "
-                             "(:checkpoint,:id,:assignee,:run_id,:board,:producer_board,:producer,:producer_run,"
-                             ":fingerprint,:contract,:expires)", dict(grant, fingerprint=digest, contract=contract))
-                kb._append_event(conn, args.task_id, "handoff_waiting", grant, run_id=args.run_id)
+                register(conn, dict(grant, fingerprint=digest, contract=contract))
     except (sqlite3.Error, OSError, OverflowError, IndexError, TypeError) as exc:
         raise ValueError("handoff unavailable; check board identity and prior registration") from exc
     return "Verification registered; consumer remains blocked until dispatch checks the prerequisite."
 
 
-def _eligible(conn, grant, board):
+def _eligible(conn, grant, board, fence=None):
     if board != grant["board"] or grant["expires"] <= time.time():
         raise ValueError("wrong board or expired")
+    from hermes_cli import objective_returns
     try:
-        digest, contract, receipt = _snapshot(conn, grant)
+        digest, contract, receipt = _snapshot(conn, grant, fence)
+    except objective_returns.Pending:
+        return None
     except sqlite3.OperationalError as exc:
         if getattr(exc, "sqlite_errorcode", 0) & 255 in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}:
             return None
@@ -246,9 +276,11 @@ def candidates(conn, board):
     for row in conn.execute("SELECT * FROM verification_waits WHERE board=? ORDER BY checkpoint",
                             (board or kb.get_current_board(),)).fetchall():
         try:
-            if _eligible(conn, row, board or kb.get_current_board()):
+            # A return is just a candidate until the native profile and lane caps admit it.
+            from hermes_cli import objective_returns
+            if str(row["contract"]).startswith(objective_returns.PREFIX) or _eligible(conn, row, board or kb.get_current_board()):
                 ready.append(row)
-        except (OSError, ValueError, TypeError, sqlite3.Error, IndexError, OverflowError) as exc:
+        except (OSError, ValueError, TypeError, sqlite3.Error, LookupError, OverflowError, RecursionError) as exc:
             with write_txn(conn):
                 _unresolved(conn, row, exc)
     return ready
@@ -257,27 +289,73 @@ def candidates(conn, board):
 def claim(conn, row, board, ttl_seconds):
     if _restricted() or (board or kb.get_current_board()) != row["board"]:
         return None
+    from hermes_cli import objective_returns
+    if not str(row["contract"]).startswith(objective_returns.PREFIX):
+        return _claim(conn, row, board, ttl_seconds)
+    try:
+        with ExitStack() as stack:
+            fence = objective_returns.ProofFence(stack)
+            receipt = _eligible(conn, row, row["board"], fence)
+            if receipt:
+                return _claim(conn, row, board, ttl_seconds, receipt, fence)
+    except objective_returns.Pending:
+        return None
+    except (OSError, ValueError, TypeError, sqlite3.Error, LookupError, OverflowError, RecursionError, AttributeError) as exc:
+        with write_txn(conn):
+            _unresolved(conn, row, exc)
+    return None
+
+
+def _claim(conn, row, board, ttl_seconds, receipt=None, fence=None):
     with write_txn(conn):
         grant = conn.execute("SELECT * FROM verification_waits WHERE checkpoint=?", (row["checkpoint"],)).fetchone()
         if not grant or tuple(grant) != tuple(row):
             return None
         try:
-            receipt = _eligible(conn, grant, board or kb.get_current_board())
-        except (OSError, ValueError, TypeError, sqlite3.Error, IndexError, OverflowError) as exc:
+            if fence:
+                _, condition = _checkpoint(conn, grant)
+                if not condition or check_respawn_guard(conn, grant["id"]):
+                    return None
+            else:
+                receipt = _eligible(conn, grant, board or kb.get_current_board())
+        except (OSError, ValueError, TypeError, sqlite3.Error, LookupError, OverflowError, RecursionError) as exc:
             _unresolved(conn, grant, exc)
             return None
         if not receipt:
             return None
         now = int(time.time())
         tid = grant["id"]
+        source = "blocked"
+        if "attempt_sha256" in receipt:
+            from hermes_cli import objectives
+            state = objectives.status(conn, tid)
+            if not state or not objectives._allowance(state):
+                _unresolved(conn, grant, ValueError("exhausted"))
+                return None
+            # Never publish an intermediate ready state or grant operator resume authority.
+            objectives._save(conn, state, wait=None, run_id=None)
+            conn.execute("UPDATE tasks SET status='ready' WHERE id=?", (tid,))
+            source = "ready"
         _consume(conn, grant, "unblocked")
-        rid = kb._claim_and_open_run(conn, tid, "blocked", kb._claimer_id(),
+        rid = kb._claim_and_open_run(conn, tid, source, kb._claimer_id(),
                                     now + kb._resolve_claim_ttl_seconds(ttl_seconds), now,
                                     expect_assignee=grant["assignee"])
         if rid is None:
             raise RuntimeError("handoff claim lost")
         kb._append_event(conn, tid, "handoff_activated", receipt, run_id=rid)
         task = kb.get_task(conn, tid)
+        if fence:
+            fence.check()
+    if fence:
+        from hermes_cli import objective_returns
+        try:
+            # Catch producer commits or evidence changes during our own COMMIT.
+            # Never dispatch, refund or replay a now-ambiguous continuation.
+            fence.check()
+        except (objective_returns.Pending, OSError, sqlite3.Error):
+            kb.block_task(conn, tid, kind="needs_input", expected_run_id=rid,
+                          reason="objective: prerequisite changed during activation")
+            return None
     kb._fire_task_hook("kanban_task_claimed", task, tid, rid)
     return task
 

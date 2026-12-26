@@ -877,6 +877,47 @@ turns charge before work. The latest snapshot is not a release grant: match the 
 current owner, run, stop event, budget and authoritative producer receipt. Only
 `dependency` suggests a producer wait. Historical receipts are context, not fresh proof.
 
+#### One automatic return for internal work
+
+The creating profile can opt in when it owns both tasks. Use a new `local-only`
+objective. On the CLI, set both `--created-by` and `--assignee` to your profile.
+Choose one `return_on` condition; an ordinary block never grants a retry.
+
+* **Wait for a producer on another board.** Read the producer's objective status
+  after it claims a run. Copy its `task_id`, `run_id`, `attempt_sha256` and declared
+  endpoint into the consumer's objective, for example:
+
+  ```json
+  {"return_on":{"kind":"verified_producer","board":"build","task":"t_01234567","run":12,"attempt_sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","endpoint":"negative"}}
+  ```
+
+  Only when that dependency alone prevents progress, the consumer ends its turn
+  with `{"wait":"dependency","producer_run":12}`. Hermes saves the wait and closes
+  the claim together. The dispatcher checks the same origin, tenant, owner, run,
+  terminal receipt and actual attachment bytes. A negative result must satisfy
+  the producer's declared negative endpoint. A failed check is not a negative result.
+  Withdraw a pending grant with `hermes kanban --board BOARD cancel-handoff TASK_ID --run-id RUN`
+  using the **consumer** run. This keeps the task blocked.
+* **Reconcile an interrupted first read.** Set `"return_on":{"kind":"interrupted_read_only"}`.
+  The managed worker starts with board inspection only. If the owner dies during
+  that turn and the worker witnesses the owner pipe close without a Stop,
+  the original card can return once after a terminal interrupted
+  admission and confirmed process exit. Losing a writer or an unconfirmed launch
+  leaves its turn charged. A live heartbeat does not establish progress.
+
+Both returns start with a restricted read of board state. The worker must stop or
+supply a valid checkpoint before a further charged turn. Follow-up tools stay
+restricted to board inspection, heartbeat, inline evidence and completion. An
+external action, file upload by path or new delegation needs a separate decision.
+Keep producer proof within 1 MiB total. The final source version and file check
+binds the activation receipt; later edits cannot grant another return. Leave at least two turns
+and two stalls available for the return, plus one stall for an interruption.
+The original deadline, failed strategies and limits still apply. Use `objective`
+status to inspect `recovery`: the receipt, owner, automatic intervention count,
+seconds since verified progress and time from the later of block and producer
+completion to claim (or from crash accounting to reclaim). A board admits up to
+16 outstanding objective handoffs. Other tasks keep their normal dispatch rules.
+
 ### How the orchestrator behaves
 
 A **well-behaved orchestrator does not do the work itself.** It decomposes the user's goal into tasks, links them, assigns each to one of the profiles you've set up, and steps back. The orchestrator guidance — anti-temptation rules, a Step-0 profile-discovery prompt (the dispatcher silently fails on unknown assignee names, so the orchestrator must ground every card in profiles that actually exist on your machine), and a decomposition playbook keyed on `kanban_create` / `kanban_link` / `kanban_comment` — is injected into the worker's system prompt automatically; there is nothing to install.
