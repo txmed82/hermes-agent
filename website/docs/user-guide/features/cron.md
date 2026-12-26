@@ -93,10 +93,8 @@ Hermes will use the unified `cronjob_manage` tool internally.
 Before constructing any agent machinery for a scheduled run, the scheduler
 validates that the job's configuration can actually produce a successful run:
 
-- the provider API key resolves (skipped for an unpinned job when a
-  `fallback_providers` chain is configured, since the fallback path may rescue a
-  missing primary key; a pinned job does not use that chain, so it is always
-  checked),
+- the provider API key resolves (Hermes skips this check when the job has a
+  [fallback chain](#provider-recovery) that could rescue a missing primary key),
 - attached skills are ready (no missing required environment variables,
   commands, or credential files),
 - delivery platform targets are known and have gateway credentials configured
@@ -1240,13 +1238,15 @@ From the CLI: `hermes cron create "every 6h" "Scan for news" --continuity`, and 
 If the primary API key is rate-limited or the provider returns an error, the cron agent can:
 
 - **Rotate to the next credential** in your [credential pool](../configuration.md#credential-pool-strategies) for the same provider. This applies to every job, pinned or not.
-- **Fall back to an alternate provider** from `fallback_providers` (or the legacy `fallback_model`) in `config.yaml` — **unpinned jobs only**. That covers a failure while resolving credentials before the run starts and a provider error mid-run.
+- **Try another provider or model** if credentials fail to resolve before the run or a provider fails mid-run. The backup routes depend on `cron.fallback_providers`:
 
-A job with its own `provider`, `model` or `base_url` (set with `--provider` / `--model`, `--pin`, the dashboard, or `jobs.json`) never falls back to the global chain. The pin says which route the job runs on, and a fallback entry is a different provider and usually a different model, so when the pinned route fails the run fails and the failure alert says so. This is the same rule [subagent delegation](./delegation.md) applies to a pinned child. To keep fallback for a job, leave it unpinned: it follows `cron.model` / `cron.model_provider` (or the main model) and walks the chain like any other unpinned job.
+| `cron.fallback_providers` | Unpinned job | Job pinned by `provider`, `model` or `base_url` |
+| --- | --- | --- |
+| Unset or `null` in YAML | Inherits the global fallback chain | No fallback chain |
+| List of backup routes | Uses the cron list instead of the global chain | Uses the cron list |
+| `[]` | No fallback chain | No fallback chain |
 
-Before this rule, a pinned job whose provider failed could run on the first working `fallback_providers` entry instead, with a one-line notice in its output. If you relied on that, unpin the job (`hermes cron edit <job_id> --unpin`) and set the model through `cron.model` instead.
-
-A single rate-limited key therefore does not fail a run that has another credential for the same provider, and unpinned jobs still survive a provider outage when a chain is configured.
+Use the same [entry format](./fallback-providers.md) as the global list. For example, `hermes config set cron.fallback_providers '[]'` disables fallback for scheduled jobs without changing the global chain. Run `hermes config unset cron.fallback_providers` to restore the defaults.
 
 A cron run walks the whole chain: a 402 (out of credits) or a quota/allowance 429 moves to the next entry, and the restart bound always lets the walk reach the last one. A Nous usage-window 402, which stops an attended chat at the limit card, advances the configured chain in a cron run (nobody is there to pick). When every route is only throttled (429), the run waits on the bounded recovery ladder (15/30/60/60/60 s by default, `agent.auto_recovery_cycles`) and re-walks the chain after each wait instead of failing.
 

@@ -6,7 +6,7 @@ Four owners supply them:
 
 * Core selection keys (``browser.cloud_provider``, ``<category>.use_gateway``, ``stt.provider``):
   :func:`tools.tool_backend_helpers.selection_config_keys`, built from ``read_selection``'s tables.
-* Core-owned unseeded keys outside that table, each listed with its reader (:data:`CORE_RUNTIME_KEYS`).
+* Core-owned unseeded keys outside that table, including exact leaves and :data:`CORE_RUNTIME_KEYS` subtrees.
 * MoA preset fields under any preset name (:func:`hermes_cli.moa_config.is_preset_field_path`). Only a
   preset's own fields and its aggregator slot fields qualify, not arbitrary descendants of ``moa.presets``.
 * ACTIVE plugins: a ``config_keys`` list in ``plugin.yaml`` (or ``extensions.com.nousresearch.hermes``
@@ -106,11 +106,14 @@ def is_runtime_read_key(parts: list[str]) -> bool:
     """True when the split key ``parts`` is a MoA preset field, a core selection key, a core runtime key,
     or sits at/under a path an active plugin declares. Call only for a key the schema walk refused.
 
-    The MoA rule needs the segments (a preset name may contain a dot); the other owners match the
-    dotted join."""
+    Match exact leaves and MoA fields before joining segments: an escaped dot is not a separator."""
     from hermes_cli.moa_config import is_preset_field_path
     from tools.tool_backend_helpers import selection_config_keys
 
+    # cron.scheduler._job_fallback_chain reads a list, not a subtree. An empty default would
+    # disable inheritance for every unpinned job.
+    if parts == ["cron", "fallback_providers"]:
+        return True
     if is_preset_field_path(parts):
         return True
     dotted = ".".join(parts)
