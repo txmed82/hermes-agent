@@ -113,7 +113,7 @@ def admission(conn, task, root, outcome="interrupted"):
                      db=str(root / "state.db"), pid=3500001, birth=1), run_id=task.current_run_id)
 
 
-def interrupt(conn, tmp_path, monkeypatch, *, outcome="interrupted", stopped=False):
+def interrupt(conn, tmp_path, monkeypatch, *, outcome="interrupted", stopped=False, busy=False):
     import subprocess
     import sys
     tid = new(conn, return_on={"kind": "interrupted_read_only"})
@@ -138,15 +138,31 @@ with objective_returns.read_phase(ctx):
     import io
     import sys
     from unittest.mock import patch
+    from threading import Event
+    entered = Event()
+    def gone(receipt):
+        if entered.is_set():
+            return True
+        entered.set()
+        return False
     with (patch('agent.managed_worker._die_with_owner'),
           patch('agent.managed_worker._drain_background_delegations'),
-          patch('hermes_cli.kanban_owner_recovery._owner_process_gone', side_effect=[False, True])):
+          patch('hermes_cli.kanban_owner_recovery._owner_process_gone', side_effect=gone)):
         pipe = io.BytesIO(b'{"type":"stop"}\\n' if sys.argv[1] == 'True' else b'')
+        import sqlite3, time
+        locker = sqlite3.connect(ctx['db'])
+        if sys.argv[2] == 'True':
+            locker.execute('BEGIN IMMEDIATE')
         controls = WorkerControls(None, 'route', pipe, kanban={**ctx, 'objective_read_phase': True})
+        if locker.in_transaction:
+            assert entered.wait(5)
+            time.sleep(1.5)
+            locker.rollback()
+        locker.close()
         controls.reader.join(5)
         assert not controls.reader.is_alive()
     os._exit(29)
-""", str(stopped)], check=False, timeout=30, capture_output=True, text=True)
+""", str(stopped), str(busy)], check=False, timeout=30, capture_output=True, text=True)
         assert probe.returncode == 29, probe.stderr
     import psutil
     assert bool(kb._latest_event(conn, tid, "objective_owner_eof", run)) != stopped, probe.stderr
@@ -156,9 +172,10 @@ with objective_returns.read_phase(ctx):
     return tid
 
 
-def test_interrupted_read_phase_resumes_once_without_refund(boards, tmp_path, monkeypatch):
+@pytest.mark.parametrize("busy", [False, True])
+def test_interrupted_read_phase_resumes_once_without_refund(boards, tmp_path, monkeypatch, busy):
     _, target = boards
-    tid = interrupt(target, tmp_path, monkeypatch)
+    tid = interrupt(target, tmp_path, monkeypatch, busy=busy)
     launches = []
     before = objectives.status(target, tid)
     with connect_closing(board="target") as cold:
@@ -486,7 +503,8 @@ def test_invalidation_during_claim_rolls_back(boards, monkeypatch):
     assert len(kb.list_runs(target, consumer)) == 1
 
 
-def test_source_change_during_consumer_commit_stops_before_spawn(boards, monkeypatch):
+@pytest.mark.parametrize("change", ["attachment", "producer_commit"])
+def test_source_change_during_consumer_commit_stops_before_spawn(boards, monkeypatch, change):
     from hermes_cli import objective_returns
     source, target = boards
     producer, consumer = arm(boards)
@@ -497,8 +515,11 @@ def test_source_change_during_consumer_commit_stops_before_spawn(boards, monkeyp
     def invalidate(fence):
         original(fence)
         if target.in_transaction:
-            from pathlib import Path
-            Path(kb.get_attachment(source, aid).stored_path).unlink()
+            if change == "producer_commit":
+                source.execute("UPDATE tasks SET status='archived'")
+            else:
+                from pathlib import Path
+                Path(kb.get_attachment(source, aid).stored_path).unlink()
 
     monkeypatch.setattr(objective_returns.ProofFence, "check", invalidate)
     launches = []

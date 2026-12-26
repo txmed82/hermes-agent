@@ -190,14 +190,17 @@ class ProofFence:
         self.db = self.stack.enter_context(closing(handoff.connect_tracked(
             source.as_uri() + "?mode=ro", uri=True, timeout=0.2)))
         self.source = source
-        self.identity = _stamp(source)[:2]
+        self.identity = _stamp(source)
         self.version = self.db.execute("PRAGMA data_version").fetchone()[0]
         return nullcontext(self.db)
 
     def check(self):
         self.db.rollback()
+        # Force a new pager read on the SAME connection before comparing the
+        # connection-local counter, including commits to a WAL-only source.
+        self.db.execute("SELECT id FROM task_events ORDER BY id DESC LIMIT 1").fetchone()
         if (any(_stamp(path) != stamp for path, stamp in self.files.items())
-                or _stamp(self.source)[:2] != self.identity
+                or _stamp(self.source) != self.identity
                 or self.db.execute("PRAGMA data_version").fetchone()[0] != self.version):
             raise Pending
 
@@ -288,9 +291,12 @@ def record_owner_eof(context):
     """The bound interpreter witnessed its owner's pipe close during the first read."""
     from contextlib import closing
     from hermes_cli.sqlite_safe_read import connect_tracked
+    from hermes_cli.kanban_db_connect import write_txn
 
     tid, rid = context["task_id"], context["run_id"]
-    with closing(connect_tracked(Path(context["db"]).as_uri() + "?mode=rw", uri=True, timeout=0.2)) as conn:
+    # Use the native busy-retried boundary with a bounded per-attempt wait:
+    # a wedged writer must not pin the orphan control thread indefinitely.
+    with closing(connect_tracked(Path(context["db"]).as_uri() + "?mode=rw", uri=True, timeout=1.0)) as conn:
         conn.row_factory = sqlite3.Row
         # EOF can precede kernel process teardown. Check briefly without a board
         # transaction; a live owner closing the pipe is not a recovery grant.
@@ -303,8 +309,7 @@ def record_owner_eof(context):
                 break
         else:
             return
-        with conn:
-            conn.execute("BEGIN IMMEDIATE")
+        with write_txn(conn):
             row = kb._latest_event(conn, tid, "objective_read_started", rid)
             if not row or kb._latest_event(conn, tid, "objective_read_finished", rid):
                 return
