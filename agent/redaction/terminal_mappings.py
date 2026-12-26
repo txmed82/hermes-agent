@@ -161,7 +161,7 @@ _PRETTY_LINE = re.compile(r"\r?\n[ \t]+(?=[('\"])[^\r\n]*")
 def _ordered_tail(tail: str, sensitive: Callable) -> str | None:
     # Prefer the last closer: the clipped string may itself contain a closer.
     close = next(reversed(list(_ORDERED_CLOSE.finditer(tail))), None)
-    if not close:
+    if not close or _MAPPING_CLOSE.search(tail, close.end()):
         return None
     # Keep only a contiguous suffix of complete items, with the original
     # separators, and never treat unrelated tuples after the close as fields.
@@ -184,6 +184,10 @@ def _clipped_tail(
     text: str, token: re.Match, depth: int, ordered: bool, sensitive: Callable,
 ) -> tuple[int, str, int]:
     tail = token["tail"]
+    # If the opener fell in the gap, a following dict field or a later
+    # dict closer outweighs an apparent OrderedDict close inside a value.
+    if _MAPPING_FIELD.match(text, token.end()):
+        return 1, "***" if tail else "", token.end()
     if ordered:
         # pprint indents subsequent pairs and can put a value on a separate
         # line. Advance past recovered lines only with a matching list close.
@@ -196,8 +200,6 @@ def _clipped_tail(
         items = _ordered_tail(text[token.start("tail"):end], sensitive)
         if items is not None:
             return int(bool(_MAPPING_FIELD.match(text, end))), items, end
-    if _MAPPING_FIELD.match(text, token.end()):
-        return 1, "***" if tail else "", token.end()
     if not depth:
         # A log preamble may put the opening brace in the gap. Recover on
         # evidence of a mapping, not prose. A closer can be escaped in the

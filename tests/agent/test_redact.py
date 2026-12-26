@@ -1471,7 +1471,9 @@ class TestTerminalOutputRedaction:
         # Python versions render OrderedDict with either a dict or an item list.
         payload = repr(list(data.items()))[1:-1] if shape == "OrderedDict([{}])" else repr(data)
         line = shape.format(payload, payload)
-        expected = line.replace(repr(data["SYNTH_TOKEN"]), '"***"')
+        # Preserve the double quotes repr chooses around an embedded apostrophe.
+        expected = line.replace(data["SYNTH_TOKEN"], "***")
+        assert expected != line
         for command in ("python app.py", "/usr/bin/python3.12 -u ./worker.py --verbose"):
             assert redact_terminal_output(line, command) == expected
         for command in (None, "cat fixture.py", "python dump_source.py", "python3 show-code.py",
@@ -1613,14 +1615,16 @@ class TestTerminalOutputRedaction:
     @pytest.mark.parametrize("as_json", [False, True])
     @pytest.mark.parametrize("preamble", ["", "loading\n" * 100], ids=["head", "gap"])
     @pytest.mark.parametrize("last", [False, True])
-    def test_terminal_env_mapping_across_output_cap(self, as_json, preamble, last, monkeypatch):
+    @pytest.mark.parametrize("extra", ["", "')])"])
+    def test_terminal_env_mapping_across_output_cap(self, as_json, preamble, last, extra, monkeypatch):
         import json
 
         from tools.terminal_tool_result import finalize_foreground_result
 
         monkeypatch.setattr("tools.results.get_max_bytes", lambda: 256)
         render = json.dumps if as_json else repr
-        data = {"SYNTH_TOKEN": "orchard", "SYNTH_PASSWORD": "plumtree" * 100 + "'}\"}plumtree"}
+        # Both mapping and ordered-item closers can occur inside a clipped string.
+        data = {"SYNTH_TOKEN": "orchard", "SYNTH_PASSWORD": "plumtree" * 100 + "'}\"}" + extra + "plumtree"}
         if not last:
             data.update(SYNTH_API_KEY="citrus", SYNTH_COLOR="blue")
         text = preamble + render(data)
