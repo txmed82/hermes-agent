@@ -360,25 +360,40 @@ def test_failed_transition_cannot_leave_completed_receipt(board, monkeypatch):
     assert calls == [1]
 
 
-@pytest.mark.parametrize("change", ["neutral", "head", "success"])
+@pytest.mark.parametrize("change", ["neutral", "head", "unstable", "unavailable", "success"])
 def test_exact_ci_revalidated_after_judgment(board, monkeypatch, change):
     from hermes_cli import goals, kanban_pr_acceptance_store
     url = "https://github.com/example/fixture/pull/1"
     spec = {**SPEC, "criteria": {"roundtrip": {"check": "roundtrip test", "ci": "test"}}}
-    tid = create(objective=spec, completion_contract=url)
+    tid = create(objective=spec, completion_contract=url, goal_max_turns=1)
     run = claim(board, tid, monkeypatch)
     calls = []
     def collect(*args, **kwargs):
         assert not board.in_transaction
         calls.append(1)
-        sha = ("b" if change == "head" and len(calls) > 1 else "a") * 40
+        if change == "unavailable" and len(calls) == 2:
+            return dict(ok=False, classification="infra")
+        sha = ("b" if change in ("unstable", "head") and len(calls) > 1 else "a") * 40
+        if change == "unstable" and len(calls) > 3:
+            sha = "c" * 40
         return dict(ok=True, classification="success", pr_url=url, head_sha=sha,
                     checks=[dict(name="test", head_sha=sha, classification="success",
                                  conclusion="neutral" if change == "neutral" else "success")])
     monkeypatch.setattr(kanban_pr_acceptance_store, "collect_acceptance", collect)
-    monkeypatch.setattr(goals, "_call_goal_judge_llm", lambda *a: verdict())
+    judgments = []
+    def judge(_call, _system, prompt, _timeout):
+        judgments.append(json.loads(prompt)["verified"]["roundtrip"]["head_sha"])
+        return verdict()
+    monkeypatch.setattr(goals, "_call_goal_judge_llm", judge)
     metadata = {"objective": {"endpoint": "positive", "evidence": {}}}
-    assert kb.complete_task(board, tid, expected_run_id=run, metadata=metadata, summary="done") == (change == "success")
+    def finish():
+        return kb.complete_task(board, tid, expected_run_id=run, metadata=metadata, summary="done")
+    assert finish() == (change == "success")
+    if change in ("unstable", "head", "unavailable"):
+        assert finish() == (change != "unstable")
+        if change == "unstable":
+            assert not finish()
+        assert judgments == (["a" * 40] if change == "unavailable" else ["a" * 40, "b" * 40])
 
 
 def test_echo_of_second_plan_does_not_count_as_a_challenge(board, monkeypatch):

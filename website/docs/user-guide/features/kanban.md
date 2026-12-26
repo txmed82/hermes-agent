@@ -836,7 +836,9 @@ This proves byte equality, not authorship. For CI, pin an exact PR with
 `completion_contract` (`--completion-contract`) and use `"ci":"required check name"`
 instead of `sha256` on at least one criterion. Omit those IDs from `evidence`.
 Hermes reads the check itself and requires literal success on the same head after the
-judge. A negative endpoint must be declared as `negative` at creation and backed by
+judge. If the head moves during judgment, a fresh submission can replace that
+stale decision once per objective. This never launches a retry automatically.
+A negative endpoint must be declared as `negative` at creation and backed by
 its own proof. The current worker must satisfy **all** checks and obtain a strict
 whole-outcome verdict. Neither a report, manual force, review handoff, missing judge
 nor a legacy completion command substitutes for that verdict.

@@ -19,7 +19,8 @@ from hermes_cli.kanban_db_connect import connect_closing, write_txn
 
 _STOPS = {"approval", "ambiguous_write", "dependency", "privacy", "spend", "kill", "needs_input"}
 _FIELDS = ("task_id", "version", "run_id", "turn", "stalls", "deadline", "wait", "verified",
-           "failed_approach", "hypothesis", "next_check", "challenged", "judged", "assertion", "attachment_floor")
+           "failed_approach", "hypothesis", "next_check", "challenged", "judged", "assertion", "attachment_floor",
+           "ci_rejudged")
 
 
 def parse_object(raw):
@@ -107,7 +108,7 @@ def create(conn, tid, spec, now):
     _save(conn, dict(task_id=tid, version=1, run_id=None, turn=0, stalls=0,
                      deadline=now + task.max_runtime_seconds, wait="needs_input" if task.status == "blocked" else None,
                      verified={}, failed_approach=None, hypothesis=None, next_check=None,
-                     challenged=False, judged=False, assertion=False, attachment_floor=0))
+                     challenged=False, judged=False, assertion=False, attachment_floor=0, ci_rejudged=False))
 
 
 def _save(conn, state, **changes):
@@ -295,12 +296,21 @@ def prepare(conn, state, metadata, summary, acceptance):
     # not an in-flight request or a verdict on different proof or prose.
     binding = _hash([contract, tid, run, state["turn"], summary, verified])
     if state["judged"]:
-        return state if state["judged"] == {"verdict": "done", "binding": binding} else None
+        if state["judged"] == {"verdict": "done", "binding": binding}:
+            return state
+        # A fresh, explicit submission may replace a stale CI head once per
+        # objective, even on the final turn. No internal retry or new worker.
+        old = state["verified"]
+        prior = _hash([contract, tid, run, state["turn"], summary, old])
+        if (state["ci_rejudged"] or state["judged"] != {"verdict": "done", "binding": prior}
+                or not acceptance or any(old.get(k) != v for k, v in verified.items() if "ci" not in v)):
+            return None
     with write_txn(conn):
         current = live(conn, tid, run)
         if not current or current["event_id"] != state["event_id"]:
             return None
-        _save(conn, state, judged={"verdict": "pending"}, assertion=True, verified=verified)
+        _save(conn, state, judged={"verdict": "pending"}, assertion=True, verified=verified,
+              ci_rejudged=state["ci_rejudged"] or bool(state["judged"]))
         reserved = status(conn, tid)
     answer = _ask(reserved, _JUDGE, verified=verified, report=kb.redact_review_value(summary or "")[:1000])
     expected = dict(verdict="done", endpoint=contract["endpoint"], criteria=list(verified))
