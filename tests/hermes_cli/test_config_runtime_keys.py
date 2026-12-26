@@ -65,6 +65,44 @@ def test_config_set_runtime_read_key_is_silent(key, value, hermes_home, capsys):
     assert not _set_notice(key, value, capsys)
 
 
+@pytest.mark.parametrize("declared", [[], [{"provider": "openai", "model": "backup"}]])
+def test_cron_fallback_list_round_trips_to_scheduler(declared, hermes_home, capsys):
+    from cron.scheduler import _job_fallback_chain
+    from hermes_cli.config import get_config_value, load_config, read_raw_config
+
+    key = "cron.fallback_providers"
+    inherited = [{"provider": "openai", "model": "global"}]
+    pinned = {"model": "primary"}
+    _write_config(hermes_home, {"fallback_providers": inherited})
+    cfg = load_config()
+    assert _job_fallback_chain({}, cfg) == inherited
+    assert _job_fallback_chain(pinned, cfg) is None
+
+    assert not _set_notice(key, json.dumps(declared), capsys)
+    assert read_raw_config()["cron"]["fallback_providers"] == declared
+    get_config_value(key, as_json=True)
+    captured = capsys.readouterr()
+    assert json.loads(captured.out) == declared
+    assert NOTICE not in captured.err
+    cfg = load_config()
+    assert cfg["fallback_providers"] == inherited
+    assert _job_fallback_chain({}, cfg) == (declared or None)
+    assert _job_fallback_chain(pinned, cfg) == (declared or None)
+
+
+@pytest.mark.parametrize("key,value,message", [
+    ("cron.fallback_providers", "not-a-list", "must be a list"),
+    ("cron.fallback_providers.extra", "[]", NOTICE),
+    ("agent.fallback_providers", "[]", NOTICE),
+])
+def test_cron_fallback_invalid_writes_refused(key, value, message, hermes_home, capsys):
+    with pytest.raises(SystemExit) as exc:
+        set_config_value(key, value)
+    assert exc.value.code == 1
+    assert message in capsys.readouterr().err
+    assert not (hermes_home / "config.yaml").exists()
+
+
 def _moa_key(name, field):
     return "moa.presets." + name.replace(".", r"\.") + "." + field
 
