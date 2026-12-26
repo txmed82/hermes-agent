@@ -1,5 +1,6 @@
 import asyncio
 
+import pytest
 
 from gateway.config import Platform
 from gateway.kanban_watchers_common import (
@@ -576,6 +577,38 @@ def test_kanban_notifier_isolates_per_subscription_failure(tmp_path, monkeypatch
     assert tid_good in adapter.sent[0]["text"]
 
 
+_STOP_FIELDS = [("blocked", "reason"), ("block_loop_detected", "reason"), ("gave_up", "error")]
+
+
+@pytest.mark.parametrize("kind,field", _STOP_FIELDS)
+def test_stop_diagnostic_is_clean_before_adapter_send(tmp_path, monkeypatch, kind, field):
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "stops.db"))
+    kb.init_db()
+    diagnostic = (
+        "\x1b[31mRéessayer\x1b[0m\x07\u202e\n/home/example/private.log "
+        "Bearer syntheticOpaqueCredential "
+        "https://demo:fixture" + "Pass@example.org/?token=fixtureQuery"
+    )
+    conn = kbc.connect()
+    try:
+        tid = kb.create_task(conn, title="retry", assignee="worker")
+        kbn.add_notify_sub(conn, task_id=tid, platform="telegram", chat_id="chat-1", delivery_mode="notify")
+        kb._append_event(conn, tid, kind, {field: diagnostic, "kind": "needs_input"})
+    finally:
+        conn.close()
+
+    adapter = RecordingAdapter()
+    asyncio.run(_run_one_notifier_tick(monkeypatch, _make_runner(adapter)))
+
+    [ping] = adapter.sent
+    assert ping["chat_id"] == "chat-1" and not adapter.handled
+    text = ping["text"]
+    assert tid in text and "Réessayer [local path]" in text and "example.org" in text
+    assert text.isprintable()
+    for fragment in ("[31m", "private.log", "syntheticOpaqueCredential", "demo:", "fixturePass", "fixtureQuery"):
+        assert fragment not in text
+
+
 def test_notifier_delivers_block_loop_detected_triage_ping(tmp_path, monkeypatch):
     """A `block_loop_detected` event must reach the subscriber as a triage ping.
 
@@ -639,6 +672,43 @@ class _StubEvent:
 
 class _StubNotif:
     head = "H123"
+    task_id = "demo"
+
+
+@pytest.mark.parametrize("kind,field", _STOP_FIELDS)
+def test_stop_diagnostic_keeps_only_safe_preview(kind, field):
+    from gateway.kanban_watchers_notifier import _EVENT_FORMATTERS
+
+    def render(**payload):
+        msg, handoff, review = _EVENT_FORMATTERS[kind](_StubEvent(payload), _StubNotif())
+        assert handoff is None and review is None
+        return msg
+
+    def preview(value):
+        return render(**{field: value})
+
+    for empty in (None, "", "\x00\t\u202e"):
+        assert preview(empty) == render()
+    assert "界" * 160 in preview("界" * 160)
+    assert preview("界" * 161) == preview("界" * 159 + "…")
+    assert "hidden" not in preview("Timeout" + " " * 160 + "hidden")
+    # The @host lies past the cap. A raw slice first would expose the password.
+    url = "https://demo:" + "dummy" * 20 + "@example.org/"
+    text = preview("retry " + "x" * 115 + " " + url)
+    assert "retry" in text and "dummy" not in text and "demo:" not in text
+    paths = preview(r'Check "C:\Users\Demo User\hidden.txt" ~/hidden.key /Volumes/demo/hidden.log')
+    assert "Check" in paths and "hidden" not in paths
+    spaced = preview("Error:/Volumes/Test Disk/hidden.txt retry https://example.org/home/notes")
+    assert "hidden" not in spaced and "retry https://example.org/home/notes" in spaced
+    assert "hidden" not in preview("See /Users/demo/My hidden.txt")
+    assert "hidden" not in preview('Failed to open "/Volumes/My Test Disk/hidden.txt')
+    assert preview("\x00" * 200) == render()
+    assert preview("Retry" + " " * 160) == preview("Retry")
+    for path in ("./hidden", "../hidden", r"\\hidden\share", "/opt/hidden", "/srv/hidden",
+                 "/mnt/hidden", "/media/hidden", '"/home/demo/unfinished hidden'):
+        assert "hidden" not in preview("Missing " + path)
+    bearer = preview("wait " + "x" * 135 + " Bearer syntheticOpaqueCredential")
+    assert "wait" in bearer and "synthetic" not in bearer
 
 
 def _fmt_block_loop(payload):
