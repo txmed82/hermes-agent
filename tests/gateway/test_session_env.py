@@ -8,7 +8,9 @@ from gateway.platforms.event import MessageEvent
 from gateway.run import GatewayRunner
 from gateway.session import SessionContext, SessionSource, build_session_context
 from gateway.session_context import (
+    async_delivery_supported,
     get_session_env,
+    session_history_delivery_supported,
     set_session_vars,
     clear_session_vars,
     reset_session_vars,
@@ -391,3 +393,165 @@ async def test_plugin_slash_command_receives_calling_session(monkeypatch):
 
     assert (handled, result) == (True, "ok")
     assert seen == [("details", source, "20261018_live", key, "telegram", "20261018_live")]
+
+
+def test_nested_set_session_vars_restores_outer_turn_identity(monkeypatch):
+    """Clearing a nested bind inside a bound turn restores the outer turn's session identity.
+
+    A nested bind whose clear wipes every var to ``""`` (the Bot Chat capability-sync path)
+    leaves the rest of the turn unable to derive its session key, UI owner, profile or cwd.
+    """
+    from agent.runtime_cwd import scoped_session_cwd
+
+    monkeypatch.delenv("HERMES_SESSION_KEY", raising=False)
+    outer = set_session_vars(
+        session_key="outer-key", session_id="outer-session-id", platform="tui", source="tui",
+        ui_session_id="ui-outer", profile="outer-profile", cwd="/outer")
+    try:
+        assert get_session_env("HERMES_SESSION_KEY") == "outer-key"
+        inner = set_session_vars(
+            session_key="inner-key", session_id="inner-session-id", platform="api_server",
+            source="api_server", ui_session_id="ui-inner", profile="inner-profile", cwd="/inner")
+        try:
+            assert get_session_env("HERMES_SESSION_KEY") == "inner-key"
+            assert get_session_env("HERMES_UI_SESSION_ID") == "ui-inner"
+            assert scoped_session_cwd() == "/inner"
+        finally:
+            clear_session_vars(inner)
+        assert get_session_env("HERMES_SESSION_KEY") == "outer-key"
+        assert get_session_env("HERMES_SESSION_ID") == "outer-session-id"
+        assert get_session_env("HERMES_UI_SESSION_ID") == "ui-outer"
+        assert get_session_env("HERMES_SESSION_PLATFORM") == "tui"
+        assert get_session_env("HERMES_SESSION_SOURCE") == "tui"
+        assert get_session_env("HERMES_SESSION_PROFILE") == "outer-profile"
+        assert scoped_session_cwd() == "/outer"
+    finally:
+        clear_session_vars(outer)
+    assert get_session_env("HERMES_SESSION_KEY") == ""
+    assert scoped_session_cwd() == ""
+
+
+def test_nested_set_session_vars_restores_outer_capabilities():
+    """The vars outside the HERMES_SESSION_* map (async delivery, wake authority, turn event)
+    are restored too, so a nested bind cannot strip an outer turn's routing capabilities."""
+    from gateway.session_context import _SESSION_TURN_EVENT
+
+    event = object()
+    outer = set_session_vars(
+        session_key="outer-key", async_delivery=False, session_history_delivery="1", turn_event=event)
+    try:
+        assert async_delivery_supported() is False
+        assert session_history_delivery_supported() is True
+        assert _SESSION_TURN_EVENT.get() is event
+        inner = set_session_vars(session_key="inner-key")
+        try:
+            assert async_delivery_supported() is True
+            assert session_history_delivery_supported() is False
+            assert _SESSION_TURN_EVENT.get() is None
+        finally:
+            clear_session_vars(inner)
+        assert async_delivery_supported() is False
+        assert session_history_delivery_supported() is True
+        assert _SESSION_TURN_EVENT.get() is event
+    finally:
+        clear_session_vars(outer)
+    assert async_delivery_supported() is True
+    assert session_history_delivery_supported() is False
+    assert _SESSION_TURN_EVENT.get() is None
+
+
+def test_nested_clear_preserves_outer_cron_env_fallback(monkeypatch):
+    """An outer bind that left cron_session on its legacy env fallback keeps it after a nested
+    bind clears; only a top-level clear masks the env value with an explicit empty string."""
+    monkeypatch.setenv("HERMES_CRON_SESSION", "1")
+    outer = set_session_vars(session_key="outer-key")  # cron_session defaults to _UNSET
+    try:
+        assert get_session_env("HERMES_CRON_SESSION") == "1"
+        inner = set_session_vars(session_key="inner-key", cron_session="")
+        try:
+            assert get_session_env("HERMES_CRON_SESSION") == ""
+        finally:
+            clear_session_vars(inner)
+        assert get_session_env("HERMES_CRON_SESSION") == "1"
+    finally:
+        clear_session_vars(outer)
+    assert get_session_env("HERMES_CRON_SESSION") == ""
+
+
+def test_clear_session_vars_twice_is_a_noop():
+    """Clearing the same tokens twice must not raise and must leave the restored outer scope."""
+    outer = set_session_vars(session_key="outer-key", ui_session_id="ui-outer")
+    try:
+        inner = set_session_vars(session_key="inner-key", ui_session_id="ui-inner")
+        clear_session_vars(inner)
+        clear_session_vars(inner)  # spent tokens are skipped, not re-applied
+        assert get_session_env("HERMES_SESSION_KEY") == "outer-key"
+        assert get_session_env("HERMES_UI_SESSION_ID") == "ui-outer"
+    finally:
+        clear_session_vars(outer)
+    assert get_session_env("HERMES_SESSION_KEY") == ""
+    assert get_session_env("HERMES_UI_SESSION_ID") == ""
+
+
+def test_flattened_token_list_restores_every_nested_bind():
+    """A plain list built by extending two SessionContextTokens (the legacy fixture pattern) still
+    carries every bind's var + token, so clearing it once undoes both and leaves the surrounding
+    outer bind (and its bind depth) intact."""
+    from gateway.session_context import _SESSION_BIND_DEPTH
+
+    outer = set_session_vars(session_key="outer-key", cron_session="")
+    try:
+        middle = set_session_vars(session_key="middle-key")
+        inner = set_session_vars(session_key="inner-key")
+        flat: list = []
+        flat.extend(middle)
+        flat.extend(inner)
+        assert get_session_env("HERMES_SESSION_KEY") == "inner-key"
+
+        clear_session_vars(flat)
+
+        assert get_session_env("HERMES_SESSION_KEY") == "outer-key"
+        assert _SESSION_BIND_DEPTH.get() == 1  # only the surrounding outer bind remains
+        # The flattened binds are spent; clearing their own token objects again is a no-op.
+        clear_session_vars(middle)
+        clear_session_vars(inner)
+        assert get_session_env("HERMES_SESSION_KEY") == "outer-key"
+    finally:
+        clear_session_vars(outer)
+    assert get_session_env("HERMES_SESSION_KEY") == ""
+    assert _SESSION_BIND_DEPTH.get() == 0
+
+
+def test_flattened_token_list_collapses_to_top_level_explicit_clear():
+    """With no bind underneath, clearing flattened top-level binds restores each one in turn and the
+    last (outermost) returns every var to its explicit-cleared value and depth to 0."""
+    from gateway.session_context import _SESSION_BIND_DEPTH
+
+    first = set_session_vars(session_key="first-key", cron_session="")
+    second = set_session_vars(session_key="second-key", cron_session="")
+    flat: list = []
+    flat.extend(first)
+    flat.extend(second)
+    assert _SESSION_BIND_DEPTH.get() == 2
+
+    clear_session_vars(flat)
+
+    assert get_session_env("HERMES_SESSION_KEY") == ""
+    assert get_session_env("HERMES_CRON_SESSION") == ""
+    assert _SESSION_BIND_DEPTH.get() == 0
+
+
+def test_clear_session_vars_list_of_bind_objects_unwinds_each():
+    """A list whose entries are the SessionContextTokens objects themselves is unwound LIFO."""
+    from gateway.session_context import _SESSION_BIND_DEPTH
+
+    outer = set_session_vars(session_key="outer-key", cron_session="")
+    try:
+        middle = set_session_vars(session_key="middle-key")
+        inner = set_session_vars(session_key="inner-key")
+        clear_session_vars([middle, inner])
+        assert get_session_env("HERMES_SESSION_KEY") == "outer-key"
+        assert _SESSION_BIND_DEPTH.get() == 1
+    finally:
+        clear_session_vars(outer)
+    assert get_session_env("HERMES_SESSION_KEY") == ""
