@@ -802,6 +802,81 @@ A goal-mode worker's **Worker log** (dashboard drawer, `hermes kanban log <id>`)
 `--goal` runs the continuation loop *inside that one card's worker session*. It shares the engine with the [`/goal` slash command](./goals), not the state: setting a `/goal` in a chat session never creates, claims, or moves a kanban card, and a goal-mode card's loop is invisible to any chat session's `/goal status`. If you want this conversation to keep iterating, use [`/goal`](./goals); if you want work on the board, create a card.
 :::
 
+### Persistent evidence objectives (opt-in, version 1)
+
+Use `--objective` only for new, repeat-safe internal work with a known acceptance test.
+Omit it for ordinary goals, atomic work, reviews, single attempts and external actions.
+This does not start a chat goal, authorize any spend or install a scheduler. Upgrade all
+board writers and workers before use. Older binaries do not enforce the new gate.
+
+```bash
+hermes kanban create "Restore the fixture byte for byte" --assignee default \
+  --goal --goal-max-turns 6 --max-runtime 30m --objective '{
+    "criteria":{"restore":{"check":"matches the reference bytes",
+      "sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"}},
+    "constraints":"Local fixtures only", "stop_rules":"Stop if access is needed",
+    "endpoint":"positive", "max_stalls":4}'
+```
+
+`kanban_create` takes the same object as `objective` alongside `goal_mode=true`,
+`goal_max_turns` (1 to 100) and `max_runtime_seconds` (1 to 604800). `max_stalls`
+is 1 to 10. The title and body are the outcome (6000 characters combined). Use
+1 to 8 short lowercase criterion IDs, checks up to 240 characters and constraints and
+stop rules up to 512 characters each. No triage or idempotency aliases. Reconcile an
+uncertain creation before any further action. Never put credentials in task data.
+
+For pinned bytes, use `kanban_attach` on the current run and supply the returned
+attachment ID to `kanban_complete`, for example:
+
+```json
+{"summary":"Verified the restored fixture","metadata":{"objective":{"endpoint":"positive","evidence":{"restore":17}}}}
+```
+
+This proves byte equality, not authorship. For CI, pin an exact PR with
+`completion_contract` (`--completion-contract`) and use `"ci":"required check name"`
+instead of `sha256` on at least one criterion. Omit those IDs from `evidence`.
+Hermes reads the check itself and requires literal success on the same head after the
+judge. If the head moves during judgment, a fresh submission can replace that
+stale decision once per objective. This never launches a retry automatically.
+A negative endpoint must be declared as `negative` at creation and backed by
+its own proof. The current worker must satisfy **all** checks and obtain a strict
+whole-outcome verdict. Neither a report, manual force, review handoff, missing judge
+nor a legacy completion command substitutes for that verdict.
+
+For another step, return only a JSON object with `failed_approach`, `hypothesis` and
+`next_check` (each at most 240 characters), optionally `evidence` as above. Only new
+verified criteria count as progress. The second stall, if budget remains, uses one
+independent challenge via the configured goal judge. Later stalls require both a
+new hypothesis and a different cheap read-only test. No delegation or model change.
+Stop instead with `{"wait":"approval"}` or one of `privacy`, `spend`, `ambiguous_write`,
+`kill`, `dependency`, `needs_input`. Never repeat an uncertain write.
+
+`kanban_show` returns `objective` even when event history is paged. Operator controls:
+
+```bash
+hermes kanban objective TASK_ID status
+hermes kanban objective TASK_ID pause
+hermes kanban objective TASK_ID resume --event-id CHECKPOINT_ID
+hermes kanban objective TASK_ID clear
+```
+
+Pause and clear fence completion immediately and stop an active worker at the next
+checkpoint, not mid-tool. Clear is permanent, not success. Resume only after the
+underlying stop has been reconciled and the worker has parked. It requires the current
+`event_id` and remaining allowance. Ambiguous writes, privacy, spend, kill, stale
+identity and exhausted limits cannot be resumed this way. Ordinary unblock cannot
+release an objective. An interrupted run is held at the next claim, not replayed.
+
+For recovery readers, `hermes_cli.objectives.status(conn, task_id)` returns `None` for
+ordinary cards. Native `objective_created` freezes the contract. `objective_state`
+snapshots carry `version`, `task_id`, `run_id`, `turn`, `stalls`, `deadline` (epoch
+seconds from a creation-time budget), `wait`, verified receipts with source runs,
+assertion and strategy fields. Status adds the contract, checkpoint `event_id` and
+remaining turns, seconds and stalls. Queue and pause time count. Claims and subsequent
+turns charge before work. The latest snapshot is not a release grant: match the board,
+current owner, run, stop event, budget and authoritative producer receipt. Only
+`dependency` suggests a producer wait. Historical receipts are context, not fresh proof.
+
 ### How the orchestrator behaves
 
 A **well-behaved orchestrator does not do the work itself.** It decomposes the user's goal into tasks, links them, assigns each to one of the profiles you've set up, and steps back. The orchestrator guidance — anti-temptation rules, a Step-0 profile-discovery prompt (the dispatcher silently fails on unknown assignee names, so the orchestrator must ground every card in profiles that actually exist on your machine), and a decomposition playbook keyed on `kanban_create` / `kanban_link` / `kanban_comment` — is injected into the worker's system prompt automatically; there is nothing to install.

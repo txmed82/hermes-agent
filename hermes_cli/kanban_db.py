@@ -634,6 +634,7 @@ class Task:
     # done / budget exhausted (-> kanban_block); ``goal_max_turns`` None -> goals default.
     goal_mode: bool = False
     goal_max_turns: Optional[int] = None
+    objective_version: Optional[int] = None
     session_id: Optional[str] = None         # originating HERMES_SESSION_ID; NULL from CLI/dashboard
     # VALID_BLOCK_KINDS or None (legacy); kept across unblock so a same-kind re-block reads as a loop.
     block_kind: Optional[str] = None
@@ -670,7 +671,7 @@ _TASK_EPOCH_COLUMNS = ("created_at", "started_at", "completed_at", "claim_expire
 _TASK_OPTIONAL_COLUMNS = (
     "branch_name", "project_id", "tenant", "result", "idempotency_key", "worker_pid",
     "max_runtime_seconds", "current_run_id", "workflow_template_id",
-    "current_step_key", "max_retries", "session_id", "completion_contract",
+    "current_step_key", "max_retries", "session_id", "completion_contract", "objective_version",
 )
 # Text columns where "" is stored/read as "not set".
 _TASK_EMPTY_IS_NULL_COLUMNS = (
@@ -856,6 +857,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     -- Goal-loop turn budget for ``goal_mode`` workers. NULL = use the
     -- goals-engine default.
     goal_max_turns       INTEGER,
+    objective_version    INTEGER,
     -- Originating chat/agent session id when the task was created from
     -- inside an agent loop that propagated ``HERMES_SESSION_ID``. NULL
     -- for tasks created from the CLI, dashboard, or any path that doesn't
@@ -1126,7 +1128,7 @@ def create_task(
     session_id: Optional[str] = None, board: Optional[str] = None, project_id: Optional[str] = None,
     project_source_task_id: Optional[str] = None,
     creator_task_id: Optional[str] = None,
-    completion_contract: Optional[str] = None,
+    completion_contract: Optional[str] = None, objective: Optional[dict] = None,
 ) -> str:
     """Create a task (optionally under ``parents``); returns its id.
 
@@ -1146,7 +1148,13 @@ def create_task(
     from hermes_cli.kanban_db_graph import initial_task_state, inherit_creator_origin
     from hermes_cli.kanban_pr_acceptance import validate_contract
 
+    from hermes_cli import objectives
     completion_contract = validate_contract(completion_contract)
+    if objective is not None:
+        if idempotency_key:
+            raise ValueError("objective: do not alias an existing task via idempotency_key")
+        objectives.validate(objective, goal_mode, goal_max_turns, max_runtime_seconds,
+                            _canonical_assignee(assignee), triage, completion_contract)
     model_override, provider_override = _validate_model_override(model_override, provider_override)
     reasoning_effort = normalize_reasoning_effort(reasoning_effort)
     assignee = _canonical_assignee(assignee)
@@ -1279,6 +1287,8 @@ def create_task(
                             "dependency_wait",
                             {"reason": "parent_not_done", "parent": gating[0]},
                         )
+                if objective is not None:
+                    objectives.create(conn, task_id, objective, now)
                 # ACK-edge: the originating channel hears a child BLOCK, not just the fan-in.
                 inherit_creator_origin(conn, task_id, creator_task_id, created_at=now)
                 _inherit_notify_subs(conn, task_id, parents, created_at=now)
@@ -2086,6 +2096,9 @@ def _claim_and_open_run(
 ) -> Optional[int]:
     """CAS ``source_status -> running`` (and still ``expect_assignee``'s, when given), open a
     run row, emit ``claimed``; None when the CAS lost. Caller holds the txn."""
+    from hermes_cli import objectives
+    if not objectives.before_claim(conn, task_id, source_status):
+        return None
     cur = conn.execute(
         f"""
         UPDATE tasks
@@ -2124,6 +2137,7 @@ def _claim_and_open_run(
         conn, task_id, "claimed",
         {"lock": lock, "expires": expires, "run_id": run_id, **(event_extra or {})}, run_id=run_id,
     )
+    objectives.claimed(conn, task_id, run_id)
     return run_id
 
 
@@ -2632,6 +2646,12 @@ def complete_task(
     if not _parents_satisfied(conn, task_id):
         return False
     from hermes_cli.kanban_pr_acceptance_store import prepare_acceptance, record_acceptance
+    from hermes_cli import objectives
+    task = get_task(conn, task_id)
+    objective = task and task.objective_version is not None
+    state = objectives.live(conn, task_id, expected_run_id) if objective else None
+    if objective and not state:
+        return False
     verified_cards = _gate_created_cards(conn, task_id, created_cards, summary or result)
     _gate_empty_completion(conn, task_id, result=result, summary=summary)
     metadata = _merge_completion_prose_artifacts(
@@ -2641,12 +2661,26 @@ def complete_task(
     acceptance = prepare_acceptance(conn, task_id, expected_run_id, metadata)
     if acceptance is False:
         return False
+    reserved = objectives.prepare(conn, state, metadata, handoff_summary, acceptance) if state else None
+    if objective and not reserved:
+        return False
+    if reserved and acceptance:
+        # The PR can move while the judge is reading. Never perform I/O under the board lock.
+        if not objectives.live(conn, task_id, expected_run_id):
+            return False
+        refreshed = prepare_acceptance(conn, task_id, expected_run_id, metadata)
+        if not refreshed or not refreshed[1]["ok"] or refreshed[1]["head_sha"] != acceptance[1]["head_sha"]:
+            return False
+        acceptance = refreshed
     with write_txn(conn):
         # Hard invariant even for human review approval: a parent may have
         # reopened while this task waited.
         if not _parents_satisfied(conn, task_id):
             return False
         if acceptance is not None and not record_acceptance(conn, task_id, acceptance):
+            return False
+        if objective and not objectives.accept(conn, task_id, expected_run_id, reserved, metadata,
+                                                acceptance, handoff_summary):
             return False
         trow = conn.execute(
             "SELECT status, claim_lock, worker_pid, worker_started_at FROM tasks WHERE id = ?",
@@ -2677,6 +2711,8 @@ def complete_task(
             params = (*params, int(expected_run_id))
         if conn.execute(sql, params).rowcount != 1:
             return False
+        if reserved:
+            objectives.completed(conn, reserved)
         if isinstance(metadata, dict):
             _stage_completion_artifacts(conn, task_id, metadata, now)
         run_id = _end_run(
@@ -3175,6 +3211,8 @@ def block_task(
         run_id = _end_or_synthesize_run(
             conn, task_id, outcome="blocked", status="blocked", summary=reason, synthesize=bool(reason),
         )
+        from hermes_cli import objectives
+        objectives.stopped(conn, task_id, "dependency" if requested_kind == "dependency" else "needs_input")
         _append_event(conn, task_id, event_kind, payload, run_id=run_id)
         blocked_task = get_task(conn, task_id)
     _fire_task_hook("kanban_task_blocked", blocked_task, task_id, run_id, reason=reason)
@@ -3359,6 +3397,9 @@ def request_review(
     def _ret(ok: bool, reason: Optional[str] = None):
         return (ok, reason) if with_reason else ok
 
+    task = get_task(conn, task_id)
+    if task and task.objective_version is not None:
+        return _ret(False, "objective requires an evidence-checked completion, not review")
     summary = redact_review_value(summary)
     metadata = redact_review_value(metadata)
     # Declared (metadata["artifacts"]) and prose-referenced files
@@ -3616,7 +3657,7 @@ def _landing_status_after_parents(conn: sqlite3.Connection, task_id: str) -> str
     return "ready" if _parents_satisfied(conn, task_id) else "todo"
 
 
-def unblock_task(conn: sqlite3.Connection, task_id: str) -> bool:
+def unblock_task(conn: sqlite3.Connection, task_id: str, *, objective_event: Optional[int] = None) -> bool:
     """``blocked``/``scheduled`` -> its resumable phase (parent re-gated; ``review``
     when that is where it left off), closing any leaked run first.
 
@@ -3627,6 +3668,11 @@ def unblock_task(conn: sqlite3.Connection, task_id: str) -> bool:
     now = int(time.time())
     with write_txn(conn):
         status = _task_status(conn, task_id)
+        task = get_task(conn, task_id)
+        from hermes_cli import objectives
+        objective = task and task.objective_version is not None
+        if objective and not objectives.may_resume(conn, task_id, objective_event):
+            return False
         escalated = status == "triage" and _triage_escalation_event(conn, task_id) is not None
         unblockable = ("blocked", "scheduled", "triage") if escalated else ("blocked", "scheduled")
         resume_status = (
@@ -3658,6 +3704,8 @@ def unblock_task(conn: sqlite3.Connection, task_id: str) -> bool:
         )
         if cur.rowcount != 1:
             return False
+        if objective:
+            objectives._save(conn, objectives.status(conn, task_id), wait=None, run_id=None)
         _append_event(
             conn, task_id, "unblocked",
             (

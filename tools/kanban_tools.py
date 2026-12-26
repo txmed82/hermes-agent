@@ -501,7 +501,7 @@ def _goal_gate(tool_name: str, task, tid: str, evidence: str) -> None:
     review before acceptance criteria are met. ``blocked`` gets its own
     guidance; any other non-``done`` verdict gets the ``continue`` guidance.
     A broken judge fails open (logged) so it cannot permanently wedge work."""
-    if not task or not task.goal_mode or not _goal_judge_available():
+    if not task or not task.goal_mode or getattr(task, "objective_version", None) is not None or not _goal_judge_available():
         return
     try:
         # Headless gate runs outside any agent turn: bind the per-task relay-affinity scope
@@ -776,6 +776,11 @@ def _steering(conn, task, body_limit: int) -> dict[str, Any]:
         "comment_author_count": len(authors)}
 
 
+def _objective_status(conn, task):
+    from hermes_cli import objectives
+    return {"objective": objectives.status(conn, task.id)} if task.objective_version is not None else {}
+
+
 @_kanban_handler("kanban_show")
 def _handle_show(args: dict, **kw) -> str:
     """Task state: row, dependencies, active owner, newest non-assignee comment, and bounded,
@@ -807,6 +812,7 @@ def _handle_show(args: dict, **kw) -> str:
             ("runs", [_fields(r, _RUN_FIELDS) for r in pages["runs"].items]))}
         return json.dumps({
             "task": _fields(task, _TASK_FIELDS),
+            **_objective_status(conn, task),
             "active_owner": _active_owner(kb, conn, task),
             "parents": kb.parent_ids(conn, tid),
             # Non-terminal parents; on a running card this means the dependency
@@ -1281,7 +1287,7 @@ def _handle_create(args: dict, **kw) -> str:
             max_runtime_seconds=_opt_int(args.get("max_runtime_seconds")), skills=skills,
             model_override=model_override, provider_override=provider_override,
             goal_mode=goal_mode, goal_max_turns=_opt_int(args.get("goal_max_turns")),
-            completion_contract=args.get("completion_contract"),
+            completion_contract=args.get("completion_contract"), objective=args.get("objective"),
             initial_status=str(args.get("initial_status") or "running"),
             created_by=_persisted_identity(), session_id=session_id)
         landed = _fields(kb.get_task(conn, new_tid), _CREATED_FIELDS)

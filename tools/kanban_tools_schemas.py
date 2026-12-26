@@ -537,6 +537,11 @@ KANBAN_CREATE_SCHEMA = _schema(
             "Declare at creation: local-only, OWNER/REPO for PR publication, or an exact GitHub PR URL. "
             "PR tasks cannot complete until repository-required exact-head CI passes. On publication pass metadata.published_pr."
         )), "default": "local-only"},
+        "objective": _prop("object", (
+            "Opt in only for repeat-safe internal goals with explicit turn and runtime caps. "
+            "Supply criteria {id:{check,sha256 or ci}}, constraints, stop_rules, endpoint "
+            "(positive or negative), max_stalls. Omit for ordinary tasks."
+        )),
         "goal_max_turns": _prop("integer", (
                 "Turn budget for goal_mode workers. Caps how many "
                 "continuation turns the worker may take before the task "
