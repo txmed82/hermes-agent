@@ -433,6 +433,9 @@ kanban:
 #   - Gateway/messaging/cron: Uses terminal.cwd here; legacy .env cwd values are deprecated
 cron:
   catch_up_missed: true  # False skips past-grace recurring misses after planned downtime.
+  # Only unpinned jobs inherit the global chain when this setting is absent.
+  # A list of backup routes applies to every job, including pinned jobs.
+  # fallback_providers: []  # Disable fallback for all scheduled jobs.
 
 terminal:
   backend: "local"
