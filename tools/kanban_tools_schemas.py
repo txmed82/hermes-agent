@@ -542,7 +542,11 @@ KANBAN_CREATE_SCHEMA = _schema(
             "Supply criteria {id:{check,sha256 or ci}}, constraints, stop_rules, endpoint "
             "(positive or negative), max_stalls. Optional operator-only return_on for local work: "
             "{kind:interrupted_read_only} or {kind:verified_producer,board,task,run,attempt_sha256,endpoint} "
-            "from another board’s same-owner objective. Omit for ordinary tasks."
+            "from another board’s same-owner objective. Omit for ordinary tasks. "
+            "With kanban.objective_lanes enabled an unpinned owner may select lane draft or verification "
+            "(board-only pinned bytes), build (repo contract, base and CI), or decision (evaluated endpoint, "
+            "result with check, input_sha256, evaluator_sha256 and independent compressed P-256 public_key). "
+            "Never include research data, secrets or single-use actions."
         )),
         "goal_max_turns": _prop("integer", (
                 "Turn budget for goal_mode workers. Caps how many "

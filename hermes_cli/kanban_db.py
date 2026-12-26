@@ -1124,7 +1124,7 @@ def create_task(
     max_runtime_seconds: Optional[int] = None, skills: Optional[Iterable[str]] = None,
     max_retries: Optional[int] = None, model_override: Optional[str] = None,
     provider_override: Optional[str] = None, reasoning_effort: Optional[str] = None,
-    goal_mode: bool = False, goal_max_turns: Optional[int] = None, initial_status: str = "running",
+    goal_mode: Optional[bool] = None, goal_max_turns: Optional[int] = None, initial_status: str = "running",
     session_id: Optional[str] = None, board: Optional[str] = None, project_id: Optional[str] = None,
     project_source_task_id: Optional[str] = None,
     creator_task_id: Optional[str] = None,
@@ -1153,6 +1153,11 @@ def create_task(
     if objective is not None:
         if idempotency_key:
             raise ValueError("objective: do not alias an existing task via idempotency_key")
+        if isinstance(objective, dict) and "lane" in objective:
+            from hermes_cli.objective_lanes import route
+            objective = route(objective, _canonical_assignee(assignee), created_by, creator_task_id,
+                              goal_mode, completion_contract)
+            goal_mode = True
         objectives.validate(objective, goal_mode, goal_max_turns, max_runtime_seconds,
                             _canonical_assignee(assignee), triage, completion_contract)
         if "return_on" in objective and (created_by != _canonical_assignee(assignee) or creator_task_id):
@@ -1653,6 +1658,9 @@ def add_comment(conn: sqlite3.Connection, task_id: str, author: str, body: str) 
             "INSERT INTO task_comments (task_id, author, body, created_at) "
             "VALUES (?, ?, ?, ?)", (task_id, author.strip(), body.strip(), now),
         )
+        if body.strip().startswith("decision-v1:"):
+            from hermes_cli.objective_lanes import ingest
+            ingest(conn, task_id, cur.lastrowid, body.strip())
         _append_event(conn, task_id, "commented", {"author": author, "len": len(body)})
         return int(cur.lastrowid or 0)
 
@@ -2656,9 +2664,14 @@ def complete_task(
         return False
     verified_cards = _gate_created_cards(conn, task_id, created_cards, summary or result)
     _gate_empty_completion(conn, task_id, result=result, summary=summary)
-    metadata = _merge_completion_prose_artifacts(
-        conn, task_id, metadata, summary=summary, result=result,
-    )
+    if state and state["contract"].get("lane") in ("decision", "draft", "verification"):
+        # Board-only owners never stage files, including paths inferred from prose.
+        if not isinstance(metadata, dict) or set(metadata) - {"objective", "worker_session_id"}:
+            return False
+    else:
+        metadata = _merge_completion_prose_artifacts(
+            conn, task_id, metadata, summary=summary, result=result,
+        )
     handoff_summary = summary if summary is not None else result
     acceptance = prepare_acceptance(conn, task_id, expected_run_id, metadata)
     if acceptance is False:

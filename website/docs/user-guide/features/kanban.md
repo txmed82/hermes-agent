@@ -838,7 +838,7 @@ instead of `sha256` on at least one criterion. Omit those IDs from `evidence`.
 Hermes reads the check itself and requires literal success on the same head after the
 judge. If the head moves during judgment, a fresh submission can replace that
 stale decision once per objective. This never launches a retry automatically.
-A negative endpoint must be declared as `negative` at creation and backed by
+Outside the decision lane, a negative endpoint must be declared as `negative` at creation and backed by
 its own proof. The current worker must satisfy **all** checks and obtain a strict
 whole-outcome verdict. Neither a report, manual force, review handoff, missing judge
 nor a legacy completion command substitutes for that verdict.
@@ -849,7 +849,45 @@ verified criteria count as progress. The second stall, if budget remains, uses o
 independent challenge via the configured goal judge. Later stalls require both a
 new hypothesis and a different cheap read-only test. No delegation or model change.
 Stop instead with `{"wait":"approval"}` or one of `privacy`, `spend`, `ambiguous_write`,
-`kill`, `dependency`, `needs_input`. Never repeat an uncertain write.
+`kill`, `dependency`, `technical_hold`, `needs_input`. Never repeat an uncertain write.
+
+#### Profile-selected objective lanes
+
+After upgrading all writers, set `kanban.objective_lanes` to `true` **in the owning profile only**.
+The default is `false`. On a new self-assigned objective only, the unpinned owner can add
+`lane` to the JSON above. This implies goal mode if omitted. A tool call explicitly setting
+`goal_mode=false` is refused. Time, turn and stall limits remain mandatory. Setting the option
+back to `false` stops new intake; it does not edit or release existing tasks. No routing by
+keywords, board, schedule or inferred permission. Never use this for an experiment launch,
+external action, approval, or a task whose work cannot safely continue.
+
+* `draft` and `verification`: local-only, exact reference bytes. Selects the interrupted-read
+  policy below. Use a managed worker and allow at least four turns and four stalls for recovery.
+  Check a private draft, not a send. Only non-sensitive material suitable for the board belongs here.
+* `build`: positive, `OWNER/REPO` completion contract, `base` (target branch), at least one named
+  `ci` criterion. Use the same repository and the exact branch `objective/ATTEMPT_SHA256` shown
+  in the claim. Follow the normal review and merge process. The first verified same-repository
+  `metadata.published_pr` binds once. Hermes checks the merged change, base, head repository,
+  claim-specific branch and named exact-head checks before and after judgment. A different
+  run cannot adopt that PR; use the fixed-PR contract for subsequent independent verification.
+* `decision`: board-only reconciliation of an independently evaluated result. Use local-only,
+  `"endpoint":"evaluated"` (either positive or negative) and exactly one `criteria.result` with
+  `check`, `input_sha256`, `evaluator_sha256` and `public_key` (compressed P-256 point in lowercase
+  hex). Pin the approved input manifest, independent evaluator and decision rules before the
+  answer is known. The trusted operator supplies the verifier identity, not the executing worker.
+  No trusted signer outside the worker's reach means no decision lane. This is not an evaluator
+  runner or a grant to access inputs. Keep all inputs, reports and private keys off the board.
+
+The evaluator verifies the claimed contract and attempt, then posts only a detached receipt as
+one comment: `decision-v1:ATTEMPT_SHA256:ENDPOINT:OUTPUT_SHA256:SIGNATURE`. Sign the ASCII prefix
+through the output digest (no trailing colon or newline), ECDSA with SHA-256, DER signature in
+lowercase hex. Digests are 64 lowercase hex characters. The attempt digest commits to the claim,
+board identity and frozen contract, including both digests and the signer. Use `positive`, `negative`
+or `technical_hold`. Only a verified result can be submitted with its actual endpoint and
+`evidence: {}`. The native comment handler indexes authenticated results only. The host
+rechecks the signed original, ignores duplicates and holds conflicting results. A technical hold is not a negative or a retry. Only an exact,
+verified terminal endpoint can release a pinned downstream return. No automatic rerun of a decision.
+
 
 `kanban_show` returns `objective` even when event history is paged. Operator controls:
 
