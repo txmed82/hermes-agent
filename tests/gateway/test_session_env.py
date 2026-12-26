@@ -491,3 +491,67 @@ def test_clear_session_vars_twice_is_a_noop():
         clear_session_vars(outer)
     assert get_session_env("HERMES_SESSION_KEY") == ""
     assert get_session_env("HERMES_UI_SESSION_ID") == ""
+
+
+def test_flattened_token_list_restores_every_nested_bind():
+    """A plain list built by extending two SessionContextTokens (the legacy fixture pattern) still
+    carries every bind's var + token, so clearing it once undoes both and leaves the surrounding
+    outer bind (and its bind depth) intact."""
+    from gateway.session_context import _SESSION_BIND_DEPTH
+
+    outer = set_session_vars(session_key="outer-key", cron_session="")
+    try:
+        middle = set_session_vars(session_key="middle-key")
+        inner = set_session_vars(session_key="inner-key")
+        flat: list = []
+        flat.extend(middle)
+        flat.extend(inner)
+        assert get_session_env("HERMES_SESSION_KEY") == "inner-key"
+
+        clear_session_vars(flat)
+
+        assert get_session_env("HERMES_SESSION_KEY") == "outer-key"
+        assert _SESSION_BIND_DEPTH.get() == 1  # only the surrounding outer bind remains
+        # The flattened binds are spent; clearing their own token objects again is a no-op.
+        clear_session_vars(middle)
+        clear_session_vars(inner)
+        assert get_session_env("HERMES_SESSION_KEY") == "outer-key"
+    finally:
+        clear_session_vars(outer)
+    assert get_session_env("HERMES_SESSION_KEY") == ""
+    assert _SESSION_BIND_DEPTH.get() == 0
+
+
+def test_flattened_token_list_collapses_to_top_level_explicit_clear():
+    """With no bind underneath, clearing flattened top-level binds restores each one in turn and the
+    last (outermost) returns every var to its explicit-cleared value and depth to 0."""
+    from gateway.session_context import _SESSION_BIND_DEPTH
+
+    first = set_session_vars(session_key="first-key", cron_session="")
+    second = set_session_vars(session_key="second-key", cron_session="")
+    flat: list = []
+    flat.extend(first)
+    flat.extend(second)
+    assert _SESSION_BIND_DEPTH.get() == 2
+
+    clear_session_vars(flat)
+
+    assert get_session_env("HERMES_SESSION_KEY") == ""
+    assert get_session_env("HERMES_CRON_SESSION") == ""
+    assert _SESSION_BIND_DEPTH.get() == 0
+
+
+def test_clear_session_vars_list_of_bind_objects_unwinds_each():
+    """A list whose entries are the SessionContextTokens objects themselves is unwound LIFO."""
+    from gateway.session_context import _SESSION_BIND_DEPTH
+
+    outer = set_session_vars(session_key="outer-key", cron_session="")
+    try:
+        middle = set_session_vars(session_key="middle-key")
+        inner = set_session_vars(session_key="inner-key")
+        clear_session_vars([middle, inner])
+        assert get_session_env("HERMES_SESSION_KEY") == "outer-key"
+        assert _SESSION_BIND_DEPTH.get() == 1
+    finally:
+        clear_session_vars(outer)
+    assert get_session_env("HERMES_SESSION_KEY") == ""

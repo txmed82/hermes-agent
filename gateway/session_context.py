@@ -162,21 +162,74 @@ def source_route_metadata(source: Any, metadata: dict | None) -> dict | None:
     return {**(metadata or {}), **anchors} if anchors else metadata
 
 
-class SessionContextTokens(list):
-    """Reset tokens returned by ``set_session_vars``.
+class _ResetStep:
+    """One reversible step stored in :class:`SessionContextTokens`."""
 
-    A plain list of the reset tokens (for callers that store, extend or pass them through), plus
-    the ``(ContextVar, token)`` pairs they came from.  ``clear_session_vars`` uses the pairs to
-    restore the values bound *before* this bind, so a set/clear pair nested inside an outer bound
-    context gives the outer context its identity back instead of wiping every var to ``""``.
+    __slots__ = ("spent",)
+
+    def __init__(self) -> None:
+        self.spent = False
+
+    def reset(self) -> None:  # pragma: no cover - abstract
+        raise NotImplementedError
+
+
+class _SessionVarStep(_ResetStep):
+    """Reset one session ContextVar with its token, falling back explicitly when that is impossible."""
+
+    __slots__ = ("convert_unset", "fallback", "token", "var")
+
+    def __init__(self, var: Any, token: Any, *, convert_unset: bool, fallback: Any):
+        super().__init__()
+        self.var = var
+        self.token = token
+        self.convert_unset = convert_unset
+        self.fallback = fallback
+
+    def reset(self) -> None:
+        if self.spent:
+            return
+        self.spent = True
+        try:
+            self.var.reset(self.token)
+        except ValueError:
+            # Token created in another context: restoring its prior value is impossible here, so
+            # apply the explicit-cleared value for this var.
+            self.var.set(self.fallback)
+            return
+        except RuntimeError:
+            return  # already spent: leave the restored context alone
+        if self.convert_unset and self.var.get() is _UNSET:
+            self.var.set("")
+
+
+class _CallbackStep(_ResetStep):
+    """Reset one non-ContextVar session resource (logical cwd, bind depth)."""
+
+    __slots__ = ("callback",)
+
+    def __init__(self, callback: Any):
+        super().__init__()
+        self.callback = callback
+
+    def reset(self) -> None:
+        if self.spent:
+            return
+        self.spent = True
+        self.callback()
+
+
+class SessionContextTokens(list):
+    """Reset steps returned by ``set_session_vars``.
+
+    A list-compatible value (callers store, extend, slice or pass it through).  Each element is a
+    :class:`_ResetStep` that carries its own ContextVar/token pair or restore callback, so list
+    operations that copy elements keep every step together and ``clear_session_vars`` can undo the
+    binds in reverse order, restoring the outer context instead of wiping every var to ``""``.
     """
 
-    def __init__(self, pairs: list, cwd_token: Any = None, depth_token: Any = None, *, nested: bool = False):
-        super().__init__(token for _var, token in pairs)
-        self.pairs = tuple(pairs)
-        self.cwd_token = cwd_token
-        self.depth_token = depth_token
-        self.nested = nested
+    def __init__(self, steps: list):
+        super().__init__(steps)
         self.spent = False
 
 
@@ -200,6 +253,13 @@ def _restore_session_cwd(token: Any) -> None:
         pass  # already spent: this context already has its restored cwd
     except Exception:
         _runtime_cwd("clear_session_cwd")
+
+
+def _reset_bind_depth(token: Any) -> None:
+    try:
+        _SESSION_BIND_DEPTH.reset(token)
+    except (ValueError, RuntimeError):
+        pass
 
 
 def set_session_vars(
@@ -228,15 +288,22 @@ def set_session_vars(
         user_name, scope_id, session_key, session_id, ui_session_id, message_id, profile,
         cron_session, parent_chat_id, user_id if actor_id is None else actor_id, user_name if actor_name is None else actor_name,
     )
-    pairs = [(var, var.set(value)) for var, value in zip(_SESSION_VARS, values)]
-    pairs.append((_SESSION_ASYNC_DELIVERY, _SESSION_ASYNC_DELIVERY.set(bool(async_delivery))))
-    pairs.append((_SESSION_HISTORY_DELIVERY, _SESSION_HISTORY_DELIVERY.set(
-        _UNSET if session_history_delivery is None else session_history_delivery)))
-    pairs.append((_SESSION_TURN_EVENT, _SESSION_TURN_EVENT.set(turn_event)))
+    entries: list[tuple[Any, Any, Any]] = [
+        (var, var.set(value), "") for var, value in zip(_SESSION_VARS, values)]
+    entries.append((_SESSION_ASYNC_DELIVERY, _SESSION_ASYNC_DELIVERY.set(bool(async_delivery)), _UNSET))
+    entries.append((_SESSION_HISTORY_DELIVERY, _SESSION_HISTORY_DELIVERY.set(
+        _UNSET if session_history_delivery is None else session_history_delivery), _UNSET))
+    entries.append((_SESSION_TURN_EVENT, _SESSION_TURN_EVENT.set(turn_event), None))
     cwd_token = _bind_session_cwd(cwd)
     outer_depth = _SESSION_BIND_DEPTH.get()
+    nested = outer_depth > 0
     depth_token = _SESSION_BIND_DEPTH.set(outer_depth + 1)
-    return SessionContextTokens(pairs, cwd_token, depth_token, nested=outer_depth > 0)
+    steps: list[_ResetStep] = [_CallbackStep(lambda token=depth_token: _reset_bind_depth(token))]
+    steps.extend(
+        _SessionVarStep(var, token, convert_unset=not nested and var in _SESSION_VARS_SET, fallback=fallback)
+        for var, token, fallback in entries)
+    steps.append(_CallbackStep(lambda token=cwd_token: _restore_session_cwd(token)))
+    return SessionContextTokens(steps)
 
 
 _SESSION_VARS_SET = frozenset(_SESSION_VARS)
@@ -254,43 +321,33 @@ def _explicit_clear() -> None:
 def clear_session_vars(tokens: SessionContextTokens | list | None) -> None:
     """Undo a ``set_session_vars`` bind.
 
-    With the :class:`SessionContextTokens` it returned, each var is reset to the value bound before
-    that call (so a nested bind inside an outer bound turn restores the outer identity, including
-    the outer bind's ``_UNSET`` cron fallback).  Where nothing was bound before (``_UNSET``) at the
-    top level, or when only a bare list of tokens is supplied (an old-style caller, e.g. a fixture
-    that extended multiple binds), every var ends explicitly cleared: ``""`` for the string session
-    vars so ``get_session_env`` returns empty instead of stale ``os.environ`` values, ``_UNSET`` for
-    async-delivery (a cleared context is default-supported, not opted-out) and for wake capability
-    (a cleared context has declared nothing, and an undeclared capability FAILS CLOSED, #98619), and
-    ``None`` for the turn event.  Clearing the same tokens twice is a no-op."""
-    if not isinstance(tokens, SessionContextTokens):
-        _explicit_clear()
-        _runtime_cwd("clear_session_cwd")
-        _SESSION_BIND_DEPTH.set(0)  # a bare-token clear wipes every active bind
-        return
-    if tokens.spent:
-        return
-    nested = tokens.nested
-    try:
-        for var, token in reversed(tokens.pairs):
-            try:
-                var.reset(token)
-            except ValueError:
-                # Token created in another context: restore is impossible here, clear explicitly.
-                var.set("" if var in _SESSION_VARS_SET else (None if var is _SESSION_TURN_EVENT else _UNSET))
-                continue
-            except RuntimeError:
-                continue  # already spent: leave the restored context alone
-            if not nested and var in _SESSION_VARS_SET and var.get() is _UNSET:
-                var.set("")
-        _restore_session_cwd(tokens.cwd_token)
-        if tokens.depth_token is not None:
-            try:
-                _SESSION_BIND_DEPTH.reset(tokens.depth_token)
-            except (ValueError, RuntimeError):
-                pass
-    finally:
+    With the :class:`SessionContextTokens` it returned — or any list carrying its reset steps, such
+    as one built by ``extend``/slicing/concatenation — each step is reset in reverse bind order, so
+    a nested bind inside an outer bound turn restores the outer identity (including the outer
+    bind's ``_UNSET`` cron fallback).  Where nothing was bound before (``_UNSET``) at the top level,
+    every string session var ends explicitly ``""`` so ``get_session_env`` returns empty instead of
+    stale ``os.environ`` values, async-delivery and wake capability return to ``_UNSET`` (default
+    supported / fail closed, #98619), and the turn event returns to ``None``.  A bare list of raw
+    ContextVar tokens (or ``None``) keeps the legacy explicit-clear behavior.  Clearing the same
+    steps twice is a no-op."""
+    if isinstance(tokens, SessionContextTokens):
+        if tokens.spent:
+            return
         tokens.spent = True
+        for step in reversed(tokens):
+            step.reset()
+        return
+    if isinstance(tokens, list) and tokens:
+        if all(isinstance(step, _ResetStep) for step in tokens):
+            for step in reversed(tokens):
+                step.reset()
+            return
+        if all(isinstance(bind, SessionContextTokens) for bind in tokens):
+            for bind in reversed(tokens):
+                clear_session_vars(bind)
+            return
+    _explicit_clear()
+    _runtime_cwd("clear_session_cwd")
 
 
 def reset_session_vars() -> None:
