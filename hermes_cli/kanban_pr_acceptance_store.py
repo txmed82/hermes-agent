@@ -21,37 +21,28 @@ def prepare_acceptance(conn, task_id, expected_run_id, metadata):
         return False
     published_pr = metadata.get("published_pr") if isinstance(metadata, dict) else None
     match = _PR.fullmatch(published_pr) if isinstance(published_pr, str) else None
-    assignee, version = conn.execute("SELECT assignee,objective_version FROM tasks WHERE id=?", (task_id,)).fetchone()
-    receipt = None
+    # For builds, stage both observations without publishing. Keep the original
+    # repository snapshot for record_acceptance's CAS. Only a successful
+    # terminal write may bind a URL, after objectives.accept rechecks all proof.
+    if conn.execute("SELECT objective_version FROM tasks WHERE id=?", (task_id,)).fetchone()[0] is not None:
+        if match and contract == match[1]:
+            assignee = conn.execute("SELECT assignee FROM tasks WHERE id=?", (task_id,)).fetchone()[0]
+            receipt = collect_acceptance(published_pr, published_pr, assignee=assignee)
+            return (snapshot, receipt) if receipt.get("pr_url") == published_pr else False
+        if not contract.startswith("https://"):
+            return False
     # Publication binds once. Retrying cannot replace the task's PR with a green sibling.
     if match and contract == match[1]:
-        if version is not None:
-            from hermes_cli import kanban_db as kb, objectives
-            state = objectives.live(conn, task_id, expected_run_id)
-            if not state or state["contract"].get("repository") != contract:
-                return False
-            # A sibling or typo must not permanently bind this attempt. Network
-            # reads stay outside the lock. Recheck the claim inside it below.
-            receipt = collect_acceptance(published_pr, published_pr, assignee=assignee)
-            checks = [item["ci"] for item in state["contract"]["criteria"].values() if "ci" in item]
-            candidate = ((run_id, status, published_pr), receipt)
-            if not checks or not all(objectives._ci(state, check, candidate) for check in checks):
-                return False
         with write_txn(conn):
             if _snapshot(conn, task_id) != snapshot:
                 return False
-            if version is not None:
-                current = objectives.live(conn, task_id, expected_run_id)
-                if not current or current["attempt_sha256"] != state["attempt_sha256"]:
-                    return False
-                kb._append_event(conn, task_id, "objective_publication", {"repo": contract, "url": published_pr},
-                                 run_id=run_id)
             conn.execute("UPDATE tasks SET completion_contract=? WHERE id=?", (published_pr, task_id))
         snapshot = (run_id, status, published_pr)
         contract = published_pr
     # The assignee profile's gh login owns the repo: acceptance must not run as
     # the ambient login of whichever process completes the card (#122689).
-    return snapshot, receipt or collect_acceptance(contract, published_pr, assignee=assignee)
+    assignee = conn.execute("SELECT assignee FROM tasks WHERE id=?", (task_id,)).fetchone()["assignee"]
+    return snapshot, collect_acceptance(contract, published_pr, assignee=assignee)
 
 
 def record_acceptance(conn, task_id, acceptance):

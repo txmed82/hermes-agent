@@ -147,6 +147,14 @@ def test_new_build_binds_merged_publication_to_claim(boards, enabled, monkeypatc
         metadata = dict(objective=dict(endpoint="positive", evidence={}), published_pr=publication)
         ok = kb.complete_task(source, tid, summary="merged build", expected_run_id=run, metadata=metadata)
         assert ok == (case == "clean")
+        if case == "changed":
+            assert kb.get_task(source, tid).completion_contract == "example/repo"
+            assert not kb._latest_event(source, tid, "objective_publication")
+            case = "clean"
+            calls.clear()
+            url = url[:-1] + "3"
+            metadata["published_pr"] = url
+            assert kb.complete_task(source, tid, summary="merged build", expected_run_id=run, metadata=metadata)
     state = objectives.status(source, tid)
     assert state["attempt_sha256"] == digest and state["wait"] != "stale"
     if case == "clean":

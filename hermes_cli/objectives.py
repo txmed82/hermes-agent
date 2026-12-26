@@ -271,6 +271,10 @@ def _ci(state, name, acceptance):
     if not acceptance:
         return None
     (run, _, url), receipt = acceptance
+    if state["contract"].get("lane") == "build":
+        if url != state["contract"]["repository"]:
+            return None
+        url = receipt.get("pr_url") or ""
     sha = receipt.get("head_sha")
     if (run != state["run_id"] or receipt.get("ok") is not True or receipt.get("classification") != "success"
             or receipt.get("pr_url") != url or not re.fullmatch("[0-9a-f]{40}", sha or "")):
@@ -411,6 +415,12 @@ def accept(conn, tid, run, reserved, metadata, acceptance, summary):
 
 
 def completed(conn, reserved):
+    if reserved["contract"].get("lane") == "build":
+        tid = reserved["task_id"]
+        repo = reserved["contract"]["repository"]
+        url = next(item["pr_url"] for item in reserved["verified"].values() if "ci" in item)
+        kb._append_event(conn, tid, "objective_publication", {"repo": repo, "url": url}, run_id=reserved["run_id"])
+        conn.execute("UPDATE tasks SET completion_contract=? WHERE id=?", (url, tid))
     _save(conn, reserved, wait="completed")
 
 

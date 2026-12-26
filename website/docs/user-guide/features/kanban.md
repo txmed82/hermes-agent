@@ -866,8 +866,8 @@ external action, approval, or a task whose work cannot safely continue.
   Check a private draft, not a send. Only non-sensitive material suitable for the board belongs here.
 * `build`: positive, `OWNER/REPO` completion contract, `base` (target branch), at least one named
   `ci` criterion. Use the same repository and the exact branch `objective/ATTEMPT_SHA256` shown
-  in the claim. Follow the normal review and merge process. The first verified same-repository
-  `metadata.published_pr` binds once. Hermes checks the merged change, base, head repository,
+  in the claim. Follow the normal review and merge process. The verified same-repository
+  `metadata.published_pr` binds once at successful settlement. Hermes checks the merged change, base, head repository,
   claim-specific branch and named exact-head checks before and after judgment. A different
   run cannot adopt that PR; use the fixed-PR contract for subsequent independent verification.
 * `decision`: board-only reconciliation of an independently evaluated result. Use local-only,
