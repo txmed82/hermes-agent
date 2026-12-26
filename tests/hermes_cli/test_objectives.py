@@ -428,3 +428,20 @@ def test_board_alias_binds_step_and_completion(board, monkeypatch):
     with connect_closing(alias) as other:
         assert kb.complete_task(other, tid, summary="verified", metadata=proof(other, tid), expected_run_id=run)
     assert objectives.status(board, tid)["wait"] == "completed"
+
+
+@pytest.mark.parametrize("judgment", [False, {"verdict": "pending"}, {"verdict": "done", "binding": "unrelated"}])
+def test_terminal_guard_rejects_incomplete_reservation(board, monkeypatch, judgment):
+    from hermes_cli import objectives
+    tid = create()
+    run = claim(board, tid, monkeypatch)
+    meta = proof(board, tid)
+    # Exercise the transaction independently of the outer prepare filter.
+    def incomplete(conn, state, metadata, summary, acceptance):
+        receipts = objectives._verify(conn, state, metadata["objective"]["evidence"])
+        with kb.write_txn(conn):
+            objectives._save(conn, state, verified=receipts, judged=judgment)
+        return objectives.status(conn, tid)
+    monkeypatch.setattr(objectives, "prepare", incomplete)
+    assert not kb.complete_task(board, tid, expected_run_id=run, summary="match", metadata=meta)
+    assert kb.get_task(board, tid).status == "running"

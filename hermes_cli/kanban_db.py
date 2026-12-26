@@ -2679,7 +2679,8 @@ def complete_task(
             return False
         if acceptance is not None and not record_acceptance(conn, task_id, acceptance):
             return False
-        if objective and not objectives.accept(conn, task_id, expected_run_id, reserved, metadata, acceptance):
+        if objective and not objectives.accept(conn, task_id, expected_run_id, reserved, metadata,
+                                                acceptance, handoff_summary):
             return False
         trow = conn.execute(
             "SELECT status, claim_lock, worker_pid, worker_started_at FROM tasks WHERE id = ?",

@@ -281,6 +281,11 @@ _JUDGE = (
 )
 
 
+def _decision(state, summary, verified):
+    binding = _hash([state["contract"], state["task_id"], state["run_id"], state["turn"], summary, verified])
+    return {"verdict": "done", "binding": binding}
+
+
 def prepare(conn, state, metadata, summary, acceptance):
     proposal = metadata.get("objective") if isinstance(metadata, dict) else None
     contract = state["contract"]
@@ -294,15 +299,14 @@ def prepare(conn, state, metadata, summary, acceptance):
     tid, run = state["task_id"], state["run_id"]
     # Retries after a refused terminal CAS may reuse only this exact decision,
     # not an in-flight request or a verdict on different proof or prose.
-    binding = _hash([contract, tid, run, state["turn"], summary, verified])
+    decision = _decision(state, summary, verified)
     if state["judged"]:
-        if state["judged"] == {"verdict": "done", "binding": binding}:
+        if state["judged"] == decision:
             return state
         # A fresh, explicit submission may replace a stale CI head once per
         # objective, even on the final turn. No internal retry or new worker.
         old = state["verified"]
-        prior = _hash([contract, tid, run, state["turn"], summary, old])
-        if (state["ci_rejudged"] or state["judged"] != {"verdict": "done", "binding": prior}
+        if (state["ci_rejudged"] or state["judged"] != _decision(state, summary, old)
                 or not acceptance or any(old.get(k) != v for k, v in verified.items() if "ci" not in v)):
             return None
     with write_txn(conn):
@@ -319,7 +323,7 @@ def prepare(conn, state, metadata, summary, acceptance):
         if not current or current["event_id"] != reserved["event_id"]:
             return None
         if answer == expected:
-            _save(conn, current, judged={"verdict": "done", "binding": binding})
+            _save(conn, current, judged=decision)
             return status(conn, tid)
         verdict = "continue" if answer == {"verdict": "continue"} else "error"
         if answer == {"verdict": "blocked"}:
@@ -329,13 +333,18 @@ def prepare(conn, state, metadata, summary, acceptance):
     return None
 
 
-def accept(conn, tid, run, reserved, metadata, acceptance):
+def accept(conn, tid, run, reserved, metadata, acceptance, summary):
     current = live(conn, tid, run)
     if not current or current["event_id"] != reserved["event_id"]:
         return False
-    if _verify(conn, current, metadata["objective"]["evidence"], acceptance) != reserved["verified"]:
+    verified = current["verified"]
+    decision = _decision(current, summary, verified)
+    if current["judged"] != decision or reserved["judged"] != decision or reserved["verified"] != verified:
         return False
-    return True
+    proposal = metadata["objective"]
+    return (proposal["endpoint"] == current["contract"]["endpoint"]
+            and verified.keys() == current["contract"]["criteria"].keys()
+            and _verify(conn, current, proposal["evidence"], acceptance) == verified)
 
 
 def completed(conn, reserved):
