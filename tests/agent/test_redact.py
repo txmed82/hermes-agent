@@ -1459,6 +1459,141 @@ class TestTerminalOutputRedaction:
             "before\n" + expected + "\nafter"
         )
 
+    @pytest.mark.parametrize("shape", [
+        "env={}", "rows=[{}]", "WARNING:root:env={}", "env=ChainMap({})",
+        "mappingproxy({})", "ChainMap({}, {})", "defaultdict(<class 'int'>, {})",
+        "OrderedDict({})", "OrderedDict([{}])",
+    ])
+    def test_terminal_mapping_diagnostic_vs_source(self, shape, monkeypatch):
+        from agent.redact import redact_terminal_output
+
+        data = {"SYNTH_TOKEN": "pear's seed", "SYNTH_COLOR": "blue", "TOKEN_COUNT": "4"}
+        # Python versions render OrderedDict with either a dict or an item list.
+        payload = repr(list(data.items()))[1:-1] if shape == "OrderedDict([{}])" else repr(data)
+        line = shape.format(payload, payload)
+        # Preserve the double quotes repr chooses around an embedded apostrophe.
+        expected = line.replace(data["SYNTH_TOKEN"], "***")
+        assert expected != line
+        for command in ("python app.py", "/usr/bin/python3.12 -u ./worker.py --verbose"):
+            assert redact_terminal_output(line, command) == expected
+        for command in (None, "cat fixture.py", "python dump_source.py", "python3 show-code.py",
+                        "python -c 'print(open(\"fixture.py\").read())'", "python app.py; cat fixture.py"):
+            assert redact_terminal_output(line, command, force=True) == line
+        monkeypatch.setattr("agent.redact._REDACT_ENABLED", False)
+        assert redact_terminal_output(line, "python app.py") == line
+        assert redact_terminal_output(line, "python app.py", force=True) == expected
+
+    def test_terminal_mapping_diagnostic_preserves_other_expressions(self):
+        from agent.redact import redact_terminal_output
+
+        text = repr({"SYNTH_TOKEN": "orchard"})
+        pairs = "[('SYNTH_TOKEN', 'orchard')]"
+        for template in ("CONFIG={}", "config=[{}]", "myenv={}", "obj.env={}", "env = {}",
+                         "return ChainMap({})", "CONFIG=mappingproxy({})", "collections.ChainMap({})",
+                         "update({})", "update(env={})", "os.environ.update({})", "update(ChainMap({}))",
+                         "FakeChainMap({})", "env=build({})", "env=\\\n{}", "yield {}", "return [{}]"):
+            line = template.format(text)
+            assert redact_terminal_output(line, "python app.py", force=True) == line
+        for line in (pairs, "dict(" + pairs + ")", "rows=" + pairs):
+            assert redact_terminal_output(line, "python app.py", force=True) == line
+        line = "OrderedDict(" + pairs + ") " + pairs
+        assert redact_terminal_output(line, "python app.py", force=True) == line.replace("orchard", "***", 1)
+
+    @pytest.mark.parametrize("preamble", ["", "loading\n" * 100], ids=["head", "gap"])
+    @pytest.mark.parametrize("last", [True, False])
+    def test_terminal_ordered_items_across_output_cap(self, preamble, last, monkeypatch):
+        import json
+
+        from tools.terminal_tool_result import finalize_foreground_result
+
+        monkeypatch.setattr("tools.results.get_max_bytes", lambda: 256)
+        data = {"SYNTH_PASSWORD": "plumtree" * 100}
+        if not last:
+            data.update(SYNTH_API_KEY="citrus", SYNTH_COLOR="blue")
+        text = preamble + "OrderedDict(" + repr(list(data.items())) + ")"
+        result = finalize_foreground_result(
+            command="python app.py", result={"output": text, "returncode": 0},
+            env=None, env_type="local", effective_task_id="fixture", task_id=None,
+            session_id=None, session_key="fixture", workdir=None, command_cwd=None, approval_note=None,
+        )
+        output = json.loads(result)["output"]
+        assert "TRUNCATED" in output
+        assert all(fragment not in output for fragment in ("plum", "tree", "citrus"))
+        if not last:
+            assert "('SYNTH_API_KEY', '***')" in output and "('SYNTH_COLOR', 'blue')" in output
+
+    @pytest.mark.parametrize("prefix", [
+        "python -E", "python -OO", "python -W ignore", "python -X utf8", "python -Bu",
+        "FOO=1 python", "/usr/bin/env python", "/usr/bin/env -i python",
+        "/usr/bin/env -u FOO python", "env FOO=1 python", r"C:\Python\python.exe",
+    ])
+    def test_mapping_direct_script_variants(self, prefix):
+        from agent.redact import redact_terminal_output
+
+        text = "env={'SYNTH_TOKEN': 'orchard'}"
+        for stderr in ("", " 2>/dev/null", " 2>NUL"):
+            command = f"{prefix} app.py{stderr}"
+            assert redact_terminal_output(text, command) == text.replace("orchard", "***")
+            for args in ("dump_source.py", "-c 'pass' app.py", "-m module app.py", "app.py | cat"):
+                # Bare env already selects the stricter command policy, even for source.
+                expected = text.replace("orchard", "***") if prefix.startswith("env ") else text
+                assert redact_terminal_output(text, f"{prefix} {args}{stderr}") == expected
+
+    def test_terminal_ordered_tail_preserves_spacing_and_following_text(self):
+        from agent.redact import redact_terminal_output
+
+        notice = "\n\n... [OUTPUT TRUNCATED - fixture] ...\n\n"
+        suffix = "  status=ok ('SYNTH_TOKEN', 'fixture')"
+        items = ",  ('SYNTH_TOKEN','orchard'), ('color', 'blue'), ('SYNTH_REGION', 'west')])"
+        text = notice + "fragment')" + items + suffix
+        expected = notice + "***" + items.replace("orchard", "***") + suffix
+        assert redact_terminal_output(text, "python app.py") == expected
+
+    @pytest.mark.parametrize("width", [22, 58])
+    @pytest.mark.parametrize("opener", ["", "OrderedDict([('SYNTH_PASSWORD', 'pear"])
+    def test_ordered_pretty_print_clipping(self, width, opener):
+        from collections import OrderedDict
+        from pprint import pformat
+
+        from agent.redact import redact_terminal_output
+
+        data = OrderedDict(SYNTH_PASSWORD="pear" * 100, SYNTH_TOKEN="orchard", color="blue")
+        pretty = pformat(data, width=width, sort_dicts=False)
+        notice = "\n\n... [OUTPUT TRUNCATED - fixture] ...\n\n"
+        for cut in (pretty.rindex("pear"), pretty.index("('SYNTH_TOKEN'"), pretty.index("orchard")):
+            line = opener + notice + pretty[cut:] + " done\n('SYNTH_TOKEN', 'fixture')"
+            result = redact_terminal_output(line, "python app.py")
+            assert "orchard" not in result and "pear" not in result
+            assert "blue" in result and result.endswith(" done\n('SYNTH_TOKEN', 'fixture')")
+
+    @pytest.mark.parametrize("template", [
+        "2026-09-14 10:00:00,123 " + "module." * 20 + " DEBUG env={}",
+        "2026-09-14 12:00:00,123 - myapp.services.config.loader - INFO - env={}",
+        "INFO - " + " " * 100 + "rows=[{}]", "env=\n" + " " * 100 + "{}",
+        "[WARNING] rows=[{}]", "env=\n{}", "rows=\n   [{}]", "INFO mappingproxy({})",
+    ])
+    def test_terminal_mapping_log_records(self, template):
+        from agent.redact import redact_terminal_output
+
+        line = template.format(repr({"SYNTH_TOKEN": "orchard", "SYNTH_COLOR": "blue"}))
+        assert redact_terminal_output(line, "python app.py") == line.replace("orchard", "***")
+        for command in ("cat fixture.py", "python dump_source.py"):
+            assert redact_terminal_output(line, command) == line
+
+    @pytest.mark.parametrize("command", [
+        "python app.py 2>&1", "python3.14t app.py", r"python my\ app.py",
+        "python app.py --glob '*.py'", "python app.py --config settings.py",
+        "python app.py --config=settings.py", "python app.py --verbose 2>>errors.log",
+    ])
+    def test_terminal_command_arguments(self, command):
+        from agent.redact import redact_terminal_output
+
+        line = "env={'SYNTH_TOKEN': 'orchard'}"
+        assert redact_terminal_output(line, command) == line.replace("orchard", "***")
+        for reader in ("python reader.py fixture.py", "python reader.py --source=fixture.py",
+                       "python app.py 2>&1; cat test.py", "python dump_source.py 2>&1"):
+            assert redact_terminal_output(line, reader) == line
+
     def test_terminal_env_mapping_preserves_source_and_policy(self, monkeypatch):
         from agent.redact import redact_terminal_output
 
@@ -1480,14 +1615,16 @@ class TestTerminalOutputRedaction:
     @pytest.mark.parametrize("as_json", [False, True])
     @pytest.mark.parametrize("preamble", ["", "loading\n" * 100], ids=["head", "gap"])
     @pytest.mark.parametrize("last", [False, True])
-    def test_terminal_env_mapping_across_output_cap(self, as_json, preamble, last, monkeypatch):
+    @pytest.mark.parametrize("extra", ["", "')])"])
+    def test_terminal_env_mapping_across_output_cap(self, as_json, preamble, last, extra, monkeypatch):
         import json
 
         from tools.terminal_tool_result import finalize_foreground_result
 
         monkeypatch.setattr("tools.results.get_max_bytes", lambda: 256)
         render = json.dumps if as_json else repr
-        data = {"SYNTH_TOKEN": "orchard", "SYNTH_PASSWORD": "plumtree" * 100 + "'}\"}plumtree"}
+        # Both mapping and ordered-item closers can occur inside a clipped string.
+        data = {"SYNTH_TOKEN": "orchard", "SYNTH_PASSWORD": "plumtree" * 100 + "'}\"}" + extra + "plumtree"}
         if not last:
             data.update(SYNTH_API_KEY="citrus", SYNTH_COLOR="blue")
         text = preamble + render(data)
