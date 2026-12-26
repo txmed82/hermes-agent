@@ -540,7 +540,9 @@ KANBAN_CREATE_SCHEMA = _schema(
         "objective": _prop("object", (
             "Opt in only for repeat-safe internal goals with explicit turn and runtime caps. "
             "Supply criteria {id:{check,sha256 or ci}}, constraints, stop_rules, endpoint "
-            "(positive or negative), max_stalls. Omit for ordinary tasks."
+            "(positive or negative), max_stalls. Optional operator-only return_on for local work: "
+            "{kind:interrupted_read_only} or {kind:verified_producer,board,task,run,attempt_sha256,endpoint} "
+            "from another board’s same-owner objective. Omit for ordinary tasks."
         )),
         "goal_max_turns": _prop("integer", (
                 "Turn budget for goal_mode workers. Caps how many "

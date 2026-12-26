@@ -865,6 +865,12 @@ def _handle_list(args: dict, **kw) -> str:
 def _handle_complete(args: dict, **kw) -> str:
     """Mark the current task done with a structured handoff."""
     tid = _worker_guard("kanban_complete", args)
+    from agent.governed_turn import current_governed_turn
+    from hermes_cli.objective_returns import EvidenceTurn
+    if isinstance(current_governed_turn(), EvidenceTurn):
+        _check(not args.get("artifacts") and not args.get("created_cards")
+               and isinstance(args.get("metadata"), dict) and set(args["metadata"]) == {"objective"},
+               "A reconciliation turn may submit only inline evidence for the current objective.")
     summary = _redact_opt(args.get("summary"))
     result = _redact_opt(args.get("result"))
     metadata = args.get("metadata")
