@@ -23,7 +23,7 @@ def session_context_engaged() -> bool:
     return _session_context_engaged
 
 
-# --- Per-task session variables: bound by set_session_vars / cleared to "" by clear_session_vars;
+# --- Per-task session variables: bound by set_session_vars / cleared by clear_session_vars;
 # tuple ORDER is the positional order of ``values`` in set_session_vars (zipped).
 # * SCOPE_ID: platform-neutral scope (guild / workspace / Matrix server) so async producers can
 #   persist a completion's full routing origin (relay egress guards need it).
@@ -63,6 +63,12 @@ _SESSION_ASYNC_DELIVERY = ContextVar("HERMES_SESSION_ASYNC_DELIVERY", default=_U
 # Request-local proof that the client resumes SessionDB history. No env fallback
 # or child-process export: a bound id alone cannot authorize detached delivery.
 _SESSION_HISTORY_DELIVERY = ContextVar("HERMES_SESSION_HISTORY_DELIVERY", default=_UNSET)
+
+# Depth of active set_session_vars binds in this context.  clear_session_vars reads it through
+# the binding's token: a nested bind restores the outer values exactly (including an _UNSET
+# cron_session, which must keep its legacy os.environ fallback), while a top-level bind ends
+# explicitly cleared so get_session_env never falls through to stale env (#10304).
+_SESSION_BIND_DEPTH: ContextVar[int] = ContextVar("HERMES_SESSION_BIND_DEPTH", default=0)
 
 # Cron auto-delivery vars, set per-job in run_job() so concurrent jobs don't clobber.
 _CRON_AUTO_DELIVER_PLATFORM = ContextVar("HERMES_CRON_AUTO_DELIVER_PLATFORM", default=_UNSET)
@@ -156,6 +162,46 @@ def source_route_metadata(source: Any, metadata: dict | None) -> dict | None:
     return {**(metadata or {}), **anchors} if anchors else metadata
 
 
+class SessionContextTokens(list):
+    """Reset tokens returned by ``set_session_vars``.
+
+    A plain list of the reset tokens (for callers that store, extend or pass them through), plus
+    the ``(ContextVar, token)`` pairs they came from.  ``clear_session_vars`` uses the pairs to
+    restore the values bound *before* this bind, so a set/clear pair nested inside an outer bound
+    context gives the outer context its identity back instead of wiping every var to ``""``.
+    """
+
+    def __init__(self, pairs: list, cwd_token: Any = None, depth_token: Any = None, *, nested: bool = False):
+        super().__init__(token for _var, token in pairs)
+        self.pairs = tuple(pairs)
+        self.cwd_token = cwd_token
+        self.depth_token = depth_token
+        self.nested = nested
+        self.spent = False
+
+
+def _bind_session_cwd(cwd: str) -> Any:
+    """Pin the logical cwd for this context and return its reset token (None when unavailable)."""
+    try:
+        from agent import runtime_cwd
+        return runtime_cwd.set_session_cwd(cwd)
+    except Exception:
+        return None
+
+
+def _restore_session_cwd(token: Any) -> None:
+    if token is None:
+        _runtime_cwd("clear_session_cwd")
+        return
+    try:
+        from agent import runtime_cwd
+        runtime_cwd.reset_session_cwd(token)
+    except RuntimeError:
+        pass  # already spent: this context already has its restored cwd
+    except Exception:
+        _runtime_cwd("clear_session_cwd")
+
+
 def set_session_vars(
     platform: str = "", source: str = "", chat_id: str = "", chat_type: str = "",
     chat_name: str = "", thread_id: str = "", user_id: str = "", user_id_alt: str = "",
@@ -166,8 +212,9 @@ def set_session_vars(
     turn_event: Any = None,
 ) -> list:
     """Set all session context variables and return reset tokens.  Call
-    ``clear_session_vars(tokens)`` in a ``finally``; not nestable, clearing resets every var
-    to ``""`` rather than restoring prior values (tokens are accepted only for API compat).
+    ``clear_session_vars(tokens)`` in a ``finally``.  Nestable: clearing a bind restores the values
+    bound before it, and when nothing was bound there every var becomes explicitly ``""`` (not
+    ``_UNSET``) so ``get_session_env`` never falls through to stale ``os.environ`` values.
 
     ``session_history_delivery`` declares whether the bound chat id is one the client can address again:
     ``"1"`` (audited producers — explicit session-id header, native API sessions, /v1/runs) or
@@ -181,26 +228,69 @@ def set_session_vars(
         user_name, scope_id, session_key, session_id, ui_session_id, message_id, profile,
         cron_session, parent_chat_id, user_id if actor_id is None else actor_id, user_name if actor_name is None else actor_name,
     )
-    tokens = [var.set(value) for var, value in zip(_SESSION_VARS, values)]
-    tokens.append(_SESSION_ASYNC_DELIVERY.set(bool(async_delivery)))
-    tokens.append(_SESSION_HISTORY_DELIVERY.set(_UNSET if session_history_delivery is None else session_history_delivery))
-    tokens.append(_SESSION_TURN_EVENT.set(turn_event))
-    _runtime_cwd("set_session_cwd", cwd)
-    return tokens
+    pairs = [(var, var.set(value)) for var, value in zip(_SESSION_VARS, values)]
+    pairs.append((_SESSION_ASYNC_DELIVERY, _SESSION_ASYNC_DELIVERY.set(bool(async_delivery))))
+    pairs.append((_SESSION_HISTORY_DELIVERY, _SESSION_HISTORY_DELIVERY.set(
+        _UNSET if session_history_delivery is None else session_history_delivery)))
+    pairs.append((_SESSION_TURN_EVENT, _SESSION_TURN_EVENT.set(turn_event)))
+    cwd_token = _bind_session_cwd(cwd)
+    outer_depth = _SESSION_BIND_DEPTH.get()
+    depth_token = _SESSION_BIND_DEPTH.set(outer_depth + 1)
+    return SessionContextTokens(pairs, cwd_token, depth_token, nested=outer_depth > 0)
 
 
-def clear_session_vars(tokens: list) -> None:
-    """Mark session context variables as explicitly cleared (``""``, not ``_UNSET``), so
-    ``get_session_env`` returns empty instead of stale ``os.environ`` values.  Async-delivery
-    goes back to ``_UNSET``: a cleared context is default-supported, not opted-out.  Wake
-    capability goes back to ``_UNSET`` too — but for the opposite reason: a cleared context has
-    declared nothing, and an undeclared capability FAILS CLOSED (#98619)."""
+_SESSION_VARS_SET = frozenset(_SESSION_VARS)
+
+
+def _explicit_clear() -> None:
+    """Clear every session var to its explicit-cleared value (``""`` / ``_UNSET`` / ``None``)."""
     for var in _SESSION_VARS:
         var.set("")
     _SESSION_ASYNC_DELIVERY.set(_UNSET)
     _SESSION_HISTORY_DELIVERY.set(_UNSET)
     _SESSION_TURN_EVENT.set(None)
-    _runtime_cwd("clear_session_cwd")
+
+
+def clear_session_vars(tokens: SessionContextTokens | list | None) -> None:
+    """Undo a ``set_session_vars`` bind.
+
+    With the :class:`SessionContextTokens` it returned, each var is reset to the value bound before
+    that call (so a nested bind inside an outer bound turn restores the outer identity, including
+    the outer bind's ``_UNSET`` cron fallback).  Where nothing was bound before (``_UNSET``) at the
+    top level, or when only a bare list of tokens is supplied (an old-style caller, e.g. a fixture
+    that extended multiple binds), every var ends explicitly cleared: ``""`` for the string session
+    vars so ``get_session_env`` returns empty instead of stale ``os.environ`` values, ``_UNSET`` for
+    async-delivery (a cleared context is default-supported, not opted-out) and for wake capability
+    (a cleared context has declared nothing, and an undeclared capability FAILS CLOSED, #98619), and
+    ``None`` for the turn event.  Clearing the same tokens twice is a no-op."""
+    if not isinstance(tokens, SessionContextTokens):
+        _explicit_clear()
+        _runtime_cwd("clear_session_cwd")
+        _SESSION_BIND_DEPTH.set(0)  # a bare-token clear wipes every active bind
+        return
+    if tokens.spent:
+        return
+    nested = tokens.nested
+    try:
+        for var, token in reversed(tokens.pairs):
+            try:
+                var.reset(token)
+            except ValueError:
+                # Token created in another context: restore is impossible here, clear explicitly.
+                var.set("" if var in _SESSION_VARS_SET else (None if var is _SESSION_TURN_EVENT else _UNSET))
+                continue
+            except RuntimeError:
+                continue  # already spent: leave the restored context alone
+            if not nested and var in _SESSION_VARS_SET and var.get() is _UNSET:
+                var.set("")
+        _restore_session_cwd(tokens.cwd_token)
+        if tokens.depth_token is not None:
+            try:
+                _SESSION_BIND_DEPTH.reset(tokens.depth_token)
+            except (ValueError, RuntimeError):
+                pass
+    finally:
+        tokens.spent = True
 
 
 def reset_session_vars() -> None:
@@ -214,6 +304,7 @@ def reset_session_vars() -> None:
     _SESSION_ASYNC_DELIVERY.set(_UNSET)
     _SESSION_HISTORY_DELIVERY.set(_UNSET)
     _SESSION_TURN_EVENT.set(None)
+    _SESSION_BIND_DEPTH.set(0)
     _runtime_cwd("clear_session_cwd")
 
 

@@ -459,7 +459,10 @@ def _sync_bot_capabilities(sid: str, session: dict) -> None:
     except Exception:
         return
     try:
-        tokens = _set_session_context(sid, cwd=_session_cwd(session))
+        # The turn this runs inside bound session["session_key"] + the UI owner; nested set/clear
+        # restores that outer scope on exit, and the rebuild itself still sees the chat's identity
+        # (a rebuild can run off-turn too, where this bind is the only one).
+        tokens = _set_session_context(session["session_key"], cwd=_session_cwd(session), ui_session_id=sid)
         try:
             new_agent = _rebuild_session_agent(sid, session, session_id=session["session_key"],
                                                platform_override=_session_source(session))
