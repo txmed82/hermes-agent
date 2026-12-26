@@ -551,15 +551,12 @@ def test_respawn_guard_ignores_auth_words_in_crashed_worker_output(kanban_home):
         assert kbd.check_respawn_guard(conn, spawn_failed_id) == "blocker_auth"
 
 
+@pytest.mark.platforms("linux")
 def test_infrastructure_spawn_refusal_never_charges_the_card(
     kanban_home, monkeypatch, all_assignees_spawnable,
 ):
-    """The host refusing to place a worker (managed gateway, user bus gone —
-    #114720) is not a card failure: through the REAL spawn boundary and the
-    real dispatcher accounting, ``consecutive_failures`` stays put, the breaker
-    never parks the card as a bare ``blocked``, the run is tagged
-    ``infrastructure`` and the guard spaces the retries. A control spawn
-    failure on the same card still counts."""
+    """A managed gateway without a user bus defers the worker without spending
+    the card's retries (#114720). An ordinary spawn failure still counts."""
     from gateway import systemd_scope
 
     monkeypatch.setattr(systemd_scope, "_is_supervised_gateway_process", lambda: True)
@@ -569,7 +566,7 @@ def test_infrastructure_spawn_refusal_never_charges_the_card(
 
     def spawn_via_real_boundary(task, workspace, board=None):
         kbd._restart_safe_worker_argv(task, ["hermes", "chat"])  # raises: real probe verdict, real _degrade()
-        raise AssertionError("unreachable")
+        pytest.fail("managed Linux worker was not refused without a user scope")
 
     with kbc.connect() as conn:
         tid = kb.create_task(conn, title="bus is down", assignee="a")
@@ -602,20 +599,22 @@ def test_infrastructure_spawn_refusal_never_charges_the_card(
         ).fetchone()[0] == 1
 
 
-
-
-
-
+@pytest.mark.platforms("not linux")
+def test_worker_ignores_systemd_invocation_off_linux(kanban_home, monkeypatch):
+    monkeypatch.setenv("INVOCATION_ID", "managed-gateway")
+    monkeypatch.setattr(
+        "gateway.systemd_scope._systemd_run_user_scope_available",
+        lambda: pytest.fail("non-Linux workers must not probe systemd"),
+    )
+    with kbc.connect() as conn:
+        task = kb.claim_task(conn, kb.create_task(conn, title="direct worker", assignee="a"))
+        assert task is not None and task.current_run_id is not None
+        assert kbd._restart_safe_worker_argv(task, ["hermes", "chat"]) == ["hermes", "chat"]
 
 
 # ---------------------------------------------------------------------------
 # Complete / block / unblock / archive / assign
 # ---------------------------------------------------------------------------
-
-
-
-
-
 
 
 def test_recompute_ready_honours_dispatcher_failure_limit(kanban_home):
