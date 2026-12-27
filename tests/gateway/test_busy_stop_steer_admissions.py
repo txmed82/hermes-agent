@@ -421,3 +421,27 @@ async def test_a_steered_message_after_stop_releases_the_hold(tmp_path, monkeypa
         assert agents[0].steers == [('actually do X', receipt['admission_id'])]
         stop.set()
         await asyncio.wait_for(authority.sessions['s'].task, 5)
+
+
+@pytest.mark.asyncio
+async def test_a_failed_queue_listing_does_not_latch_the_stop_hold(tmp_path, monkeypatch):
+    """A Stop whose queue read fails must degrade to the pre-Stop behaviour, not park the session."""
+    db, authority, connection, live = _authority(tmp_path, monkeypatch, busy_mode='queue')
+    started, stop, executed, agents = asyncio.Event(), asyncio.Event(), [], []
+    _install_turn(monkeypatch, authority, started, stop, executed, agents)
+
+    with db:
+        await _submit(connection, REF, 'run-1', 'first turn')
+        await asyncio.wait_for(started.wait(), 5)
+        real_list = authority.persistence.admissions.list
+
+        def failing_list(*args, **kwargs):
+            raise RuntimeError('disk busy')
+
+        monkeypatch.setattr(authority.persistence.admissions, 'list', failing_list)
+        await authority._cancel_queued_for_stop(REF, connection.actor)
+        assert live.stop_hold is False and live.stop_parked == []
+        monkeypatch.setattr(authority.persistence.admissions, 'list', real_list)
+        stop.set()
+        await asyncio.wait_for(live.task, 5)
+        assert executed == ['run-1']

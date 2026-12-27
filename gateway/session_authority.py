@@ -963,7 +963,6 @@ class SessionAuthority:
         if live is None:
             raise AuthorityRefusal('not_found')
         store = authority_persistence(self)
-        live.stop_hold = True
         # Hold the submit lock for the list-and-cancel: a concurrent admission lands either before
         # this read (and is cancelled) or after the Stop (and held by stop_hold).
         async with live.mutation_lock:
@@ -972,6 +971,9 @@ class SessionAuthority:
             except Exception:
                 logging.getLogger(__name__).exception('Stop could not list queued admissions for %s', ref.session_id)
                 return
+            # Only once the queue is in hand: a failed Stop degrades to the pre-Stop behaviour
+            # instead of latching an indefinite hold on every automation wake.
+            live.stop_hold = True
             for record in pending:
                 if record.status != 'queued':
                     continue
