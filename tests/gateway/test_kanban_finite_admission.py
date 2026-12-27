@@ -296,7 +296,7 @@ def test_a_client_cannot_mint_the_kanban_card_marker(kanban_owner):
             assert refused.value.reason == 'invalid_params'
             with pytest.raises(AuthorityRefusal) as refused:
                 owner.connection.subscriptions[sid] = object()
-                owner.connection.submission(ref, {'session_id': sid, 'submission_id': 'f2', **forged})
+                await owner.connection.submission(ref, {'session_id': sid, 'submission_id': 'f2', **forged})
             assert refused.value.reason == 'invalid_params'
         finally:
             await owner.close()

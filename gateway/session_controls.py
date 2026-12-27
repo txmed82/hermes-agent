@@ -848,7 +848,7 @@ class AuthorityConnection:
         if self._voice_stop_replay(ref, params) or await self._typed_voice_stop(ref, params):
             self._record_voice_stop(ref, params)
             return {'voice_stopped': True}
-        submission = self.submission(ref, params)  # an attached viewer's well-formed input only
+        submission = await self.submission(ref, params)  # an attached viewer's well-formed input only
         self.authority.authorize(self.actor, ref, 'session:submit')
         from gateway.session_inbox import continue_if_inbox
         await continue_if_inbox(self, ref)  # a finished inbox run becomes this client's chat, once
@@ -908,7 +908,7 @@ class AuthorityConnection:
         from tui_gateway import server
         return await asyncio.to_thread(server._consume_typed_stop_phrase, text, ref.session_id, emit=False)
 
-    def submission(self, ref, params):
+    async def submission(self, ref, params):
         """The admission a ``prompt.submit``-shaped request asks for (``prompt.replace_queued`` too)."""
         if ref.session_id not in self.subscriptions:
             raise AuthorityRefusal('permission_denied')
@@ -931,9 +931,9 @@ class AuthorityConnection:
         if self.client is not None:
             # The owner stamps the turn with the connection's announced label; the wire cannot.
             payload['client'] = self.client
-        return Submission(request_id, ref, payload, self._submission_intent(ref, params, payload))
+        return Submission(request_id, ref, payload, await self._submission_intent(ref, params, payload))
 
-    def _submission_intent(self, ref, params, payload):
+    async def _submission_intent(self, ref, params, payload):
         """A mid-turn prompt on a session whose busy mode is ``steer`` steers the running turn
         instead of queueing a second turn behind it. Only plain text joins a running turn: a
         submission carrying attachments, a finite run, a voice turn or a clarify batch keeps
@@ -945,7 +945,7 @@ class AuthorityConnection:
                 or 'model_override' in payload or 'api_text' in payload):
             return 'queue'
         try:
-            handle = self.authority._handle(ref)
+            handle = await asyncio.to_thread(self.authority._handle, ref)
         except Exception:
             return 'queue'
         if handle.execution_state != 'running':
@@ -1000,7 +1000,7 @@ class AuthorityConnection:
             # Stopped in this RPC: an editor that exits right after its cancel never sends a follow-up
             # interrupt. A stale generation means the turn already settled.
             try:
-                await self.interrupt(ref, {'execution_generation': receipt.execution_generation})
+                await self.interrupt(ref, {'execution_generation': receipt.execution_generation}, cancel_queued=False)
             except AuthorityRefusal as exc:
                 if exc.reason != 'stale_generation':
                     raise
@@ -1011,7 +1011,7 @@ class AuthorityConnection:
         # API and ACP do) instead of refusing while the withdrawn prompt runs.
         row = await self.authority.cancel_or_claimed(self.actor, ref, admission_id)
         if row is not None:
-            await self.interrupt(ref, {'execution_generation': row['generation']})
+            await self.interrupt(ref, {'execution_generation': row['generation']}, cancel_queued=False)
         return asdict(await self.authority.receipt(self.actor, ref, admission_id))
 
     async def resolve_unknown(self, ref, params):
@@ -1020,14 +1020,15 @@ class AuthorityConnection:
         return asdict(await self.authority.resolve_unknown(
             self.actor, ref, params['admission_id'], params['execution_generation']))
 
-    async def interrupt(self, ref, params):
+    async def interrupt(self, ref, params, *, cancel_queued=True):
         from gateway.session_managed_worker import interrupt_managed
         if interrupt_managed(self.authority, self.actor, ref, params.get('execution_generation')):
             return asdict(self.authority._handle(ref))
         # A Stop from the UI owns the session: it cancels this principal's still-queued
         # admissions too, so stopping one turn does not start the next queued message's turn.
+        # prompt.cancel stops one named admission and passes cancel_queued=False.
         return asdict(await self.authority.interrupt(self.actor, ref, params.get('execution_generation'),
-                                                     cancel_queued=True))
+                                                     cancel_queued=cancel_queued))
 
     def _resolve_response(self, frame):
         from gateway.session_presence import seen

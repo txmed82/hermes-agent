@@ -22,14 +22,16 @@ REF = SessionRef('owned', 's')
 
 
 class TurnAgent:
-    def __init__(self, stop):
+    def __init__(self, stop, interrupt_releases=True):
         self.stop = stop
+        self.interrupt_releases = interrupt_releases
         self.interrupted = False
         self.steers = []
 
     def interrupt(self, *args, **kwargs):
         self.interrupted = True
-        self.stop.set()
+        if self.interrupt_releases:
+            self.stop.set()
 
     def clear_interrupt(self, *args, **kwargs):
         self.interrupted = False
@@ -59,11 +61,11 @@ def _authority(tmp_path, monkeypatch, busy_mode='steer'):
     return storage_handle(tmp_path), authority, connection, live
 
 
-def _install_turn(monkeypatch, authority, started, stop, executed, agents):
+def _install_turn(monkeypatch, authority, started, stop, executed, agents, interrupt_releases=True):
     from gateway import session_finite
 
     async def execute(authority, ref, row):
-        agent = TurnAgent(stop)
+        agent = TurnAgent(stop, interrupt_releases=interrupt_releases)
         agents.append(agent)
         _wire_turn_agent(authority, row['generation'], agent)
         executed.append(row['request_id'])
@@ -177,3 +179,66 @@ async def test_back_to_back_identical_queued_messages_merge_into_one_admission(t
         stop.set()
         await asyncio.wait_for(authority.sessions['s'].task, 5)
         assert executed == ['run-1', 'repeat-1']
+
+
+@pytest.mark.asyncio
+async def test_stop_releases_the_cancelled_queued_admissions_media(tmp_path, monkeypatch):
+    db, authority, connection, live = _authority(tmp_path, monkeypatch, busy_mode='queue')
+    started, stop, executed, agents = asyncio.Event(), asyncio.Event(), [], []
+    _install_turn(monkeypatch, authority, started, stop, executed, agents)
+    released = []
+    from gateway import session_ingress_media
+    monkeypatch.setattr(session_ingress_media, 'release_admission_media',
+                        lambda store, admission_id: released.append(admission_id))
+
+    with db:
+        await _submit(connection, REF, 'run-1', 'first turn')
+        await asyncio.wait_for(started.wait(), 5)
+        ids = []
+        for i in (1, 2, 3):
+            ids.append((await _submit(connection, REF, f'queued-{i}', f'queued message {i}'))['admission_id'])
+        await authority.interrupt(connection.actor, REF, authority._handle(REF).execution_generation,
+                                  cancel_queued=True)
+        assert sorted(released) == sorted(ids)
+        stop.set()
+        await asyncio.wait_for(authority.sessions['s'].task, 5)
+
+
+@pytest.mark.asyncio
+async def test_cancelling_one_started_admission_does_not_cancel_the_queue(tmp_path, monkeypatch):
+    """prompt.cancel stops one named admission; it is not a UI Stop and must leave the queue alone."""
+    db, authority, connection, live = _authority(tmp_path, monkeypatch, busy_mode='queue')
+    started, stop, executed, agents = asyncio.Event(), asyncio.Event(), [], []
+    _install_turn(monkeypatch, authority, started, stop, executed, agents, interrupt_releases=False)
+
+    with db:
+        running = await _submit(connection, REF, 'run-1', 'first turn')
+        await asyncio.wait_for(started.wait(), 5)
+        await _submit(connection, REF, 'queued-1', 'queued message 1')
+        await connection.cancel(REF, {'session_id': 's', 'admission_id': running['admission_id'],
+                                      'execution_generation': authority._handle(REF).execution_generation})
+        rows = {r.request_id: (r.status, r.outcome)
+                for r in authority.persistence.admissions.list(session_id='s', pending_only=False)}
+        assert rows['queued-1'] == ('queued', None)
+        stop.set()
+        await asyncio.wait_for(authority.sessions['s'].task, 5)
+        assert executed == ['run-1', 'queued-1']
+
+
+@pytest.mark.asyncio
+async def test_identical_text_with_a_different_presentation_keeps_its_own_admission(tmp_path, monkeypatch):
+    db, authority, connection, live = _authority(tmp_path, monkeypatch, busy_mode='queue')
+    started, stop, executed, agents = asyncio.Event(), asyncio.Event(), [], []
+    _install_turn(monkeypatch, authority, started, stop, executed, agents)
+
+    with db:
+        await _submit(connection, REF, 'run-1', 'first turn')
+        await asyncio.wait_for(started.wait(), 5)
+        plain = await _submit(connection, REF, 'repeat-1', 'same words')
+        hidden = await connection.submit(REF, {'session_id': 's', 'text': 'same words',
+                                               'submission_id': 'repeat-2', 'display_kind': 'hidden'})
+        assert plain['admission_id'] != hidden['admission_id']
+        queued = [r for r in authority.persistence.admissions.list(session_id='s') if r.status == 'queued']
+        assert len(queued) == 2
+        stop.set()
+        await asyncio.wait_for(authority.sessions['s'].task, 5)

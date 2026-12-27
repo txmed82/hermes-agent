@@ -821,8 +821,12 @@ class SessionAuthority:
             after=None if request.intent == 'steer' else partial(self._schedule_admitted, request.ref))
         if request.intent == 'steer':
             from gateway.session_queued_controls import transfer_admitted_steer
-            receipt = await transfer_admitted_steer(self, request.ref, receipt.admission_id)
-            self._schedule_admitted(request.ref)
+            try:
+                receipt = await transfer_admitted_steer(self, request.ref, receipt.admission_id)
+            finally:
+                # A committed steer row always reaches the FIFO: the transfer may leave it queued
+                # (no agent yet) or raise after the commit, and either needs a drain.
+                self._schedule_admitted(request.ref)
         return receipt
 
     def _queued_duplicate(self, store, actor, request, payload):
@@ -838,8 +842,12 @@ class SessionAuthority:
         tail = rows[-1] if rows else None
         if (tail is None or tail.status != 'queued' or tail.intent != 'queue'
                 or tail.principal_id != actor.subject
-                or (tail.payload or {}).get('text') != text
                 or 'attachments_v1' in (tail.payload or {})):
+            return None
+        # Same words AND same presentation/provenance (surface, display, client stamp, ...):
+        # only the arrival timing may differ, or the second submission keeps its own admission.
+        content = {k: v for k, v in payload.items() if k != 'ingress_arrival_v1'}
+        if {k: v for k, v in (tail.payload or {}).items() if k != 'ingress_arrival_v1'} != content:
             return None
         return tail
 
@@ -898,15 +906,23 @@ class SessionAuthority:
         except Exception:
             logging.getLogger(__name__).exception('Stop could not list queued admissions for %s', ref.session_id)
             return
+        from gateway.session_ingress_media import release_admission_media
         for row in pending:
             if row.status != 'queued' or not same_owner(row.principal_id, actor.subject):
                 continue
             try:
-                await self._commit_cancel(ref, row.admission_id, row)
+                cancelled = await self._commit_cancel(ref, row.admission_id, row)
             except AuthorityRefusal:
                 continue  # claimed or terminal since the read: its own turn/settlement owns it now
             except Exception:
                 logging.getLogger(__name__).exception('Stop could not cancel queued admission %s', row.admission_id)
+                continue
+            if (cancelled['status'], cancelled['outcome']) != ('terminal', 'cancelled'):
+                continue
+            try:  # the per-row cancel's media release, as cancel_queued and _refuse_head do
+                await asyncio.to_thread(release_admission_media, store, row.admission_id)
+            except Exception:
+                logging.getLogger(__name__).exception('Stop could not release media for %s', row.admission_id)
 
     async def cancel_queued(self, actor, ref, admission_id):
         before = await self.receipt(actor, ref, admission_id)
