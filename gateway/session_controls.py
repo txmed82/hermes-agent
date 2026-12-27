@@ -951,7 +951,8 @@ class AuthorityConnection:
         if handle.execution_state != 'running':
             return 'queue'
         from gateway.session_busy_controls import session_busy_mode
-        return 'steer' if session_busy_mode(self.authority, ref) == 'steer' else 'queue'
+        mode = await asyncio.to_thread(session_busy_mode, self.authority, ref)
+        return 'steer' if mode == 'steer' else 'queue'
 
     async def mutate(self, ref, params):
         from gateway.session_mutations import mutate_session
@@ -1023,6 +1024,8 @@ class AuthorityConnection:
     async def interrupt(self, ref, params, *, cancel_queued=True):
         from gateway.session_managed_worker import interrupt_managed
         if interrupt_managed(self.authority, self.actor, ref, params.get('execution_generation')):
+            if cancel_queued:
+                await self.authority._cancel_queued_for_stop(ref, self.actor)
             return asdict(self.authority._handle(ref))
         # A Stop from the UI owns the session: it cancels this principal's still-queued
         # admissions too, so stopping one turn does not start the next queued message's turn.

@@ -88,19 +88,20 @@ async def test_stop_cancels_the_queued_messages_and_leaves_the_session_idle(tmp_
     _install_turn(monkeypatch, authority, started, stop, executed, agents)
 
     with db:
-        await _submit(connection, REF, 'run-1', 'first turn')
+        running = await _submit(connection, REF, 'run-1', 'first turn')
         await asyncio.wait_for(started.wait(), 5)
         for i in (1, 2, 3):
             await _submit(connection, REF, f'queued-{i}', f'queued message {i}')
         queued = [r for r in authority.persistence.admissions.list(session_id='s') if r.status == 'queued']
         assert len(queued) == 3
+        assert authority.persistence.admissions.get(admission_id=running['admission_id']).status == 'started'
 
         generation = authority._handle(REF).execution_generation
         handle = await authority.interrupt(connection.actor, REF, generation, cancel_queued=True)
 
         rows = {r.request_id: (r.status, r.outcome)
                 for r in authority.persistence.admissions.list(session_id='s', pending_only=False)}
-        assert rows['run-1'] == ('started', None) or rows['run-1'][0] in ('started', 'terminal')
+        assert rows['run-1'][0] in ('started', 'terminal')
         assert [rows[f'queued-{i}'] for i in (1, 2, 3)] == [('terminal', 'cancelled')] * 3
         stop.set()
         await asyncio.wait_for(authority.sessions['s'].task, 5)
@@ -170,15 +171,22 @@ async def test_back_to_back_identical_queued_messages_merge_into_one_admission(t
     with db:
         await _submit(connection, REF, 'run-1', 'first turn')
         await asyncio.wait_for(started.wait(), 5)
-        first = await _submit(connection, REF, 'repeat-1', 'no sorry, pixel 10 fold')
-        second = await _submit(connection, REF, 'repeat-2', 'no sorry, pixel 10 fold')
-        third = await _submit(connection, REF, 'repeat-3', 'no sorry, pixel 10 fold')
-        assert first['admission_id'] == second['admission_id'] == third['admission_id']
-        queued = [r for r in authority.persistence.admissions.list(session_id='s') if r.status == 'queued']
-        assert [(r.request_id, r.payload['text']) for r in queued] == [('repeat-1', 'no sorry, pixel 10 fold')]
+        ids = []
+        for n in (1, 2, 3):
+            ids.append((await _submit(connection, REF, f'repeat-{n}', 'no sorry, pixel 10 fold'))['admission_id'])
+        rows = {r.request_id: r for r in authority.persistence.admissions.list(session_id='s', pending_only=False)}
+        # The repeat replaces the queued tail in its own admit transaction: one queued turn runs,
+        # and every request id is ledgered (a retry of an earlier one stays idempotent).
+        assert [(r.request_id, r.payload['text'])
+                for r in rows.values() if r.status == 'queued'] == [('repeat-3', 'no sorry, pixel 10 fold')]
+        assert [(rows['repeat-1'].status, rows['repeat-1'].outcome)] == [('terminal', 'cancelled')]
+        assert [(rows['repeat-2'].status, rows['repeat-2'].outcome)] == [('terminal', 'cancelled')]
+        retry = await _submit(connection, REF, 'repeat-1', 'no sorry, pixel 10 fold')
+        assert retry['admission_id'] == ids[0]
+        assert len(authority.persistence.admissions.list(session_id='s', pending_only=False)) == 4
         stop.set()
         await asyncio.wait_for(authority.sessions['s'].task, 5)
-        assert executed == ['run-1', 'repeat-1']
+        assert executed == ['run-1', 'repeat-3']
 
 
 @pytest.mark.asyncio

@@ -795,30 +795,54 @@ class SessionAuthority:
             payload['local_operator_v1'] = {
                 'profile_id': self.profile_id, 'session_id': request.ref.session_id,
                 'principal_id': actor.subject}
+        superseded = {}
+
         def admit():
             try:
                 from gateway.session_envelope import _encode_arrival
                 payload['ingress_arrival_v1'] = _encode_arrival(received_at)
+                gate = self.gate_refusal(queue_only=queue_only)
                 duplicate = (self._queued_duplicate(store, actor, request, payload)
                              if replaces is None and supersedes is None and api_target is None and hosted is None
                              else None)
-                if duplicate is not None:
-                    return admission_row(duplicate)
-                row, _created = store.admissions.admit(
-                    epoch=self.epoch, principal_id=actor.subject, session_id=request.ref.session_id,
-                    request_id=request.request_id, payload=payload, intent=request.intent,
-                    gate=self.gate_refusal(queue_only=queue_only), replaces=replaces, supersedes=supersedes,
-                    api_target=api_target, hosted=hosted)
+                merge_into = duplicate.admission_id if duplicate is not None else None
+                if merge_into is not None:
+                    superseded['id'] = merge_into
+                try:
+                    row, _created = store.admissions.admit(
+                        epoch=self.epoch, principal_id=actor.subject, session_id=request.ref.session_id,
+                        request_id=request.request_id, payload=payload, intent=request.intent,
+                        gate=gate, replaces=replaces, supersedes=merge_into or supersedes,
+                        api_target=api_target, hosted=hosted)
+                except AuthorityRefusal as exc:
+                    if merge_into is None or exc.reason != 'stale_generation':
+                        raise
+                    # The queue tail was claimed or settled since the read: admit this repeat as
+                    # its own queued turn instead.
+                    superseded.pop('id', None)
+                    row, _created = store.admissions.admit(
+                        epoch=self.epoch, principal_id=actor.subject, session_id=request.ref.session_id,
+                        request_id=request.request_id, payload=payload, intent=request.intent,
+                        gate=gate, replaces=replaces, supersedes=supersedes,
+                        api_target=api_target, hosted=hosted)
                 return admission_row(row)
             except Exception:
                 self._release_refused_capture(request, payload)
                 raise
+
+        def committed(written):
+            if superseded.get('id'):
+                self.cancel_obligations.add(superseded['id'])
+            return self._admitted(request.ref, None, written)
+
         from gateway.session_runtime_workers import tracked_write
         # A steer intent is handed to the running claim right after this write; scheduling the
         # drain first would let it claim the row as a new turn before the transfer runs.
         receipt = await tracked_write(
-            self, admit, then=partial(self._admitted, request.ref, None), ordered=True,
+            self, admit, then=committed, ordered=True,
             after=None if request.intent == 'steer' else partial(self._schedule_admitted, request.ref))
+        if superseded.get('id'):
+            await self._settle_superseded_duplicate(request.ref, store, superseded['id'])
         if request.intent == 'steer':
             from gateway.session_queued_controls import transfer_admitted_steer
             try:
@@ -829,10 +853,26 @@ class SessionAuthority:
                 self._schedule_admitted(request.ref)
         return receipt
 
+    async def _settle_superseded_duplicate(self, ref, store, admission_id):
+        """A merged repeat cancelled the earlier queued tail in its admit transaction: settle that
+        row's observers and release its media, as prompt.replace_queued does for the row it retires."""
+        from gateway.session_ingress_media import release_admission_media
+        try:
+            old = await asyncio.to_thread(store.admissions.get, admission_id=admission_id)
+            if old is not None and (old.status, old.outcome) == ('terminal', 'cancelled'):
+                self._settle_cancelled(ref, admission_id)
+                await asyncio.to_thread(release_admission_media, store, admission_id)
+            else:
+                self.cancel_obligations.discard(admission_id)
+        except Exception:
+            import logging
+            logging.getLogger(__name__).exception('Could not settle the merged duplicate admission %s', admission_id)
+
     def _queued_duplicate(self, store, actor, request, payload):
-        """A back-to-back repeat of the text already at the queue tail from this principal rides
-        that queued admission instead of running as a second turn (the slow-turn resend case).
-        Attachments and finite runs always keep their own admission."""
+        """A back-to-back repeat of the text already at the queue tail from this principal replaces
+        that queued admission (one turn runs, and both request ids stay in the ledger) instead of
+        running as a second turn: the slow-turn resend case. Attachments and finite runs always
+        keep their own admission."""
         if request.intent != 'queue' or 'attachments_v1' in payload or payload.get('finite'):
             return None
         text = payload.get('text')
