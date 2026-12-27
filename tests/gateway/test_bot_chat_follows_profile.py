@@ -671,8 +671,9 @@ async def test_an_mcp_reload_keeps_a_busy_first_opens_adoption_pending(home, mon
 @pytest.mark.asyncio
 @pytest.mark.parametrize('baseline,superseded', [
     ({'model': 'deepseek/deepseek-v4.1-flash', 'provider': 'openscale'}, True),
+    ({'model': 'DeepSeek/DeepSeek-V4.1-Flash', 'provider': 'OpenScale'}, True),
     ({'model': 'claude-opus-5-5', 'provider': 'anthropic'}, False),
-], ids=['divergence-baseline', 'baseline-names-pick'])
+], ids=['divergence-baseline', 'casefolded-baseline', 'baseline-names-pick'])
 async def test_a_following_bot_chat_runs_the_explicit_row_pick_when_selection_profile_is_absent(
         home, baseline, superseded):
     """The recorded Bot Chat shape: the frozen policy still held the creation route with no
@@ -765,6 +766,46 @@ async def test_a_following_bot_chat_keeps_following_a_row_stamp_without_a_compos
         config, model = policy.effective(authority)
         assert model == 'new-model'
         assert config['model']['base_url'] == 'http://127.0.0.1:2/v1'
+    finally:
+        await owner.close()
+        store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
+async def test_a_turn_reads_the_row_pick_once_and_restore_refuses_a_malformed_session_id(home, monkeypatch):
+    """The turn's row pick is pinned beside its profile read, so every effective() call in the
+    turn sees one row state; restore_policy names a non-string session_id as a refusal."""
+    from gateway.session_policy import LocalSessionPolicy, policy_for_source, policy_scope, restore_policy
+    from persistence.conversation.sessions import ReplaceSessionConfig
+    from persistence.core.errors import AuthorityRefusal
+    _profile(home, 'old-model', 1, 'k1')
+    store, runner, authority, owner = _owner(home)
+    runner._peek_session_state = lambda key: None
+    try:
+        response = await owner.dispatch({'id': 'cached', 'method': 'session.create', 'params': dict(
+            request_id='cached', source='gui', cwd=str(home), follow_profile_config=True)})
+        assert 'result' in response, response
+        sid = response['result']['session_id']
+        live = authority.sessions[sid]
+        _profile(home, 'new-model', 2, 'k2')
+        authority.persistence.sessions.replace_session_config(sid, ReplaceSessionConfig(model_config={
+            'model': 'old-model', 'provider': 'custom', 'base_url': 'http://127.0.0.1:1/v1',
+            'composer_override_profile': {'model': 'new-model', 'provider': 'custom'},
+        }, model='old-model'))
+        policy = policy_for_source(runner, live.source)
+        assert policy is not None
+        calls, real = [], LocalSessionPolicy._load_row_pick
+        monkeypatch.setattr(LocalSessionPolicy, '_load_row_pick',
+                            lambda self, a, l: (calls.append(self.session_id), real(self, a, l))[1])
+        with policy_scope(policy, authority=authority):
+            assert policy.effective(authority)[1] == 'old-model'
+            assert policy.effective(authority)[1] == 'old-model'
+            assert policy.current_model(authority) == 'old-model'
+        assert calls == [sid]
+        stored = authority.persistence.bindings.receipt(sid).policy
+        with pytest.raises(AuthorityRefusal) as caught:
+            restore_policy({**stored, 'session_id': {'bad': 1}})
+        assert (caught.value.reason, caught.value.field) == ('storage_unavailable', 'session_id')
     finally:
         await owner.close()
         store.close_all_db_handles()

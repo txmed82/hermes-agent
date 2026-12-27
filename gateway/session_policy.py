@@ -81,6 +81,7 @@ SELECTION_KEYS = ('default', 'provider', 'base_url', 'api_mode', 'selection_prof
 BYPASS_FIELDS = ('safe_mode', 'ignore_user_config')
 _ACTIVE_POLICY: ContextVar = ContextVar('local_session_policy', default=None)
 _TURN_PROFILE: ContextVar = ContextVar('follow_profile_read', default=None)  # (policy, live) for a turn
+_TURN_ROW_PICK: ContextVar = ContextVar('follow_row_pick', default=None)  # (policy, row pick) for a turn
 # Creation label -> agent surface. ``tool`` (third-party integrations, ``hermes chat --source tool``) and
 # ``oneshot`` (finite ``chat -q`` / ``-z`` runs) run as the CLI but keep their own stored label, so human
 # pickers hide them (INTERNAL_LISTING_SOURCES).
@@ -279,10 +280,20 @@ class LocalSessionPolicy:
     def row_pick(self, authority, live):
         """The explicit composer pick this session's stored row holds, or None.
 
-        Best effort: a row read must never break a turn; the followed profile stays the answer
-        when the row is missing or unreadable.
+        Inside a turn (``policy_scope``/``profile_read_scope``/``turn_model``) the pick is read
+        once with that turn's profile read, so every resolution pairs the same row state. Best
+        effort: a row read must never break a turn; the followed profile stays the answer when
+        the row is missing or unreadable.
         """
-        if authority is None or not self.session_id or getattr(authority, 'persistence', None) is None:
+        if not live:
+            return None
+        held = _TURN_ROW_PICK.get()
+        if held is not None and held[0] == self:
+            return held[1]
+        return self._load_row_pick(authority, live)
+
+    def _load_row_pick(self, authority, live):
+        if not live or authority is None or not self.session_id or getattr(authority, 'persistence', None) is None:
             return None
         from gateway.session_persistence import authority_persistence
         from persistence.conversation.sessions import parse_model_config
@@ -457,11 +468,11 @@ def explicit_row_pick(saved, live):
     if not model or not provider:
         return None
     composer = saved['composer_override_profile']
-    baseline_model = str(composer.get('model') or '').strip()
+    baseline_model = str(composer.get('model') or '').strip().lower()
     baseline_provider = str(composer.get('provider') or '').strip().lower()
     current_model, current_provider = profile_target(live)
     if (baseline_model, baseline_provider) not in (
-            (current_model, current_provider.lower()), (model, provider.lower())):
+            (current_model.lower(), current_provider.lower()), (model.lower(), provider.lower())):
         return None
     pick = {'default': model, 'provider': provider}
     for key in ('base_url', 'api_mode'):
@@ -1196,6 +1207,8 @@ def restore_policy(data):
                                   else 'ignore_user_config', 'the stored flag is not a boolean')
         if not isinstance(policy.skills_prompt, (str, type(None))):
             raise _policy_refused('skills_prompt', 'the stored skills prompt is not a string')
+        if policy.session_id is not None and not isinstance(policy.session_id, str):
+            raise _policy_refused('session_id', 'the stored session id is not a string')
         if type(policy.coding_posture) is not bool:
             raise _policy_refused('coding_posture', 'the stored flag is not a boolean')
         if not _valid_client_env(policy.client_env_json):
@@ -1361,6 +1374,7 @@ def policy_scope(policy, *, authority=None, home=None):
                 terminal[path[1]] = value
     # A following session's turn reads its profile once; every resolution in the turn uses that read.
     profile_token = _TURN_PROFILE.set((policy, live))
+    row_pick_token = _TURN_ROW_PICK.set((policy, policy._load_row_pick(authority, live)))
     active = policy
     if policy.follows_profile:
         from dataclasses import replace
@@ -1384,6 +1398,7 @@ def policy_scope(policy, *, authority=None, home=None):
         _ACTIVE_POLICY.reset(policy_token)
         reset_terminal_scope(terminal_token)
         cwd_token.var.reset(cwd_token)
+        _TURN_ROW_PICK.reset(row_pick_token)
         _TURN_PROFILE.reset(profile_token)
 
 
@@ -1444,10 +1459,13 @@ def profile_read_scope(policy, authority):
     """Hold ONE read of a following session's profile for every resolution inside, as a turn's
     ``policy_scope`` does, without that scope's workspace and terminal setup (a session control
     reads the route, it runs nothing)."""
-    token = _TURN_PROFILE.set((policy, policy.read_profile(authority)))
+    live = policy.read_profile(authority)
+    token = _TURN_PROFILE.set((policy, live))
+    row_token = _TURN_ROW_PICK.set((policy, policy._load_row_pick(authority, live)))
     try:
         yield
     finally:
+        _TURN_ROW_PICK.reset(row_token)
         _TURN_PROFILE.reset(token)
 
 
@@ -1455,10 +1473,13 @@ def turn_model(policy, authority):
     """The model this policy's turn resolved, for checks that run after ``policy_scope`` exits: a
     hosted room member reads its owning profile only in turn scope, so an unscoped read would
     report the frozen model and the post-turn fallback check would evict every switched agent."""
-    token = _TURN_PROFILE.set((policy, policy.read_profile(authority, for_turn=True)))
+    live = policy.read_profile(authority, for_turn=True)
+    token = _TURN_PROFILE.set((policy, live))
+    row_token = _TURN_ROW_PICK.set((policy, policy._load_row_pick(authority, live)))
     try:
         return policy.current_model(authority)
     finally:
+        _TURN_ROW_PICK.reset(row_token)
         _TURN_PROFILE.reset(token)
 
 
