@@ -10,12 +10,15 @@ import contextlib
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field
 from functools import partial
+import logging
 import sqlite3
 import threading
 import time
 from types import SimpleNamespace
 import uuid
 
+from gateway import session_ingress_media
+from gateway.owner_identity import same_owner
 from gateway.session_contract import (
     CANONICAL_GATEWAY_PROTOCOL, AdmissionReceipt, PendingAdmission, SessionActor, SessionHandle, SessionRef, Submission,
     SubscriptionSnapshot,
@@ -25,6 +28,7 @@ from gateway.session_events import SessionEvents
 from gateway.session_pending_controls import PendingControls
 from gateway.session_persistence import authority_persistence
 from gateway.session_producer_lifecycle import drop_producer_turn, mark_producer_admission
+from gateway.session_unattended_unknown import is_unattended
 from hermes_cli.observability.shared_metrics_busy import busy_row_settled
 from persistence.authority.admissions import GateRefusal
 from persistence.authority.vocabulary import STEERING
@@ -113,6 +117,13 @@ class LiveSession:
     # Set while a plugin's turn waits for the session's background work (run_plugin_injection
     # ``admission_turn_scope``): a person's input queued behind it sets it and ends that wait.
     background_wait: threading.Event | None = None
+    # A user Stop takes the session back: automation input (a background process or delegation
+    # completion, a heartbeat, a cron relay, a route wake) admitted before the user's next message
+    # is written as a note instead of starting a turn. Cleared when a person's turn is claimed.
+    stop_hold: bool = False
+    # The texts of automation admissions a Stop cancelled while still queued: they start no turn,
+    # and land in the transcript as notes with the user's next turn (``flush_parked_notes``).
+    stop_parked: list = field(default_factory=list)
 
     def __post_init__(self):
         self.controls = PendingControls(self.event_stream)
@@ -851,21 +862,25 @@ class SessionAuthority:
                 # A committed steer row always reaches the FIFO: the transfer may leave it queued
                 # (no agent yet) or raise after the commit, and either needs a drain.
                 self._schedule_admitted(request.ref)
+            row = await asyncio.to_thread(store.admissions.get, admission_id=receipt.admission_id)
+            live = self.sessions.get(request.ref.session_id)
+            if row is not None and row.outcome == STEERING and live is not None:
+                # A person's message reached the running turn: the Stop's hold ends even though no
+                # new turn is claimed here (later automation wakes run as turns again).
+                live.stop_hold = False
         return receipt
 
     async def _settle_superseded_duplicate(self, ref, store, admission_id):
         """A merged repeat cancelled the earlier queued tail in its admit transaction: settle that
         row's observers and release its media, as prompt.replace_queued does for the row it retires."""
-        from gateway.session_ingress_media import release_admission_media
         try:
             old = await asyncio.to_thread(store.admissions.get, admission_id=admission_id)
             if old is not None and (old.status, old.outcome) == ('terminal', 'cancelled'):
                 self._settle_cancelled(ref, admission_id)
-                await asyncio.to_thread(release_admission_media, store, admission_id)
+                await asyncio.to_thread(session_ingress_media.release_admission_media, store, admission_id)
             else:
                 self.cancel_obligations.discard(admission_id)
         except Exception:
-            import logging
             logging.getLogger(__name__).exception('Could not settle the merged duplicate admission %s', admission_id)
 
     def _queued_duplicate(self, store, actor, request, payload):
@@ -935,38 +950,66 @@ class SessionAuthority:
         return self._receipt(row)
 
     async def _cancel_queued_for_stop(self, ref, actor):
-        """Cancel the actor's still-queued admissions on this session after a user Stop. Rows
-        that started or settled in between are left as they are; one failed write does not
-        stand between Stop and the interrupt."""
-        import logging
-        from gateway.owner_identity import same_owner
-        store = authority_persistence(self)
+        """A user Stop takes the session back. Every queued admission on this session is cancelled
+        (the actor's own and automation producers') and the live session is parked
+        (``LiveSession.stop_hold``): automation input arriving before the user's next message is
+        noted instead of starting a turn, so the session stays idle. Queued automation text that
+        the Stop cancelled is kept on ``LiveSession.stop_parked`` and lands in the transcript as
+        notes before that next turn (``session_completion_notes.flush_parked_notes``). Rows that
+        started or settled in between are left as they are; one failed write does not stand
+        between Stop and the interrupt. A session with no live FIFO here has nothing to cancel
+        (``interrupt`` refuses it with ``not_found`` before reaching execution)."""
         live = self.sessions.get(ref.session_id)
+        if live is None:
+            raise AuthorityRefusal('not_found')
+        store = authority_persistence(self)
+        live.stop_hold = True
         # Hold the submit lock for the list-and-cancel: a concurrent admission lands either before
-        # this read (and is cancelled) or after the Stop (a post-Stop input).
-        async with (live.mutation_lock if live is not None else contextlib.nullcontext()):
+        # this read (and is cancelled) or after the Stop (and held by stop_hold).
+        async with live.mutation_lock:
             try:
                 pending = await asyncio.to_thread(store.admissions.list, session_id=ref.session_id)
             except Exception:
                 logging.getLogger(__name__).exception('Stop could not list queued admissions for %s', ref.session_id)
                 return
-            from gateway.session_ingress_media import release_admission_media
-            for row in pending:
-                if row.status != 'queued' or not same_owner(row.principal_id, actor.subject):
+            for record in pending:
+                if record.status != 'queued':
+                    continue
+                row = admission_row(record)
+                automation = is_unattended(row)
+                if not automation and not same_owner(row['principal_id'], actor.subject):
                     continue
                 try:
-                    cancelled = await self._commit_cancel(ref, row.admission_id, row)
+                    cancelled = await self._commit_cancel(ref, row['admission_id'], record)
                 except AuthorityRefusal:
                     continue  # claimed or terminal since the read: its own turn/settlement owns it now
                 except Exception:
-                    logging.getLogger(__name__).exception('Stop could not cancel queued admission %s', row.admission_id)
+                    logging.getLogger(__name__).exception(
+                        'Stop could not cancel queued admission %s', row['admission_id'])
                     continue
                 if (cancelled['status'], cancelled['outcome']) != ('terminal', 'cancelled'):
                     continue
+                if automation:
+                    self._park_stopped_automation(live, row, cancelled['admission_id'])
                 try:  # the per-row cancel's media release, as cancel_queued and _refuse_head do
-                    await asyncio.to_thread(release_admission_media, store, row.admission_id)
+                    await asyncio.to_thread(session_ingress_media.release_admission_media, store, row['admission_id'])
                 except Exception:
-                    logging.getLogger(__name__).exception('Stop could not release media for %s', row.admission_id)
+                    logging.getLogger(__name__).exception('Stop could not release media for %s', row['admission_id'])
+
+    @staticmethod
+    def _park_stopped_automation(live, row, admission_id):
+        """Keep a cancelled automation admission's model-facing text for the user's next turn."""
+        payload = row.get('payload') or {}
+        text = payload.get('text')
+        if text is None:
+            text = (payload.get('native_text_v1') or {}).get('event', {}).get('text')
+        if not isinstance(text, str) or not text.strip():
+            return
+        descriptor = payload.get('local_automation_v1') or (payload.get('native_text_v1') or {}).get('automation')
+        live.stop_parked.append({
+            'admission_id': admission_id, 'text': text, 'request_id': row.get('request_id') or '',
+            'descriptor': dict(descriptor) if isinstance(descriptor, dict) else {},
+        })
 
     async def cancel_queued(self, actor, ref, admission_id):
         before = await self.receipt(actor, ref, admission_id)
@@ -1330,7 +1373,7 @@ class SessionAuthority:
                 from gateway.session_local_recovery import reopen_local_session
                 from gateway.session_runtime_workers import tracked_write
                 from gateway.session_completion_notes import noted_completion
-                if not noted_completion(first):  # a note leaves a closed row closed (session_completion_notes)
+                if not noted_completion(first, live):  # a note leaves a closed row closed (session_completion_notes)
                     await tracked_write(self, partial(reopen_local_session, self, ref))
             if first is not None and 'native_text_v1' in first['payload']:
                 from gateway.session_envelope import check_native_route
@@ -1351,7 +1394,7 @@ class SessionAuthority:
                 # The chat's /new ended its row; the app's turn makes it live again, as an API row's
                 # does. A note leaves it closed, as a local one's does (session_completion_notes).
                 from gateway.session_completion_notes import noted_completion, reopen_for_turn
-                if not noted_completion(first):
+                if not noted_completion(first, live):
                     await reopen_for_turn(self, ref)
             if first is not None and await self._classic_turn_holds(live.route):
                 # A classic turn (fallback wake, CLI handoff, legacy resume) holds the route's slot:
@@ -1392,6 +1435,10 @@ class SessionAuthority:
         """The claim's execution stamp, in the same tracked task as its commit: no observer (or
         retirement's join) ever sees a committed claim that no execution stamp names."""
         if row:  # None or False (the head changed under the write) claimed nothing
+            if not is_unattended(row):
+                # A person's next message is at the FIFO head: the Stop's hold ends here, so
+                # later automation wakes run as turns again (a held row ahead of it was noted).
+                live.stop_hold = False
             with live.event_stream.lock:
                 live.event_stream.execution = {
                     'authority_epoch': self.epoch, 'execution_generation': row['generation'],

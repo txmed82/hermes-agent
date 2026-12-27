@@ -278,3 +278,146 @@ async def test_replace_queued_in_steer_mode_keeps_the_replacement_queued(tmp_pat
         stop.set()
         await asyncio.wait_for(authority.sessions['s'].task, 5)
         assert executed == ['run-1', 'edit-1']
+
+
+def test_session_busy_mode_validates_a_session_override(tmp_path, monkeypatch):
+    """Regression: the session's own override is validated against the fallback (old busy_config)."""
+    from gateway.session_busy_controls import session_busy_mode
+
+    db, authority, connection, live = _authority(tmp_path, monkeypatch, busy_mode='banana')
+    with db:
+        assert session_busy_mode(authority, REF) == 'interrupt'
+        live.busy_input_mode = 'steer'
+        assert session_busy_mode(authority, REF) == 'steer'
+
+
+def _admit_automation_rows(authority, ref, *specs):
+    """Queue automation admissions (completions, cron relays, ...) on the real ledger, as producers do."""
+    route = authority.sessions[ref.session_id].route
+    rows = []
+    for request_id, text, descriptor in specs:
+        row, _created = authority.persistence.admissions.admit(
+            epoch=authority.epoch, principal_id='automation:' + route, session_id=ref.session_id,
+            request_id=request_id, intent='queue',
+            payload={'text': text, 'local_automation_v1': {
+                'identity': request_id, 'owner': ref.session_id, 'route': route,
+                'target': ref.session_id, **descriptor}})
+        rows.append(row)
+    return rows
+
+
+def _completion_notes(authority, session_id, marker):
+    from tests.fixtures.storage_read import transcript_rows
+    return [row for row in transcript_rows(authority.persistence, session_id)
+            if marker in str(row.get('content')) and (row.get('display_metadata') or {}).get('completion_note')]
+
+
+def _install_note_aware_turn(monkeypatch, authority, started, stop, executed, agents):
+    """A turn runner that first consults the real completion-note path, as execute_admission does."""
+    from gateway import session_finite
+    from gateway.session_completion_notes import note_if_unviewed
+
+    async def execute(authority, ref, row):
+        noted = await note_if_unviewed(authority, ref, row)
+        if noted is not None:
+            return noted
+        agent = TurnAgent(stop)
+        agents.append(agent)
+        _wire_turn_agent(authority, row['generation'], agent)
+        executed.append(row['request_id'])
+        if len(executed) == 1:
+            started.set()
+        await asyncio.wait_for(stop.wait(), 5)
+        return 'stopped' if agent.interrupted else 'done'
+    monkeypatch.setattr(session_finite, 'execute_finite_admission', execute)
+
+
+@pytest.mark.asyncio
+async def test_stop_leaves_the_session_idle_and_holds_post_stop_automation_until_the_next_user_message(tmp_path, monkeypatch):
+    """The UI Stop cancels every queued admission (the user's and the automation producers'), keeps
+    the cancelled automation text for the user's next turn, and marks a later background-process
+    completion as a note instead of starting a turn; the next user message releases the hold."""
+    db, authority, connection, live = _authority(tmp_path, monkeypatch, busy_mode='queue')
+    started, stop, executed, agents = asyncio.Event(), asyncio.Event(), [], []
+    _install_note_aware_turn(monkeypatch, authority, started, stop, executed, agents)
+
+    proc_id = '["completion","proc_e2e",1.0]'
+    cron_id = '["cron","route","job-e2e"]'
+    after_id = '["completion","proc_after",2.0]'
+    with db:
+        await _submit(connection, REF, 'run-1', 'first turn')
+        await asyncio.wait_for(started.wait(), 5)
+        for i in (1, 2):
+            await _submit(connection, REF, f'queued-{i}', f'queued message {i}')
+        _admit_automation_rows(authority, REF,
+            (proc_id, '[IMPORTANT: Background process proc_e2e completed.] RESULT_PROC',
+             {'display_kind': 'process_complete', 'display_text': 'Background Process Finished: proc_e2e'}),
+            (cron_id, '[Cronjob "E2E" output — scheduled job, not the user.] RESULT_CRON', {}))
+        queued = [r for r in authority.persistence.admissions.list(session_id='s') if r.status == 'queued']
+        assert len(queued) == 4
+
+        await connection.interrupt(REF, {'session_id': 's',
+                                         'execution_generation': authority._handle(REF).execution_generation})
+        rows = {r.request_id: (r.status, r.outcome)
+                for r in authority.persistence.admissions.list(session_id='s', pending_only=False)}
+        assert [rows[f'queued-{i}'] for i in (1, 2)] == [('terminal', 'cancelled')] * 2
+        assert rows[proc_id] == ('terminal', 'cancelled') and rows[cron_id] == ('terminal', 'cancelled')
+        assert live.stop_hold is True and len(live.stop_parked) == 2, live.stop_parked
+        stop.set()
+        await asyncio.wait_for(live.task, 5)
+        assert executed == ['run-1']
+        assert authority._handle(REF).execution_state == 'idle'
+
+        # A background process finishing after the Stop must not wake the session.
+        _admit_automation_rows(authority, REF,
+            (after_id, '[IMPORTANT: Background process proc_after completed.] RESULT_AFTER',
+             {'display_kind': 'process_complete', 'display_text': 'Background Process Finished: proc_after'}))
+        authority._schedule_admitted(REF)
+        row = None
+        for _ in range(250):
+            row = authority.persistence.admissions.find(principal_id='automation:route', session_id='s',
+                                                         request_id=after_id)
+            if row is not None and row.status == 'terminal':
+                break
+            await asyncio.sleep(0.02)
+        assert row is not None and row.status == 'terminal', 'the held completion was noted, not left queued'
+        if live.task is not None:
+            await asyncio.wait_for(live.task, 5)
+        assert executed == ['run-1'], 'no new turn started after the Stop'
+        assert authority._handle(REF).execution_state == 'idle'
+        assert len(_completion_notes(authority, 's', 'RESULT_AFTER')) == 1
+
+        # The user's next message releases the hold and carries the parked texts as context notes.
+        await _submit(connection, REF, 'after-stop', 'what did I miss?')
+        for _ in range(250):
+            if executed == ['run-1', 'after-stop']:
+                break
+            await asyncio.sleep(0.02)
+        assert executed == ['run-1', 'after-stop']
+        assert live.stop_hold is False and live.stop_parked == []
+        assert len(_completion_notes(authority, 's', 'RESULT_PROC')) == 1
+        assert len(_completion_notes(authority, 's', 'RESULT_CRON')) == 1
+        assert len(_completion_notes(authority, 's', 'RESULT_AFTER')) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_steered_message_after_stop_releases_the_hold(tmp_path, monkeypatch):
+    """In steer mode the user's next message can join the still-running turn; the hold ends then
+    too, so the next background completion is a turn again."""
+    db, authority, connection, live = _authority(tmp_path, monkeypatch, busy_mode='steer')
+    started, stop, executed, agents = asyncio.Event(), asyncio.Event(), [], []
+    _install_turn(monkeypatch, authority, started, stop, executed, agents, interrupt_releases=False)
+
+    with db:
+        await _submit(connection, REF, 'run-1', 'first turn')
+        await asyncio.wait_for(started.wait(), 5)
+        await authority.interrupt(connection.actor, REF, authority._handle(REF).execution_generation,
+                                  cancel_queued=True)
+        assert live.stop_hold is True
+        receipt = await _submit(connection, REF, 'steer-after-stop', 'actually do X')
+        row = authority.persistence.admissions.get(admission_id=receipt['admission_id'])
+        assert row.outcome == 'steering'
+        assert live.stop_hold is False
+        assert agents[0].steers == [('actually do X', receipt['admission_id'])]
+        stop.set()
+        await asyncio.wait_for(authority.sessions['s'].task, 5)

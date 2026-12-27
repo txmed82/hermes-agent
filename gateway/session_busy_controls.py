@@ -33,27 +33,27 @@ def session_busy_mode(authority, ref):
     live = authority.sessions.get(ref.session_id)
     if live is None:
         return None
+    from gateway.session_policy import policy_for_source
+    try:
+        policy = policy_for_source(authority.runner, live.source)
+    except Exception:
+        policy = None
+    # Main's TUI defaulted to ``queue`` (``ui-tui/src/app/useConfigSync.ts`` TUI_BUSY_DEFAULT): in a
+    # full-screen composer the next prompt is authored while the agent streams, and an unintended
+    # interrupt loses work. Only an explicit ``display.busy_input_mode`` overrides it; every other
+    # surface keeps the framework default ``interrupt``. The session override written through
+    # ``session.busy_config`` is validated against the same fallback, as the old busy_config did.
+    fallback = 'queue' if policy is not None and getattr(policy, 'source', None) == 'tui' else 'interrupt'
     value = getattr(live, 'busy_input_mode', None)
-    fallback = 'interrupt'
     if value is None:
-        from gateway.session_policy import policy_for_source
-        try:
-            policy = policy_for_source(authority.runner, live.source)
-        except Exception:
-            policy = None
-        # Main's TUI defaulted to ``queue`` (``ui-tui/src/app/useConfigSync.ts`` TUI_BUSY_DEFAULT): in a
-        # full-screen composer the next prompt is authored while the agent streams, and an unintended
-        # interrupt loses work. Only an explicit ``display.busy_input_mode`` overrides it; every other
-        # surface keeps the framework default ``interrupt``.
-        fallback = 'queue' if policy is not None and getattr(policy, 'source', None) == 'tui' else 'interrupt'
         if policy is not None:
             display = policy.config().get('display') or {}
             value = display.get('busy_input_mode') or fallback
         else:
             effective = getattr(authority.runner, '_effective_busy_input_mode', None)
             value = effective(live.source) if callable(effective) else fallback
-        if value not in ('interrupt', 'steer', 'queue'):
-            value = fallback
+    if value not in ('interrupt', 'steer', 'queue'):
+        value = fallback
     return value
 
 
