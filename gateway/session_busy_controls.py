@@ -27,6 +27,36 @@ def authorize(connection, ref, params, capability):
             raise AuthorityRefusal('profile_mismatch')
 
 
+def session_busy_mode(authority, ref):
+    """``display.busy_input_mode`` for this session: the session override, else the launch policy's
+    display setting, else the runner's per-source mode. None when the session is not live here."""
+    live = authority.sessions.get(ref.session_id)
+    if live is None:
+        return None
+    value = getattr(live, 'busy_input_mode', None)
+    fallback = 'interrupt'
+    if value is None:
+        from gateway.session_policy import policy_for_source
+        try:
+            policy = policy_for_source(authority.runner, live.source)
+        except Exception:
+            policy = None
+        # Main's TUI defaulted to ``queue`` (``ui-tui/src/app/useConfigSync.ts`` TUI_BUSY_DEFAULT): in a
+        # full-screen composer the next prompt is authored while the agent streams, and an unintended
+        # interrupt loses work. Only an explicit ``display.busy_input_mode`` overrides it; every other
+        # surface keeps the framework default ``interrupt``.
+        fallback = 'queue' if policy is not None and getattr(policy, 'source', None) == 'tui' else 'interrupt'
+        if policy is not None:
+            display = policy.config().get('display') or {}
+            value = display.get('busy_input_mode') or fallback
+        else:
+            effective = getattr(authority.runner, '_effective_busy_input_mode', None)
+            value = effective(live.source) if callable(effective) else fallback
+        if value not in ('interrupt', 'steer', 'queue'):
+            value = fallback
+    return value
+
+
 async def busy_config(connection, ref, params, *, write=False):
     if write and params.get('key') == 'model':
         # The legacy picker verb. On the owner a model pick is ``session.mutate`` operation=model
@@ -52,20 +82,7 @@ async def busy_config(connection, ref, params, *, write=False):
         # UI negotiation is not a settings write and must not rebuild frozen
         # launch policy, toolsets, history, or the retained AIAgent.
         live.busy_input_mode = params['value']
-    value = getattr(live, 'busy_input_mode', None)
-    if value is None:
-        from gateway.session_policy import policy_for_source
-        policy = policy_for_source(authority.runner, live.source)
-        # Main's TUI defaulted to ``queue`` (``ui-tui/src/app/useConfigSync.ts`` TUI_BUSY_DEFAULT): in a
-        # full-screen composer the next prompt is authored while the agent streams, and an unintended
-        # interrupt loses work. Only an explicit ``display.busy_input_mode`` overrides it; every other
-        # surface keeps the framework default ``interrupt``.
-        fallback = 'queue' if policy is not None and getattr(policy, 'source', None) == 'tui' else 'interrupt'
-        display = (policy.config().get('display') or {}) if policy else {}
-        value = (display.get('busy_input_mode') or fallback if policy else
-                 authority.runner._effective_busy_input_mode(live.source))
-        if value not in ('interrupt', 'steer', 'queue'):
-            value = fallback
+    value = session_busy_mode(authority, ref)
     return {'key': 'busy', 'value': value, 'scope': 'session'}
 
 

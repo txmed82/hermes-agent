@@ -931,7 +931,27 @@ class AuthorityConnection:
         if self.client is not None:
             # The owner stamps the turn with the connection's announced label; the wire cannot.
             payload['client'] = self.client
-        return Submission(request_id, ref, payload, 'queue')
+        return Submission(request_id, ref, payload, self._submission_intent(ref, params, payload))
+
+    def _submission_intent(self, ref, params, payload):
+        """A mid-turn prompt on a session whose busy mode is ``steer`` steers the running turn
+        instead of queueing a second turn behind it. Only plain text joins a running turn: a
+        submission carrying attachments, a finite run, a voice turn or a clarify batch keeps
+        its own queued turn."""
+        if (not isinstance(payload.get('text'), str) or not payload['text'].strip()
+                or params.get('display_kind') == 'hidden'
+                or 'attachments' in payload or payload.get('finite') is not None
+                or payload.get('voice_turn') is True or 'clarify_batch' in payload
+                or 'model_override' in payload or 'api_text' in payload):
+            return 'queue'
+        try:
+            handle = self.authority._handle(ref)
+        except Exception:
+            return 'queue'
+        if handle.execution_state != 'running':
+            return 'queue'
+        from gateway.session_busy_controls import session_busy_mode
+        return 'steer' if session_busy_mode(self.authority, ref) == 'steer' else 'queue'
 
     async def mutate(self, ref, params):
         from gateway.session_mutations import mutate_session
@@ -1004,7 +1024,10 @@ class AuthorityConnection:
         from gateway.session_managed_worker import interrupt_managed
         if interrupt_managed(self.authority, self.actor, ref, params.get('execution_generation')):
             return asdict(self.authority._handle(ref))
-        return asdict(await self.authority.interrupt(self.actor, ref, params.get('execution_generation')))
+        # A Stop from the UI owns the session: it cancels this principal's still-queued
+        # admissions too, so stopping one turn does not start the next queued message's turn.
+        return asdict(await self.authority.interrupt(self.actor, ref, params.get('execution_generation'),
+                                                     cancel_queued=True))
 
     def _resolve_response(self, frame):
         from gateway.session_presence import seen

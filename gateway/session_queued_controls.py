@@ -209,6 +209,55 @@ def publish_transfers(authority, ref, generation):
     authority._publish_pending(ref)  # an undelivered transfer is queued again
 
 
+async def transfer_admitted_steer(authority, ref, admission_id):
+    """Hand a just-admitted steer-intent prompt to the running claim (the same transfer
+    ``prompt.steer_queued`` makes). When the session is idle, still building its turn's agent or
+    has no steer seam, the admission stays queued and runs as its own turn in FIFO order."""
+    from gateway.session_authority import admission_row
+    from gateway.session_runtime_workers import tracked_write
+    admissions = authority_persistence(authority).admissions
+    row = await asyncio.to_thread(admissions.get, admission_id=admission_id)
+    if row is None:
+        raise AuthorityRefusal('not_found')
+    if row.status != 'queued':
+        return authority._receipt(admission_row(row))  # an exact retry of a steered row
+    handle = authority._handle(ref)
+    text = (row.payload or {}).get('text')
+    if handle.execution_state != 'running' or not isinstance(text, str) or not text.strip():
+        return authority._receipt(admission_row(row))
+    generation, live = handle.execution_generation, authority.sessions[ref.session_id]
+    session_id = ref.session_id
+    with live.event_stream.lock:
+        agent = _receiving_agent(authority, session_id, generation)
+        if agent is None:
+            return authority._receipt(admission_row(row))
+        _register(authority, session_id, generation, admission_id)
+    try:
+        committed, fresh = await tracked_write(authority, partial(
+            admissions.steer, epoch=authority.epoch, admission_id=admission_id, generation=generation))
+    except AuthorityRefusal:
+        # The running claim ended (or the row was claimed) before the transfer commit: the row
+        # keeps its queued place and runs as the next turn.
+        with live.event_stream.lock:
+            _unregister(authority, session_id, generation, admission_id)
+        current = await asyncio.to_thread(admissions.get, admission_id=admission_id)
+        return authority._receipt(admission_row(current))
+    if fresh:
+        with live.event_stream.lock:
+            delivered = _deliver(authority, session_id, generation, agent, admission_id, text)
+        if not delivered:
+            # The claim ended first: the text reached nobody, so the admission is queued again.
+            await tracked_write(authority, partial(admissions.revert_steer, epoch=authority.epoch,
+                                                   admission_id=admission_id, generation=generation))
+            with live.event_stream.lock:
+                _unregister(authority, session_id, generation, admission_id)
+            authority._publish_pending(ref)
+            current = await asyncio.to_thread(admissions.get, admission_id=admission_id)
+            return authority._receipt(admission_row(current))
+        authority._publish_pending(ref)  # its text is in the running turn, not a queued card
+    return authority._receipt(admission_row(committed))
+
+
 async def replace_queued(connection, ref, params):
     """Cancel the queued admission and admit the edit at the FIFO tail under a new identity, in one
     write. The replacement is bound to the admission it retired: an exact retry (same old admission,

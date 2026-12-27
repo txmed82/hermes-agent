@@ -762,7 +762,7 @@ class SessionAuthority:
     async def _submit(self, actor, request, *, received_at, queue_only=False, _kanban_card=None, replaces=None, supersedes=None,
                       api_target=None, hosted=None):
         self._require_admission_open(queue_only=queue_only)
-        if (request.intent != 'queue' or not {'text'} <= set(request.payload) <= {
+        if (not {'text'} <= set(request.payload) <= {
                 'text', 'attachments', 'finite', 'unattended', 'surface', 'voice_context', 'interrupted',
                 'voice_turn', 'display_kind', 'title_preview', 'turn_author', 'api_text', 'model_override', 'clarify_batch',
                 'client'}
@@ -799,6 +799,11 @@ class SessionAuthority:
             try:
                 from gateway.session_envelope import _encode_arrival
                 payload['ingress_arrival_v1'] = _encode_arrival(received_at)
+                duplicate = (self._queued_duplicate(store, actor, request, payload)
+                             if replaces is None and supersedes is None and api_target is None and hosted is None
+                             else None)
+                if duplicate is not None:
+                    return admission_row(duplicate)
                 row, _created = store.admissions.admit(
                     epoch=self.epoch, principal_id=actor.subject, session_id=request.ref.session_id,
                     request_id=request.request_id, payload=payload, intent=request.intent,
@@ -809,8 +814,34 @@ class SessionAuthority:
                 self._release_refused_capture(request, payload)
                 raise
         from gateway.session_runtime_workers import tracked_write
-        return await tracked_write(self, admit, then=partial(self._admitted, request.ref, None), ordered=True,
-                                   after=partial(self._schedule_admitted, request.ref))
+        # A steer intent is handed to the running claim right after this write; scheduling the
+        # drain first would let it claim the row as a new turn before the transfer runs.
+        receipt = await tracked_write(
+            self, admit, then=partial(self._admitted, request.ref, None), ordered=True,
+            after=None if request.intent == 'steer' else partial(self._schedule_admitted, request.ref))
+        if request.intent == 'steer':
+            from gateway.session_queued_controls import transfer_admitted_steer
+            receipt = await transfer_admitted_steer(self, request.ref, receipt.admission_id)
+            self._schedule_admitted(request.ref)
+        return receipt
+
+    def _queued_duplicate(self, store, actor, request, payload):
+        """A back-to-back repeat of the text already at the queue tail from this principal rides
+        that queued admission instead of running as a second turn (the slow-turn resend case).
+        Attachments and finite runs always keep their own admission."""
+        if request.intent != 'queue' or 'attachments_v1' in payload or payload.get('finite'):
+            return None
+        text = payload.get('text')
+        if not isinstance(text, str) or not text.strip():
+            return None
+        rows = store.admissions.list(session_id=request.ref.session_id)
+        tail = rows[-1] if rows else None
+        if (tail is None or tail.status != 'queued' or tail.intent != 'queue'
+                or tail.principal_id != actor.subject
+                or (tail.payload or {}).get('text') != text
+                or 'attachments_v1' in (tail.payload or {})):
+            return None
+        return tail
 
     def _release_refused_capture(self, request, payload):
         """A refused submission's captured bytes have no owner unless another admission holds the
@@ -854,6 +885,28 @@ class SessionAuthority:
             # its claim, so a receipt poller never replays events that lack the completion frame.
             row = live.settling.get(admission_id, row)
         return self._receipt(row)
+
+    async def _cancel_queued_for_stop(self, ref, actor):
+        """Cancel the actor's still-queued admissions on this session after a user Stop. Rows
+        that started or settled in between are left as they are; one failed write does not
+        stand between Stop and the interrupt."""
+        import logging
+        from gateway.owner_identity import same_owner
+        store = authority_persistence(self)
+        try:
+            pending = await asyncio.to_thread(store.admissions.list, session_id=ref.session_id)
+        except Exception:
+            logging.getLogger(__name__).exception('Stop could not list queued admissions for %s', ref.session_id)
+            return
+        for row in pending:
+            if row.status != 'queued' or not same_owner(row.principal_id, actor.subject):
+                continue
+            try:
+                await self._commit_cancel(ref, row.admission_id, row)
+            except AuthorityRefusal:
+                continue  # claimed or terminal since the read: its own turn/settlement owns it now
+            except Exception:
+                logging.getLogger(__name__).exception('Stop could not cancel queued admission %s', row.admission_id)
 
     async def cancel_queued(self, actor, ref, admission_id):
         before = await self.receipt(actor, ref, admission_id)
@@ -998,11 +1051,16 @@ class SessionAuthority:
         self._schedule(ref)
         return self._receipt(row)
 
-    async def interrupt(self, actor, ref, generation):
+    async def interrupt(self, actor, ref, generation, *, cancel_queued=False):
         self.authorize(actor, ref, 'session:control')
         handle = self._handle(ref)
         if handle.execution_generation != generation:
             raise AuthorityRefusal('stale_generation')
+        if cancel_queued:
+            # A user Stop takes the session back: pending queued admissions from this principal
+            # are cancelled first (while the running turn still holds the claim, so the drain
+            # cannot pick one up in between), leaving the session idle after the turn stops.
+            await self._cancel_queued_for_stop(ref, actor)
         live, agent = self.sessions[ref.session_id], None
         if handle.execution_state == 'running':
             # Latches are written under the lock adopt_agent takes on the executor thread, BEFORE the
