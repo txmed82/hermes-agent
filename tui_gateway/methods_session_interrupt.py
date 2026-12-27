@@ -95,6 +95,20 @@ def _(rid, params: dict) -> dict:
         sid = str(params.get("session_id") or "")
         _note_user_input(session)
         _note_turn_pause(session, params.get("resume") is True)
+        # ``resume`` (a host plugin pausing the turn to continue it itself) is not a hard Stop: the
+        # owner's interrupt would cancel its queued work, so keep that pause on the local path.
+        if not _session_uses_compute_host(session) and params.get("resume") is not True:
+            # The gateway's durable ledger may hold the running turn for this stored session while
+            # this legacy backend's own record is idle (Bot Chat turns forwarded by owner_forward):
+            # the owner's claim is the one a Stop must interrupt.
+            from tui_gateway import owner_forward
+            if owner_forward.forward_interrupt(session):
+                if session.get("running"):
+                    _interrupt_session_turn(sid, session)  # a local turn streaming alongside it too
+                with session["history_lock"]:
+                    active_marker_key = str(session.pop("_active_turn_marker_key", "") or "")
+                _retire_turn_marker(session, active_marker_key)
+                return _ok(rid, {"status": "interrupted"})
         if _session_uses_compute_host(session):
             with session["history_lock"]:
                 inflight_at_interrupt = session.get("inflight_turn")

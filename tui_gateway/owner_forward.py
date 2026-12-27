@@ -35,6 +35,8 @@ FORWARDABLE_LEDGER_STATES = frozenset({"started", "queued", "registered", "runni
 ADMIT_TIMEOUT_S = 30.0
 #: Ceiling on one relay; the owner keeps the work either way (it is durable).
 RELAY_TIMEOUT_S = 6 * 3600.0
+#: How long a Stop forwarded to the owner may take before the local interrupt is tried instead.
+INTERRUPT_ADMIT_TIMEOUT_S = 10.0
 #: How often an idle relay re-checks that its Desktop session still exists: a closed session
 #: releases the thread and the owner socket without waiting for the owner's next frame.
 RELAY_FINALIZE_POLL_S = 1.0
@@ -124,9 +126,12 @@ def _payload_for(event_type: str, payload: Any) -> dict | None:
 
 
 class _Relay:
-    def __init__(self, sid: str, session: dict, key: str, home: Path, endpoint, text: str, emit):
+    def __init__(self, sid: str, session: dict, key: str, home: Path, endpoint, text: str, emit,
+                 verb: str | None = None, compressing: bool = False):
         self.sid, self.session, self.key, self.home, self.text, self.emit = sid, session, key, home, text, emit
         self.endpoint, self.listed = endpoint, None
+        self.verb = verb
+        self.compressing = compressing
         self.admitted: Future = Future()
         self.request_id = "desktop-forward-" + uuid.uuid4().hex
 
@@ -145,6 +150,18 @@ class _Relay:
             # (8 MiB) closed the socket before prompt.submit (#145215, kvnloo).
             attached = await client.rpc("session.resume", session_id=self.key, omit_messages=True)
             target = str(attached.get("session_id") or self.key)
+            # A mid-turn prompt goes into the owner's RUNNING turn (session.steer / session.redirect,
+            # the same call the TUI and Desktop make) instead of waiting behind it in the FIFO. The
+            # owner's busy mode is authoritative (its session override wins over the profile default).
+            verb = await self._verb_for(client, target)
+            corrected = await self._correct(client, target, attached, verb)
+            if corrected is not None:
+                self.admitted.set_result(corrected)
+                # A folded-in message mints no admission of its own: wait for the running claim's
+                # completion (matched by the generation this relay steered into) and settle the
+                # client's bubble so it cannot stay "working" when it never saw that turn's frames.
+                await self._settle_after_correct(client, attached.get("execution_generation"))
+                return
             receipt = await self._submit(client, target)
             if receipt.get("voice_stopped") is True:
                 # TUI-26: the owner took a typed stop phrase as the end of its LOCAL voice chat and
@@ -158,6 +175,77 @@ class _Relay:
             logger.info("forwarded Desktop prompt for %s to the owner FIFO: admission=%s",
                         self.key, admission_id)
             await self._relay(client, admission_id)
+
+    async def _verb_for(self, client, target: str) -> str | None:
+        """The correction verb the OWNER's session uses: its ``config.get key=busy`` answer (session
+        override, else the owner profile's display.busy_input_mode). Falls back to the verb from this
+        backend's config when an older owner does not answer. A compression in flight demotes both to
+        queue (a correction reaching the provider mid-compression aborts it, #61042)."""
+        verb = self.verb
+        try:
+            reply = await client.rpc("config.get", session_id=target, key="busy")
+        except Exception as exc:  # health: allow BLE001 -- an older/refusing owner keeps the local verb
+            logger.debug("owner busy mode read failed for %s: %s", self.key, exc)
+        else:
+            mode = reply.get("value") if isinstance(reply, dict) else None
+            if mode in ("steer", "interrupt", "queue"):
+                verb = {"steer": "steer", "interrupt": "redirect"}.get(mode)
+        return None if (verb and self.compressing) else verb
+
+    async def _correct(self, client, target: str, attached: dict, verb: str | None):
+        """Hand this prompt to the owner's running turn: ``{"status": "steered"|"redirected"}`` when
+        the owner accepted it, None when there is no running turn, the busy mode is queue, or the owner
+        refused (the caller then queues it in the owner's FIFO). The owner's ``session.steer`` answers
+        ``status: queued`` on acceptance; ``rejected`` (no live agent / stale generation) or any
+        refusal error falls back to the queue, never drops the text."""
+        if verb is None or attached.get("running") is not True:
+            return None
+        generation = attached.get("execution_generation")
+        if type(generation) is not int:
+            return None
+        try:
+            reply = await client.rpc(f"session.{verb}", session_id=target, text=self.text,
+                                     execution_generation=generation)
+        except Exception as exc:  # health: allow BLE001 -- any refusal falls back to the FIFO queue
+            logger.info("owner %s failed for %s; queueing the prompt instead: %s", verb, self.key, exc)
+            return None
+        if not isinstance(reply, dict):
+            return None
+        status = reply.get("status")
+        if verb == "steer" and status in ("queued", "steered"):
+            return {"status": "steered", "text": self.text}
+        if verb == "redirect" and status == "redirected":
+            return {"status": "redirected", "text": self.text}
+        return None
+
+    async def _settle_after_correct(self, client, generation) -> None:
+        """Wait for the running turn this prompt joined to finish, then emit an empty completion.
+
+        The steered text creates no admission, so the running claim's own ``message.complete`` (its
+        frame carries that claim's ``execution_generation``; a queued-admission settlement frame
+        does not) is the terminal event. The empty completion only settles the client's bubble: the
+        client re-reads the stored transcript there (Pantheon and Desktop both do), and a turn the
+        same connection already relays still delivers its real completion separately."""
+        settled = False
+        try:
+            async with asyncio.timeout(RELAY_TIMEOUT_S):
+                while not settled and not self.session.get("_finalized"):
+                    try:
+                        async with asyncio.timeout(RELAY_FINALIZE_POLL_S):
+                            frame = await client.events.get()
+                    except TimeoutError:
+                        continue
+                    if isinstance(frame, BaseException):
+                        return
+                    params = frame.get("params") if isinstance(frame, dict) else None
+                    if (not isinstance(params, dict) or params.get("type") != "message.complete"
+                            or params.get("execution_generation") != generation):
+                        continue
+                    self.emit("message.complete", self.sid, {"text": ""})
+                    settled = True
+        finally:
+            if not settled and not self.session.get("_finalized"):
+                self.emit("message.complete", self.sid, {"text": ""})
 
     async def _submit(self, client, target: str) -> dict:
         """``prompt.submit`` on the owner. Once the request is handed to the socket, only a received
@@ -238,8 +326,19 @@ def forward_rpc(home: Path, endpoint, method: str, params: dict) -> Any:
     return asyncio.run(call())
 
 
+def _correction_verb(server, session: dict) -> str | None:
+    """The owner correction verb for a mid-turn prompt: the same busy-input mode this backend's own
+    ``_handle_busy_submit`` would apply (``display.busy_input_mode``), demoted to queue while a
+    compression is in flight (a correction reaching the provider mid-compression aborts it, #61042).
+    """
+    mode = server._load_busy_input_mode()
+    if mode in ("steer", "interrupt") and server._session_compression_in_flight(session):
+        mode = "queue"
+    return {"steer": "steer", "interrupt": "redirect"}.get(mode)
+
+
 def forward_prompt(sid: str, session: dict, text: str, *, emit=None, home: Path | None = None) -> dict:
-    """Admit ``text`` into the owner's FIFO for this session; the owner's receipt.
+    """Admit ``text`` into the owner's FIFO for this session, or steer its running turn; the owner's receipt.
 
     Raises ``OwnerNotRunning`` when no gateway serves the home, ``OwnerUnavailable`` (or the
     client's refusal) when the owner did not take it, and ``OwnerUnconfirmed`` when the prompt may
@@ -249,10 +348,69 @@ def forward_prompt(sid: str, session: dict, text: str, *, emit=None, home: Path 
     if not key:
         raise OwnerUnavailable("the chat has no stored session yet")
     home = Path(home or session.get("profile_home") or server._hermes_home).resolve()
-    relay = _Relay(sid, session, key, home, discover_owner(home), text, emit or server._emit)
+    relay = _Relay(sid, session, key, home, discover_owner(home), text, emit or server._emit,
+                   verb=_correction_verb(server, session),
+                   compressing=server._session_compression_in_flight(session))
     from agent.memory_provider import spawn_context_thread
     spawn_context_thread(relay.run, name=f"owner-forward-{key[:24]}").start()
     try:
         return relay.admitted.result(timeout=ADMIT_TIMEOUT_S)
     except FutureTimeout as exc:
         raise OwnerUnconfirmed("the gateway did not confirm it in time") from exc
+
+
+def forward_interrupt(session: dict, *, home: Path | None = None) -> bool:
+    """Stop the turn the gateway owner is running for this stored session (a user Stop).
+
+    A legacy backend's own record is idle while the gateway's ledger holds ``started`` work for the
+    same session (Bot Chat turns, admitted through this module): its local ``session.interrupt``
+    would stop nothing. Dial the owner, read its running generation and interrupt that claim — the
+    same RPC a client attached to the owner sends, so the owner's Stop semantics (cancel queued
+    admissions, release the running turn) apply. True when the owner's running turn was interrupted.
+    """
+    from tui_gateway import server
+    key = str(session.get("session_key") or "")
+    if not key:
+        return False
+    status, unreadable = server._canonical_ledger_pending(session)
+    # The ledger's pending status does not name the running head (a queued row can sort first, and
+    # a worker execution reports other states), so any pending work is worth a look; the owner's
+    # own resume answer says whether a turn is running. An unreadable ledger also tries the owner:
+    # failing open to the idle local interrupt is the bug this forward exists to fix.
+    if status is None and not unreadable:
+        return False
+    home = Path(home or session.get("profile_home") or server._hermes_home).resolve()
+
+    async def stop() -> bool:
+        endpoint = await asyncio.to_thread(discover_owner, home)
+        async with connect_owner(home, endpoint) as client:
+            # read-only attach (no transcript): running state plus the claim's generation
+            attached = await client.rpc("session.resume", session_id=key, omit_messages=True)
+            generation = attached.get("execution_generation")
+            if type(generation) is not int:
+                return False
+            target = str(attached.get("session_id") or key)
+            # The owner's UI Stop also cancels the queued admissions it holds (and parks automation
+            # wakes); a queued-only workload is therefore stopped here too, not left scheduled.
+            await client.rpc("session.interrupt", session_id=target, execution_generation=generation)
+            return True
+
+    result: dict = {}
+
+    def run() -> None:
+        try:
+            result["interrupted"] = asyncio.run(asyncio.wait_for(stop(), timeout=INTERRUPT_ADMIT_TIMEOUT_S))
+        except Exception as exc:  # health: allow BLE001 -- logged; the caller falls back to the local interrupt
+            result["error"] = exc
+
+    from agent.memory_provider import spawn_context_thread
+    worker = spawn_context_thread(run, name=f"owner-interrupt-{key[:24]}")
+    worker.start()
+    worker.join(timeout=INTERRUPT_ADMIT_TIMEOUT_S + 1.0)
+    if worker.is_alive():
+        logger.warning("owner interrupt forward for %s timed out", key)
+        return False
+    if "error" in result:
+        logger.warning("owner interrupt forward failed for %s: %s", key, result["error"])
+        return False
+    return result.get("interrupted") is True
