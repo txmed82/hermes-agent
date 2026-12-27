@@ -908,8 +908,9 @@ class AuthorityConnection:
         from tui_gateway import server
         return await asyncio.to_thread(server._consume_typed_stop_phrase, text, ref.session_id, emit=False)
 
-    async def submission(self, ref, params):
-        """The admission a ``prompt.submit``-shaped request asks for (``prompt.replace_queued`` too)."""
+    async def submission(self, ref, params, *, allow_steer=True):
+        """The admission a ``prompt.submit``-shaped request asks for (``prompt.replace_queued`` too).
+        ``allow_steer=False`` keeps the replacement at the FIFO tail (the replace verb's contract)."""
         if ref.session_id not in self.subscriptions:
             raise AuthorityRefusal('permission_denied')
         forbidden = set(params) - {'session_id', 'text', 'submission_id', 'input_id', 'queued', 'attachments', 'finite', 'unattended',
@@ -931,7 +932,8 @@ class AuthorityConnection:
         if self.client is not None:
             # The owner stamps the turn with the connection's announced label; the wire cannot.
             payload['client'] = self.client
-        return Submission(request_id, ref, payload, await self._submission_intent(ref, params, payload))
+        intent = await self._submission_intent(ref, params, payload) if allow_steer else 'queue'
+        return Submission(request_id, ref, payload, intent)
 
     async def _submission_intent(self, ref, params, payload):
         """A mid-turn prompt on a session whose busy mode is ``steer`` steers the running turn
@@ -946,7 +948,7 @@ class AuthorityConnection:
             return 'queue'
         try:
             handle = await asyncio.to_thread(self.authority._handle, ref)
-        except Exception:
+        except AuthorityRefusal:
             return 'queue'
         if handle.execution_state != 'running':
             return 'queue'
@@ -1022,15 +1024,19 @@ class AuthorityConnection:
             self.actor, ref, params['admission_id'], params['execution_generation']))
 
     async def interrupt(self, ref, params, *, cancel_queued=True):
-        from gateway.session_managed_worker import interrupt_managed
-        if interrupt_managed(self.authority, self.actor, ref, params.get('execution_generation')):
+        from gateway.session_managed_worker import managed_interrupt_worker
+        generation = params.get('execution_generation')
+        worker = managed_interrupt_worker(self.authority, self.actor, ref, generation)
+        if worker is not None:
+            # Queue first, then send the worker its stop: a claimed replacement would start a turn.
             if cancel_queued:
                 await self.authority._cancel_queued_for_stop(ref, self.actor)
+            worker.control({'type': 'stop'})
             return asdict(self.authority._handle(ref))
         # A Stop from the UI owns the session: it cancels this principal's still-queued
         # admissions too, so stopping one turn does not start the next queued message's turn.
         # prompt.cancel stops one named admission and passes cancel_queued=False.
-        return asdict(await self.authority.interrupt(self.actor, ref, params.get('execution_generation'),
+        return asdict(await self.authority.interrupt(self.actor, ref, generation,
                                                      cancel_queued=cancel_queued))
 
     def _resolve_response(self, frame):

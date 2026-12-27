@@ -941,28 +941,32 @@ class SessionAuthority:
         import logging
         from gateway.owner_identity import same_owner
         store = authority_persistence(self)
-        try:
-            pending = await asyncio.to_thread(store.admissions.list, session_id=ref.session_id)
-        except Exception:
-            logging.getLogger(__name__).exception('Stop could not list queued admissions for %s', ref.session_id)
-            return
-        from gateway.session_ingress_media import release_admission_media
-        for row in pending:
-            if row.status != 'queued' or not same_owner(row.principal_id, actor.subject):
-                continue
+        live = self.sessions.get(ref.session_id)
+        # Hold the submit lock for the list-and-cancel: a concurrent admission lands either before
+        # this read (and is cancelled) or after the Stop (a post-Stop input).
+        async with (live.mutation_lock if live is not None else contextlib.nullcontext()):
             try:
-                cancelled = await self._commit_cancel(ref, row.admission_id, row)
-            except AuthorityRefusal:
-                continue  # claimed or terminal since the read: its own turn/settlement owns it now
+                pending = await asyncio.to_thread(store.admissions.list, session_id=ref.session_id)
             except Exception:
-                logging.getLogger(__name__).exception('Stop could not cancel queued admission %s', row.admission_id)
-                continue
-            if (cancelled['status'], cancelled['outcome']) != ('terminal', 'cancelled'):
-                continue
-            try:  # the per-row cancel's media release, as cancel_queued and _refuse_head do
-                await asyncio.to_thread(release_admission_media, store, row.admission_id)
-            except Exception:
-                logging.getLogger(__name__).exception('Stop could not release media for %s', row.admission_id)
+                logging.getLogger(__name__).exception('Stop could not list queued admissions for %s', ref.session_id)
+                return
+            from gateway.session_ingress_media import release_admission_media
+            for row in pending:
+                if row.status != 'queued' or not same_owner(row.principal_id, actor.subject):
+                    continue
+                try:
+                    cancelled = await self._commit_cancel(ref, row.admission_id, row)
+                except AuthorityRefusal:
+                    continue  # claimed or terminal since the read: its own turn/settlement owns it now
+                except Exception:
+                    logging.getLogger(__name__).exception('Stop could not cancel queued admission %s', row.admission_id)
+                    continue
+                if (cancelled['status'], cancelled['outcome']) != ('terminal', 'cancelled'):
+                    continue
+                try:  # the per-row cancel's media release, as cancel_queued and _refuse_head do
+                    await asyncio.to_thread(release_admission_media, store, row.admission_id)
+                except Exception:
+                    logging.getLogger(__name__).exception('Stop could not release media for %s', row.admission_id)
 
     async def cancel_queued(self, actor, ref, admission_id):
         before = await self.receipt(actor, ref, admission_id)

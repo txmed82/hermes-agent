@@ -250,3 +250,31 @@ async def test_identical_text_with_a_different_presentation_keeps_its_own_admiss
         assert len(queued) == 2
         stop.set()
         await asyncio.wait_for(authority.sessions['s'].task, 5)
+
+
+@pytest.mark.asyncio
+async def test_replace_queued_in_steer_mode_keeps_the_replacement_queued(tmp_path, monkeypatch):
+    """prompt.replace_queued's contract is an edited queued turn at the FIFO tail, not a steer."""
+    from gateway.session_queued_controls import replace_queued
+    from tests.gateway.test_prompt_queued_controls import interactive
+
+    db, authority, connection, live = _authority(tmp_path, monkeypatch, busy_mode='steer')
+    interactive(authority.persistence)
+    started, stop, executed, agents = asyncio.Event(), asyncio.Event(), [], []
+    _install_turn(monkeypatch, authority, started, stop, executed, agents)
+
+    with db:
+        await _submit(connection, REF, 'run-1', 'first turn')
+        await asyncio.wait_for(started.wait(), 5)
+        original, _created = authority.persistence.admissions.admit(
+            epoch=authority.epoch, principal_id=connection.actor.subject, session_id='s',
+            request_id='queued-1', payload={'text': 'draft'}, intent='queue')
+        replacement = await replace_queued(connection, REF, {
+            'session_id': 's', 'admission_id': original.admission_id,
+            'submission_id': 'edit-1', 'text': 'edited draft'})
+        row = authority.persistence.admissions.get(admission_id=replacement['admission_id'])
+        assert (row.intent, row.status) == ('queue', 'queued')
+        assert agents[0].steers == [], 'the replacement must not steer the live turn'
+        stop.set()
+        await asyncio.wait_for(authority.sessions['s'].task, 5)
+        assert executed == ['run-1', 'edit-1']
