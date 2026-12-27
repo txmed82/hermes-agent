@@ -89,6 +89,98 @@ def test_a_finite_run_creates_mains_oneshot_session_so_bare_c_finds_it(store, mo
     assert client.calls[-1][1]["source"] == "cli"
 
 
+class DescribingClient(FakeClient):
+    """An owner that advertises its create contract, as the live gateway's ``runtime.describe`` does."""
+
+    def __init__(self, sources):
+        super().__init__()
+        self.sources = list(sources)
+
+    async def rpc(self, method, *, _timeout=None, **params):
+        if method == "runtime.describe":
+            self.calls.append((method, params))
+            return {"session_create": {"sources": self.sources, "parameters": ["cwd", "source", "row_cwd"]}}
+        return await super().rpc(method, _timeout=_timeout, **params)
+
+
+def _store_for(client):
+    @asynccontextmanager
+    async def connect():
+        yield client
+    conn = GatewayConnection(connect=connect)
+    conn.start(5)
+    return GatewaySessionStore(conn), conn
+
+
+LIVE_SOURCES = ["acp", "cli", "gui", "oneshot", "tool", "tui"]
+
+
+@pytest.mark.parametrize("advertised", [LIVE_SOURCES, None])
+@pytest.mark.parametrize("inherited", ["local", "unknown", "telegram", "kanban", "a2a"])
+@pytest.mark.parametrize("single, expected", [("1", "oneshot"), ("", "cli")])
+def test_an_inherited_label_no_create_accepts_falls_back_to_the_cli_label(
+        monkeypatch, advertised, inherited, single, expected):
+    """`hermes chat -q` / `-Q` / `--oneshot` (and a plain `hermes`) run from a gateway-hosted chat's terminal
+    inherit that turn's HERMES_SESSION_SOURCE, ``local`` (the terminal tool bridges the session env). The
+    create sent it as the new session's label, the owner's wire contract refused ``source`` with
+    ``invalid_params``, and every headless chat started from a chat failed before its first model call.
+    A label this launch did not type is not the child's own surface: it creates under the CLI's."""
+    monkeypatch.setenv("HERMES_SESSION_SOURCE", inherited)
+    monkeypatch.delenv("HERMES_SESSION_SOURCE_EXPLICIT", raising=False)
+    monkeypatch.setenv("HERMES_SINGLE_QUERY_SESSION", single)
+    client = DescribingClient(advertised) if advertised is not None else FakeClient()
+    db, conn = _store_for(client)
+    try:
+        assert db.open_session(cli(), {}) == "local-new"
+    finally:
+        conn.close()
+    create = [params for method, params in client.calls if method == "session.create"]
+    assert [params["source"] for params in create] == [expected]
+
+
+@pytest.mark.parametrize("inherited", ["cli", "tool", "gui", "acp"])
+def test_an_inherited_creating_surface_is_still_sent(monkeypatch, inherited):
+    """Integrations that label their children on purpose (``--source tool`` exported to a script) keep it."""
+    monkeypatch.setenv("HERMES_SESSION_SOURCE", inherited)
+    monkeypatch.delenv("HERMES_SESSION_SOURCE_EXPLICIT", raising=False)
+    monkeypatch.delenv("HERMES_SINGLE_QUERY_SESSION", raising=False)
+    client = DescribingClient(LIVE_SOURCES)
+    db, conn = _store_for(client)
+    try:
+        db.open_session(cli(), {})
+    finally:
+        conn.close()
+    assert [p["source"] for m, p in client.calls if m == "session.create"] == [inherited]
+
+
+def test_a_finite_run_against_an_owner_without_oneshot_creates_as_cli(monkeypatch):
+    """An older owner that does not list ``oneshot`` stores the fallback as ``cli``, as `hermes chat`'s own path does."""
+    monkeypatch.setenv("HERMES_SESSION_SOURCE", "local")
+    monkeypatch.delenv("HERMES_SESSION_SOURCE_EXPLICIT", raising=False)
+    monkeypatch.setenv("HERMES_SINGLE_QUERY_SESSION", "1")
+    client = DescribingClient(["acp", "cli", "gui", "tool", "tui"])
+    db, conn = _store_for(client)
+    try:
+        db.open_session(cli(), {})
+    finally:
+        conn.close()
+    assert [p["source"] for m, p in client.calls if m == "session.create"] == ["cli"]
+
+
+def test_a_typed_source_flag_is_sent_as_typed(monkeypatch):
+    """`--source local` is the user's own pick: the owner's named refusal is the answer, not a silent relabel."""
+    monkeypatch.setenv("HERMES_SESSION_SOURCE", "local")
+    monkeypatch.setenv("HERMES_SESSION_SOURCE_EXPLICIT", "1")
+    monkeypatch.setenv("HERMES_SINGLE_QUERY_SESSION", "1")
+    client = DescribingClient(LIVE_SOURCES)
+    db, conn = _store_for(client)
+    try:
+        db.open_session(cli(), {})
+    finally:
+        conn.close()
+    assert [p["source"] for m, p in client.calls if m == "session.create"] == ["local"]
+
+
 def test_resume_attaches_and_unknown_target_is_left_to_mains_not_found_path(store):
     db, client = store
     assert db.open_session(cli("local-old", resumed=True)) == "local-old"

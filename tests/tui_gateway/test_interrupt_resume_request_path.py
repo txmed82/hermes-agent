@@ -133,4 +133,5 @@ def test_a_gateway_owned_socket_refuses_resume_as_an_unknown_key(extra):
     reply = asyncio.run(connection.dispatch(pause_frame("gateway-owned", **extra)))
 
     assert reply["error"]["code"] == 4001, reply
-    assert reply["error"]["data"] == {"reason": "invalid_params", "fields": ["resume"]}
+    assert reply["error"]["data"] == {"reason": "invalid_params", "field": "resume",
+                                      "detail": "Extra inputs are not permitted", "fields": ["resume"]}

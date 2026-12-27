@@ -66,3 +66,28 @@ def test_oneshot_keeps_explicit_source_flag(monkeypatch, explicit):
     monkeypatch.setenv("HERMES_SINGLE_QUERY_SESSION", "1")
 
     assert session_source_for("cli") == explicit
+
+
+def test_create_labels_are_the_gateways_creating_surfaces():
+    """The client's fallback vocabulary is the owner's: its policy table and the wire literal."""
+    import typing
+
+    from agent.session_source import CREATE_LABELS
+    from gateway.session_policy import SURFACES
+    from tui_gateway.contracts.canonical_sessions import CanonicalCreateParams
+
+    literal = typing.get_args(CanonicalCreateParams.model_fields["source"].annotation)
+    assert CREATE_LABELS == frozenset(SURFACES) == frozenset(literal)
+
+
+@pytest.mark.parametrize("inherited, single, expected", [
+    ("local", "1", "oneshot"), ("local", "", "cli"), ("telegram", "1", "oneshot"), ("desktop", "", "gui"),
+    ("tool", "1", "tool"), ("", "1", "oneshot"), ("", "", "cli"),
+])
+def test_cli_create_label_drops_only_a_label_no_create_takes(monkeypatch, inherited, single, expected):
+    from agent.session_source import cli_create_label
+
+    monkeypatch.setenv("HERMES_SESSION_SOURCE", inherited)
+    monkeypatch.delenv("HERMES_SESSION_SOURCE_EXPLICIT", raising=False)
+    monkeypatch.setenv("HERMES_SINGLE_QUERY_SESSION", single)
+    assert cli_create_label() == expected
