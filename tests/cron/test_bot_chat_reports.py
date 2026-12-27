@@ -88,6 +88,11 @@ async def test_final_reaches_latest_and_display_but_not_model(chat, monkeypatch)
             assert note['stored_role'] == 'system'
         assert 'Light rain' in note['content'] and secret not in str(note) and 'private trace' not in str(note)
         assert note['display_metadata']['execution_id'] == key
+    default = await sessions.get_session_messages(ref.session_id, None, None, 0, None, False, False)
+    assert default['pagination']['order'] == 'latest'
+    assert default['messages'][0]['role'] == 'assistant'
+    oldest = await sessions.get_session_messages(ref.session_id, None, 50, 0, None, False, False)
+    assert oldest['messages'][0]['role'] == 'system'
     full = await sessions.get_session_messages(ref.session_id, None, 50, 0, 'latest', False, True)
     assert full['messages'][0]['role'] == 'system'
     history = db.messages.read_resume_conversations(ref.session_id)

@@ -19,7 +19,9 @@ from persistence.sqlite._schema_ddl import (
 )
 from persistence.sqlite.conversation._store.sql_common import _COMPRESSION_LOCK_ROW_SQL, _ENDED_ROW_SQL, _in_one_read, _placeholders
 from functools import partial
-from persistence.sqlite.conversation._store.compaction_display import later_tool_copy_ids, not_a_later_tool_copy_sql
+from persistence.sqlite.conversation._store.compaction_display import (
+    later_tool_copy_ids, not_a_later_tool_copy_sql, position_lineage_reports,
+)
 from persistence.sqlite.conversation._store.replayed_user import (
     _canonical_replayed_user_content, _exact_replayed_user_clone_key, _find_duplicate_replayed_user_message,
 )
@@ -1401,6 +1403,8 @@ def get_messages(holder: StoreHolder, session_id: str, include_inactive: bool = 
         sql = _lineage_rows_sql("*", session_ids, active_clause)
         rows = _dedupe_display_generations(holder, _display_set(holder, sql, session_ids) if display
                                            else holder._read_all(sql, session_ids), drop_removed=display)
+        if include_reports and not (include_compacted or include_inactive):
+            rows = position_lineage_reports(rows)
         rows = rows[::-1][offset:][:limit][::-1] if latest else rows[offset:][:limit]
     elif include_compacted and not include_inactive and _ensure_display_order(holder, session_id):
         # _read_retrying_ioerr: mode=ro pooled readers see a transient IOERR mid-checkpoint (#100871).

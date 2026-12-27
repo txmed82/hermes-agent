@@ -20,6 +20,28 @@ def not_a_later_tool_copy_sql(alias: str) -> str:
             f"AND +original.display_order < {alias}.display_order AND {_ORIGINAL_VISIBLE_SQL}))")
 
 
+def position_lineage_reports(rows: list[Any]) -> list[Any]:
+    """Merged reads already deduplicated the turns. Move passive reports only,
+    after any later copies of earlier turns in the report's own segment.
+    Keep the merged order of all other rows, including cross-segment copies.
+    """
+    if not rows or "display_order" not in rows[0].keys():
+        return rows
+    positions = {}
+    for i, report in enumerate(rows):
+        if report["active"] or report["display_kind"] != "cron_report":
+            continue
+        for j in range(len(rows) - 1, i, -1):
+            row = rows[j]
+            if (row["active"] and row["session_id"] == report["session_id"]
+                    and (row["display_order"] or row["id"]) < report["id"]):
+                positions[i] = j
+                break
+    if not positions:
+        return rows
+    return [rows[i] for i in sorted(range(len(rows)), key=lambda i: (positions.get(i, i), i in positions))]
+
+
 def later_tool_copy_ids(db: Any, rows: Iterable[Any]) -> set[int]:
     """Python twin of :func:`not_a_later_tool_copy_sql` over display-set *rows*: the ids it skips.
     Empty when the rows carry no slot (``display_order``) or archive flag (``compacted``)."""

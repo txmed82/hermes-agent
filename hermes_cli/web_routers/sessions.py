@@ -812,15 +812,15 @@ async def get_session_messages(
     if order not in (None, "oldest", "latest"):
         raise HTTPException(status_code=400, detail="order must be one of: oldest, latest")
 
+    # Explicit pagination anchors at the start; the default view is the latest page.
+    default_page = limit is None
+    latest_page = order == "latest" or (order is None and default_page)
+
     def _read(store):
         sid = _resolve_session_id(store, session_id)
         if not sid:
             return None
         sid = store.lineage.resolve_resume_target(sid)
-        # Always page (an omitted limit used to load whole transcripts). Explicit
-        # pagination anchors at the start; the default view is the latest page.
-        default_page = limit is None
-        latest_page = order == "latest" or (order is None and default_page)
         _limit = 500 if default_page else min(limit, 500)
         # Include compression-ancestor messages so the REST transcript
         # matches the gateway's session.resume (which uses
@@ -843,7 +843,7 @@ async def get_session_messages(
     # Lightweight chat clients discard system rows. Give a passive scheduled report
     # a visible bubble only on their text-only tail pages. Never change storage,
     # model history, or the archive used to count branchable conversation turns.
-    if order == "latest" and not inline_images and not include_compacted:
+    if latest_page and not inline_images and not include_compacted:
         for message in projected_messages:
             if (message.get("role") == "system" and message.get("display_kind") == "cron_report"
                     and message.get("compacted") and not message.get("active")):
