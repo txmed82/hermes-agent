@@ -5,8 +5,13 @@ generic deadline raised to clear it. The concurrent authorization gate serialize
 and bounds its lock acquire by the same human-wait ceiling.
 """
 
+import json
 import logging
 import threading
+from typing import Any
+
+from agent.display import redact_tool_args_for_display as _redact_tool_args_for_display
+from agent.interrupt_control import _ic_worker_tids
 
 logger = logging.getLogger(__name__)
 
@@ -142,3 +147,47 @@ class _ConcurrentToolAuthorizationGate:
     def excluded_seconds(self) -> float:
         """Return human-approval wait seconds accrued since the batch started."""
         return max(0.0, self._human_wait_seconds() - self._baseline_wait_seconds)
+
+
+def _preempt_deferred_for_human_prompt(agent) -> bool:
+    """True when the preempting tool thread is now parked on a pending approval/clarify prompt.
+
+    Pending prompts keep their existing handling: drop the preempt flag so the tool runs to its
+    normal result and the buffered steer lands at the next boundary (a prompt may also have been
+    published between steer()'s check and this poll)."""
+    if not getattr(agent, "_preempt_requested", False):
+        return False
+    waits = getattr(agent, "_steer_waits_for_human", None)
+    try:
+        if callable(waits) and waits():
+            agent._preempt_requested = False
+            from tools.context import consume_yield
+            for tid in _ic_worker_tids(agent):
+                consume_yield(tid)  # drop the yield asked for a preempt that was deferred
+            return True
+    except Exception:
+        logger.debug("human-prompt preempt check failed", exc_info=True)
+    return False
+
+
+def _preempted_tool_message(function_name: str, function_args: Any) -> str:
+    """The tool result a busy=steer preemption leaves for a call it stopped waiting on."""
+    safe_args = _redact_tool_args_for_display(function_name, function_args or {}) or function_args or {}
+    try:
+        detail = json.dumps(safe_args, ensure_ascii=False, default=str)
+    except (TypeError, ValueError):
+        detail = str(safe_args)
+    if len(detail) > 160:
+        detail = detail[:160] + "..."
+    if function_name == "delegate_task":
+        return (
+            "[Tool execution cancelled — delegate_task was cut off because the user sent a new message. "
+            "The delegated subagents are still running in the background; their result is not included in this "
+            "tool call (check them with delegate_task action='list'). Answer the user's new message first; "
+            "wait for or retry this work only if it still makes sense.]"
+        )
+    return (
+        f"[Tool execution cancelled — {function_name} was cut off because the user sent a new message. "
+        f"The call was still in progress ({detail}); its result is not included. "
+        f"Answer the user's new message first; resume or retry this work only if it still makes sense.]"
+    )

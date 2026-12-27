@@ -82,10 +82,6 @@ def _apply_active_turn_redirect(agent: Any, messages: list[dict[str, Any]], text
     agent._stream_needs_break = True
 
 
-
-
-
-
 def _anchors_current_turn(messages: Any, idx: Any, user_message: Any) -> bool:
     """True when ``messages[idx]`` is this turn's user row (verbatim, or its user-originated view)."""
     if not isinstance(idx, int) or not 0 <= idx < len(messages):
@@ -429,14 +425,20 @@ def begin_iteration(
             _turn_exit_reason=_turn_exit_reason,
         )
 
-    _redirect_text = agent._drain_pending_redirect()
-    if _redirect_text:
+    _bundle = getattr(agent, "_drain_pending_redirect_bundle", None)
+    if callable(_bundle):
+        _redirect_text, _priority_redirect, _redirect_tickets = _bundle()
+    else:
+        _redirect_text = agent._drain_pending_redirect()
         _priority_redirect = bool(getattr(agent, "_pending_redirect_from_steer", False))
-        agent._pending_redirect_from_steer = False
+        if _redirect_text:
+            agent._pending_redirect_from_steer = False
+        _redirect_tickets = []
+    if _redirect_text:
         _apply_active_turn_redirect(agent, messages, _redirect_text, priority=_priority_redirect)
-        _mark_tickets = getattr(agent, "_mark_pending_redirect_tickets", None)
+        _mark_tickets = getattr(agent, "_mark_redirect_tickets", None)
         if callable(_mark_tickets):
-            _mark_tickets(True)  # the correction is in the transcript now: transferred steers delivered
+            _mark_tickets(_redirect_tickets, True)  # the correction is in the transcript now
         if isinstance(original_user_message, str):
             original_user_message = (
                 f"{original_user_message}\n\n" f"User correction during the turn: {_redirect_text}"

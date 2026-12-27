@@ -358,18 +358,30 @@ class InterruptControlMixin:
                 _steer_fates(self)[ticket] = True  # text is handed back for the next user turn
         return text
 
-    def _take_steer_parts_for_redirect(self) -> Optional[str]:
-        """Move buffered steers into the redirect correction; ticket settlement waits for the append."""
+    def _take_steer_parts_for_redirect(self) -> tuple[Optional[str], list]:
+        """Move buffered steers out of the steer buffer; caller holds ``_pending_redirect_lock`` and
+        records the returned tickets against the pending redirect."""
         with _ic_lock(self, "_pending_steer_lock"):
             parts = _steer_parts(self)
             if not parts:
-                return None
+                return None, []
             _set_steer_parts(self, [])
             tickets = [ticket for ticket, _ in parts if ticket is not None]
-        if tickets:
-            pending = list(vars(self).get("_pending_redirect_tickets") or [])
-            vars(self)["_pending_redirect_tickets"] = pending + tickets
-        return "\n".join(text for _, text in parts) or None
+        return "\n".join(text for _, text in parts) or None, tickets
+
+    def _mark_redirect_tickets(self, tickets, consumed: bool) -> None:
+        for ticket in tickets or ():
+            _steer_fates(self)[ticket] = bool(consumed)
+
+    def _drain_pending_redirect_bundle(self) -> tuple[Optional[str], bool, list]:
+        """Atomically take the pending redirect text, its priority flag and its steer tickets."""
+        with _ic_lock(self, "_pending_redirect_lock"):
+            text = _ic_slot(self, "_pending_redirect_lock", "_pending_redirect")
+            priority = bool(getattr(self, "_pending_redirect_from_steer", False))
+            tickets = list(vars(self).pop("_pending_redirect_tickets", None) or [])
+            self._pending_redirect = None
+            self._pending_redirect_from_steer = False
+        return text, priority, tickets
 
     def _steer_waits_for_human(self) -> bool:
         """True while one of this turn's threads is blocked on a pending human prompt (approval,
@@ -397,7 +409,11 @@ class InterruptControlMixin:
         if getattr(self, "api_mode", None) == "codex_app_server":
             return False
         if getattr(self, "_interrupt_requested", False) and not getattr(self, "_pending_redirect", None):
-            return False
+            _hard = getattr(self, "_hard_interrupt_requested", None)
+            if (getattr(self, "_tool_interrupt_reason", None) is not None
+                    or getattr(self, "_interrupt_message", None) is not None
+                    or (_hard is not None and _hard.is_set())):
+                return False  # a real user/system Stop wins; transient internal flags do not block preempt
         if self._steer_waits_for_human():
             return False
         _model_active = getattr(self, "_model_request_active", None)
@@ -427,9 +443,12 @@ class InterruptControlMixin:
             existing = _ic_slot(self, "_pending_redirect_lock", "_pending_redirect")
             if getattr(self, "_interrupt_requested", False) and not existing:
                 return False
-            moved = self._take_steer_parts_for_redirect()
+            moved, moved_tickets = self._take_steer_parts_for_redirect()
             if not moved:
                 return False
+            if moved_tickets:
+                pending = list(vars(self).get("_pending_redirect_tickets") or [])
+                vars(self)["_pending_redirect_tickets"] = pending + moved_tickets
             self._pending_redirect = (
                 f"{existing}\n\n[Additional user correction]\n{moved}" if existing else moved
             )
@@ -437,7 +456,7 @@ class InterruptControlMixin:
             self._interrupt_message = None
             self._tool_interrupt_reason = None
             self._turn_user_intervened = True
-            self._pending_redirect_from_steer = True
+            self._pending_redirect_from_steer = not existing
         _execution_thread_id = getattr(self, "_execution_thread_id", None)
         if _execution_thread_id is not None:
             _set_interrupt(True, _execution_thread_id)

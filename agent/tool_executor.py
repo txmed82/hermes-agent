@@ -32,7 +32,9 @@ from agent.display import (
     _detect_tool_failure,
 )
 from agent.compression_marker import _COMPRESSION_MARKER_PREFIX
-from agent.tool_executor_deadline import _ConcurrentToolAuthorizationGate
+from agent.tool_executor_deadline import (
+    _ConcurrentToolAuthorizationGate, _preempt_deferred_for_human_prompt, _preempted_tool_message,
+)
 from agent.interrupt_control import _REASON_USER_INTERRUPT, _ic_worker_tids, interrupt_skip_wording
 from session_rules.turns import coalesce_tool_call_id
 from agent.onboarding import observe_tool_result as observe_onboarding_result
@@ -771,50 +773,6 @@ _SEQUENTIAL_INTERRUPT_POLL_SECONDS = 1.0
 _SEQUENTIAL_PREEMPT_GRACE_SECONDS = 1.5
 
 
-def _preempt_deferred_for_human_prompt(agent) -> bool:
-    """True when the preempting tool thread is now parked on a pending approval/clarify prompt.
-
-    Pending prompts keep their existing handling: drop the preempt flag so the tool runs to its
-    normal result and the buffered steer lands at the next boundary (a prompt may also have been
-    published between steer()'s check and this poll)."""
-    if not getattr(agent, "_preempt_requested", False):
-        return False
-    waits = getattr(agent, "_steer_waits_for_human", None)
-    try:
-        if callable(waits) and waits():
-            agent._preempt_requested = False
-            from tools.context import consume_yield
-            for tid in _ic_worker_tids(agent):
-                consume_yield(tid)  # drop the yield asked for a preempt that was deferred
-            return True
-    except Exception:
-        logger.debug("human-prompt preempt check failed", exc_info=True)
-    return False
-
-
-def _preempted_tool_message(function_name: str, function_args: Any) -> str:
-    """The tool result a busy=steer preemption leaves for a call it stopped waiting on."""
-    safe_args = _redact_tool_args_for_display(function_name, function_args or {}) or function_args or {}
-    try:
-        detail = json.dumps(safe_args, ensure_ascii=False, default=str)
-    except (TypeError, ValueError):
-        detail = str(safe_args)
-    if len(detail) > 160:
-        detail = detail[:160] + "..."
-    if function_name == "delegate_task":
-        return (
-            "[Tool execution cancelled — delegate_task was cut off because the user sent a new message. "
-            "The delegated subagents are still running in the background; their result is not included in this "
-            "tool call (check them with delegate_task action='list'). Answer the user's new message first; "
-            "wait for or retry this work only if it still makes sense.]"
-        )
-    return (
-        f"[Tool execution cancelled — {function_name} was cut off because the user sent a new message. "
-        f"The call was still in progress ({detail}); its result is not included. "
-        f"Answer the user's new message first; resume or retry this work only if it still makes sense.]"
-    )
-
-
 def _resolve_sequential_tool_timeout() -> float | None:
     """Deadline for one sequential call: ``timeouts.tools.sequential_call``, else the
     concurrent batch deadline so the two paths can't drift; ``0``/negative disables.
@@ -957,7 +915,7 @@ def _run_sequential_tool_execution_middleware(
             # the background and returns its real result shortly; anything else is cut off after a bounded
             # grace without killing the worker (background processes keep running).
             from tools.context import request_yield as _request_yield
-            for _tid in worker_tid:
+            for _tid in dict.fromkeys([*worker_tid, *_ic_worker_tids(agent)]):
                 _request_yield(_tid)
             concurrent.futures.wait([future], timeout=_SEQUENTIAL_PREEMPT_GRACE_SECONDS)
             if future.done() and not future.cancelled():
@@ -1340,6 +1298,7 @@ class _ConcurrentBatch:
         self.gate = _StartOrderGate(_start_order_gate_timeout(timeout_s))
         self.authorization_gate = _ConcurrentToolAuthorizationGate()
         self.timed_out_indices: set[int] = set()
+        self.preempted = False
 
     def _dispatch_worker(self, index: int, ref: _ToolCallRef, scope_block, start_gate: _WorkerStartOnce) -> Optional[_ToolOutcome]:
         """Run one call through the middleware and synthesize its slot outcome; ``None`` when
@@ -1500,12 +1459,17 @@ class _ConcurrentBatch:
             elif getattr(agent, "_preempt_requested", False) and not agent._interrupt_requested:
                 # Busy=steer preemption: yielding tools (terminal) return promptly; wait a bounded grace for
                 # them, then abandon the rest without killing anything (background processes keep running).
+                self.preempted = True
                 from tools.context import request_yield as _request_yield
                 with agent._tool_worker_threads_lock:
                     worker_tids = list(agent._tool_worker_threads)
                 for tid in worker_tids:
                     _request_yield(tid)
-                concurrent.futures.wait(not_done, timeout=_SEQUENTIAL_PREEMPT_GRACE_SECONDS)
+                _started_grace = time.monotonic()
+                _pending = set(not_done)
+                _grace_cap = _SEQUENTIAL_PREEMPT_GRACE_SECONDS * 2
+                while _pending and time.monotonic() - _started_grace < _grace_cap:
+                    _done, _pending = concurrent.futures.wait(_pending, timeout=0.25)
             else:
                 # Give running tools a moment to notice the per-thread interrupt and exit gracefully.
                 concurrent.futures.wait(not_done, timeout=3.0)
@@ -1533,7 +1497,8 @@ class _ConcurrentBatch:
             executor.shutdown(wait=not abandon_executor, cancel_futures=abandon_executor)
 
 
-def _unfinished_tool_result(agent, ref: _ToolCallRef, *, timed_out: bool, timeout_s: float | None) -> tuple[str, float, Optional[str]]:
+def _unfinished_tool_result(agent, ref: _ToolCallRef, *, timed_out: bool, timeout_s: float | None,
+                           preempted: bool = False) -> tuple[str, float, Optional[str]]:
     """Synthesize the result for a slot no worker filled (deadline, interrupt, or a thread
     that never returned), emit its terminal post_tool_call, and return
     ``(function_result, tool_duration, effect_disposition)``."""
@@ -1547,7 +1512,7 @@ def _unfinished_tool_result(agent, ref: _ToolCallRef, *, timed_out: bool, timeou
         function_result = f"[Tool execution cancelled — {ref.name} was skipped. {why}]"
         outcome = dict(status="cancelled", error_type="keyboard_interrupt", error_message=f"Tool execution cancelled. {why}")
         tool_duration, effect_disposition = 0.0, None
-    elif getattr(agent, "_preempt_requested", False):
+    elif preempted:
         function_result = _preempted_tool_message(ref.name, ref.args)
         outcome = dict(status="cancelled", error_type="tool_preempted", error_message="Tool execution cancelled: a new user message arrived")
         tool_duration, effect_disposition = 0.0, None
@@ -1570,6 +1535,7 @@ def _append_batch_results(agent, messages: list, effective_task_id: str, batch: 
             ref, is_error, blocked = pc.ref(effective_task_id), True, False
             function_result, tool_duration, effect_disposition = _unfinished_tool_result(
                 agent, ref, timed_out=i in batch.timed_out_indices, timeout_s=batch.timeout_s,
+                preempted=getattr(batch, "preempted", False),
             )
         else:
             ref, function_result, tool_duration, is_error, blocked = r.ref, r.result, r.duration, r.is_error, r.blocked
