@@ -775,6 +775,9 @@ def _submit_to_ledger_owner(rid, sid, session, text, params, refusal) -> dict:
         else:
             if receipt.get("voice_stopped") is True:
                 return _ok(rid, {"voice_stopped": True})  # the owner ended its voice chat; nothing queued
+            if receipt.get("status") in ("steered", "redirected"):
+                # The owner folded it into its running turn (native out-of-band steer): no FIFO card.
+                return _ok(rid, {"status": receipt["status"]})
             return _ok(rid, {"status": "queued", "admission_id": receipt.get("admission_id"),
                              "forwarded": True})
     return _err(rid, 4090, "The gateway is running a turn in this chat and " + why

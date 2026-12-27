@@ -154,6 +154,26 @@ def _end_unless_ledger_busy(persistence, session_id: str, session_key, end_reaso
     return False
 
 
+def _canonical_ledger_pending(session: dict):
+    """``(status, unreadable)``: the gateway ledger's first pending status for this stored session.
+
+    ``status`` is the ledger's pending status (``started``/``queued``/``unknown``) or None when the
+    ledger holds no work for the session (or it has no stored key). ``unreadable`` is True when the
+    ledger could not be read at all (the caller decides whether that is a refusal)."""
+    from persistence.core.errors import STORE_FAILURES
+    key = str(session.get("session_key") or "")
+    if not key:
+        return None, False
+    try:
+        with _session_db(session) as db, _persistence_for(db) as persistence:
+            if persistence is None:
+                return None, False
+            return persistence.runtime.pending_ledger_status(key), False
+    except STORE_FAILURES:
+        logger.warning("canonical ledger read failed for %s", key, exc_info=True)
+        return None, True
+
+
 def _canonical_ledger_refusal(session: dict):
     """Refusal when the gateway's durable ledger still holds work for this stored session, else None.
 
@@ -164,17 +184,11 @@ def _canonical_ledger_refusal(session: dict):
     first claim, because a gateway may admit work while this backend still holds its lease."""
     from hermes_cli.active_sessions import (
         ActiveSessionRefusal, SESSION_COORDINATION_UNAVAILABLE, SESSION_NOT_OWNED)
-    from persistence.core.errors import STORE_FAILURES
     key = str(session.get("session_key") or "")
     if not key:
         return None
-    try:
-        with _session_db(session) as db, _persistence_for(db) as persistence:
-            if persistence is None:
-                return None
-            status = persistence.runtime.pending_ledger_status(key)
-    except STORE_FAILURES:
-        logger.warning("canonical ledger read failed for %s", key, exc_info=True)
+    status, unreadable = _canonical_ledger_pending(session)
+    if unreadable:
         return ActiveSessionRefusal(_SESSION_OWNERSHIP_UNAVAILABLE, SESSION_COORDINATION_UNAVAILABLE)
     if status is None:
         return None
