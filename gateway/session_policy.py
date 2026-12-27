@@ -144,6 +144,10 @@ class LocalSessionPolicy:
     config_secret_ref: str | None = None
     editor_mcp_json: str | None = None
     kanban_json: str | None = None
+    # The session row this policy belongs to, so a turn can read the explicit composer pick a
+    # surface committed there (a Bot Chat's top-level model+provider) instead of only its frozen
+    # creation route. None on policies built outside an owner (direct tests, old receipts).
+    session_id: str | None = None
     # Troubleshooting isolation is derived by the owner at creation and frozen with the
     # route; safe_mode always implies ignore_user_config (normalized once in build_policy).
     safe_mode: bool = False
@@ -219,8 +223,13 @@ class LocalSessionPolicy:
             if held:
                 config['model'] = _held_pick(frozen, config.get('model') or {})
             else:
-                from gateway.run import _resolve_gateway_model
-                model = _resolve_gateway_model(live) or self.model
+                row_pick = self.row_pick(authority, live)
+                if row_pick is not None:
+                    config['model'] = _held_pick(row_pick, config.get('model') or {})
+                    model = row_pick['default']
+                else:
+                    from gateway.run import _resolve_gateway_model
+                    model = _resolve_gateway_model(live) or self.model
             agent, live_agent = config.setdefault('agent', {}), live.get('agent') or {}
             for key in FOLLOW_AGENT_KEYS if self.follows_profile else ():
                 if key in pinned:
@@ -266,6 +275,25 @@ class LocalSessionPolicy:
         if self.source == 'bot_room' and not for_turn:
             return None
         return profile_config(authority)
+
+    def row_pick(self, authority, live):
+        """The explicit composer pick this session's stored row holds, or None.
+
+        Best effort: a row read must never break a turn; the followed profile stays the answer
+        when the row is missing or unreadable.
+        """
+        if authority is None or not self.session_id or getattr(authority, 'persistence', None) is None:
+            return None
+        from gateway.session_persistence import authority_persistence
+        from persistence.conversation.sessions import parse_model_config
+        try:
+            row = authority_persistence(authority).sessions.get(self.session_id)
+        except Exception:  # health: allow BLE001 -- an optional read; the followed profile still answers
+            logger.debug('composer pick row read failed for %s', self.session_id, exc_info=True)
+            return None
+        if row is None:
+            return None
+        return explicit_row_pick(parse_model_config(row.model_config), live)
 
     def current_toolsets(self, config):
         """The next turn's toolsets from its resolved *config*: a following session without an explicit
@@ -409,6 +437,38 @@ def entry_serves(block, config):
         entries.append(alias)
     return all(normalize_route_base_url(entry.get('base_url')) == url for entry in entries
                if isinstance(entry, dict) and str(entry.get('base_url') or '').strip())
+
+
+def explicit_row_pick(saved, live):
+    """The explicit composer pick a Bot Chat's stored ``model_config`` records, as a ``model:`` block.
+
+    Desktop/TUI commits a composer pick as the row's top-level ``model`` + ``provider`` (with the
+    route's endpoint and wire mode) beside ``composer_override_profile``, the profile target the
+    pick diverged from. Gateway turns run from a frozen policy that never saw a pick made in another
+    surface, so the row's top-level pair is authoritative over the profile-follow fallback. The
+    pick still holds while the profile targets that recorded baseline; a baseline naming the pick
+    itself (the provenance a pick of the route it already ran carries) holds too. A row with only
+    a runtime stamp and no composer marker is not an explicit pick.
+    """
+    if not isinstance(saved, dict) or not isinstance(saved.get('composer_override_profile'), dict):
+        return None
+    model = str(saved.get('model') or '').strip()
+    provider = str(saved.get('provider') or '').strip()
+    if not model or not provider:
+        return None
+    composer = saved['composer_override_profile']
+    baseline_model = str(composer.get('model') or '').strip()
+    baseline_provider = str(composer.get('provider') or '').strip().lower()
+    current_model, current_provider = profile_target(live)
+    if (baseline_model, baseline_provider) not in (
+            (current_model, current_provider.lower()), (model, provider.lower())):
+        return None
+    pick = {'default': model, 'provider': provider}
+    for key in ('base_url', 'api_mode'):
+        value = str(saved.get(key) or '').strip()
+        if value:
+            pick[key] = value
+    return pick
 
 
 def _held_pick(frozen, live):

@@ -669,6 +669,108 @@ async def test_an_mcp_reload_keeps_a_busy_first_opens_adoption_pending(home, mon
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('baseline,superseded', [
+    ({'model': 'deepseek/deepseek-v4.1-flash', 'provider': 'openscale'}, True),
+    ({'model': 'claude-opus-5-5', 'provider': 'anthropic'}, False),
+], ids=['divergence-baseline', 'baseline-names-pick'])
+async def test_a_following_bot_chat_runs_the_explicit_row_pick_when_selection_profile_is_absent(
+        home, baseline, superseded):
+    """The recorded Bot Chat shape: the frozen policy still held the creation route with no
+    ``selection_profile``, the profile had moved to openscale/deepseek-v4.1-flash, and another
+    surface had committed the composer pick (top-level opus/anthropic, its endpoint and wire mode)
+    beside a stale nested ``gateway_runtime`` and the divergence baseline in
+    ``composer_override_profile``. Gateway turns must run the row's explicit pick instead of falling
+    back to the profile's model, and the pick still ends when the profile moves again."""
+    from gateway.session_contract import SessionRef
+    from gateway.session_policy import policy_for_source
+    from persistence.conversation.sessions import ReplaceSessionConfig
+    (home / 'config.yaml').write_text(json.dumps({'model': {
+        'provider': 'anthropic', 'base_url': 'https://api.anthropic.com', 'default': 'claude-opus-5-5'}}))
+    store, runner, authority, owner = _owner(home)
+    runner._peek_session_state = lambda key: None
+    try:
+        response = await owner.dispatch({'id': 'row-pick', 'method': 'session.create', 'params': dict(
+            request_id='row-pick', source='gui', cwd=str(home), follow_profile_config=True)})
+        assert 'result' in response, response
+        sid = response['result']['session_id']
+        live = authority.sessions[sid]
+        (home / 'config.yaml').write_text(json.dumps({'model': {
+            'provider': 'openscale', 'base_url': 'http://127.0.0.1:1/v1',
+            'default': 'deepseek/deepseek-v4.1-flash', 'api_key': '***'}}))
+        shape = {
+            'model': 'claude-opus-5-5', 'provider': 'anthropic',
+            'base_url': 'https://api.anthropic.com', 'api_mode': 'anthropic_messages',
+            'gateway_runtime': {
+                'provider': 'openscale', 'base_url': 'http://127.0.0.1:1/v1',
+                'api_mode': 'chat_completions', 'model': 'deepseek/deepseek-v4.1-flash',
+                'fallback_active': False},
+            'composer_override_profile': baseline,
+        }
+        authority.persistence.sessions.replace_session_config(sid, ReplaceSessionConfig(
+            model_config=shape, model='deepseek/deepseek-v4.1-flash'))
+        policy = policy_for_source(runner, live.source)
+        assert policy is not None
+        config, model = policy.effective(authority)
+        assert model == 'claude-opus-5-5'
+        assert config['model']['provider'] == 'anthropic'
+        assert config['model']['base_url'] == 'https://api.anthropic.com'
+        # Opening the chat records the row pick on its following policy (create-time provenance).
+        await _open(authority, SessionRef(authority.profile_id, sid))
+        stored = json.loads(authority.persistence.bindings.receipt(sid).policy['config_json'])['model']
+        assert stored['default'] == 'claude-opus-5-5'
+        assert stored['selection_profile'] == ['deepseek/deepseek-v4.1-flash', 'openscale']
+        # A later profile edit supersedes the pick when the row names the profile it diverged from;
+        # a row whose baseline names the pick itself holds until its surface clears the marker.
+        (home / 'config.yaml').write_text(json.dumps({'model': {
+            'provider': 'openscale', 'base_url': 'http://127.0.0.1:2/v1',
+            'default': 'moved-model', 'api_key': '***'}}))
+        policy = policy_for_source(runner, live.source)
+        assert policy is not None
+        config, model = policy.effective(authority)
+        assert model == ('moved-model' if superseded else 'claude-opus-5-5')
+        assert config['model']['provider'] == ('openscale' if superseded else 'anthropic')
+        if not superseded:
+            shape.pop('composer_override_profile')
+            authority.persistence.sessions.replace_session_config(sid, ReplaceSessionConfig(
+                model_config=shape, model='claude-opus-5-5'))
+            config, model = policy.effective(authority)
+            assert model == 'moved-model'
+            assert config['model']['provider'] == 'openscale'
+    finally:
+        await owner.close()
+        store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
+async def test_a_following_bot_chat_keeps_following_a_row_stamp_without_a_composer_marker(home):
+    """A top-level runtime stamp without ``composer_override_profile`` is not an explicit pick:
+    the following chat still runs the profile's current model."""
+    from gateway.session_policy import policy_for_source
+    from persistence.conversation.sessions import ReplaceSessionConfig
+    _profile(home, 'old-model', 1, 'k1')
+    store, runner, authority, owner = _owner(home)
+    runner._peek_session_state = lambda key: None
+    try:
+        response = await owner.dispatch({'id': 'stamp', 'method': 'session.create', 'params': dict(
+            request_id='stamp', source='gui', cwd=str(home), follow_profile_config=True)})
+        assert 'result' in response, response
+        sid = response['result']['session_id']
+        live = authority.sessions[sid]
+        _profile(home, 'new-model', 2, 'k2')
+        authority.persistence.sessions.replace_session_config(sid, ReplaceSessionConfig(model_config={
+            'model': 'old-model', 'provider': 'custom', 'base_url': 'http://127.0.0.1:1/v1',
+        }, model='old-model'))
+        policy = policy_for_source(runner, live.source)
+        assert policy is not None
+        config, model = policy.effective(authority)
+        assert model == 'new-model'
+        assert config['model']['base_url'] == 'http://127.0.0.1:2/v1'
+    finally:
+        await owner.close()
+        store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
 async def test_a_deferred_model_pick_that_was_refused_is_no_pick_when_an_open_adopts_the_chat(home, monkeypatch):
     """A ``/model`` sent while a turn ran is deferred to the turn boundary, where it no longer resolved and
     was dropped. Its receipt stays (exact retries), but no selection was committed: the open follows the

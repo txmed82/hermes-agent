@@ -392,7 +392,7 @@ def stage_local_session(authority, actor, params, *, trusted_policy=None, truste
         # skipped it must not mint a session silently missing its preload.
         raise AuthorityRefusal('invalid_params', field='skills',
                                detail='the caller must render -s skills before minting the session')
-    policy = replace(policy, skills_prompt=skills_prompt)
+    policy = replace(policy, skills_prompt=skills_prompt, session_id=sid)
     if warning := project_plugins_warning(policy):
         logger.warning('session %s: %s', sid, warning)
     client_request = {k: params[k] for k in ('client_env',) if k in params}
@@ -418,11 +418,13 @@ def stage_local_session(authority, actor, params, *, trusted_policy=None, truste
 
 
 def publish_local_policy(authority, session_id, *, evict=True):
+    from dataclasses import replace
     from gateway.session_policy import restore_policy
     live = authority.sessions[session_id]
     from gateway.session_local_recovery import local_adapter_map
     adapter = local_adapter_map(authority)[Platform.LOCAL]
-    adapter.policies[live.source.chat_id] = restore_policy(authority_persistence(authority).bindings.receipt(session_id).policy)
+    adapter.policies[live.source.chat_id] = replace(
+        restore_policy(authority_persistence(authority).bindings.receipt(session_id).policy), session_id=session_id)
     if evict:
         authority.runner._evict_cached_agent(live.route)
 

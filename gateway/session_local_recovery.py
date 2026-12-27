@@ -217,6 +217,9 @@ def prepare_local_session(authority, sid, *, catch_up=True):
         receipt, source, route, entry = owned_receipt(authority, sid)
         adopted = _with_untracked_compression(authority, sid, receipt) if catch_up else receipt
         policy = restore_policy(adopted['policy'])
+        if policy.session_id is None:
+            from dataclasses import replace
+            policy = replace(policy, session_id=sid)
         if adopted is not receipt:  # re-read after a catch-up: check the copy that will be served
             receipt, entry = adopted, _checked_entry(authority, adopted, source, route)
         from gateway.session_local_adoption import _binding
@@ -245,6 +248,9 @@ def publish_local_session(authority, sid, prepared, *, route_proof=None):
     from gateway.session_authority import LiveSession
     from gateway.session_local import LocalSessionAdapter
     receipt, source, route, entry, policy = prepared
+    if policy.session_id is None:
+        from dataclasses import replace
+        policy = replace(policy, session_id=sid)
     chat_id, target, store = source.chat_id, entry.session_id, authority.runner.session_store
     adapter = local_adapter(authority)
     if not isinstance(adapter, LocalSessionAdapter) or adapter.authority is not authority:
