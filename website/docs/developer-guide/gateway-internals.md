@@ -181,8 +181,9 @@ cached agent/system prompt. Other config keys are not handled by this adapter.
 `session.steer` and `session.redirect` require `session_id`, `text`, and the current
 `execution_generation`, plus authenticated session-control rights. Optional
 `profile` must match the authority. Controls target the existing running agent:
-steer uses the ordinary correction drain; redirect cancels an active model request
-and continues the same turn (or steers at a tool boundary). They never create a
+steer preempts the current step (the in-flight model request is aborted and any
+foreground tool wait released) so the message is answered first; redirect cancels an
+active model request and continues the same turn (or steers at a tool boundary). They never create a
 queued admission or silently fall back to a new turn. `queued` (steer) and
 `redirected` acknowledge runtime acceptance, not crash-durable delivery; do not
 automatically retry an ambiguous reply. `rejected` means the runtime missed the

@@ -438,8 +438,8 @@ _CONTROL_STATE: dict[str, Any] = {
     "_pending_steer_lock": threading.Lock,
     # Active-turn redirect: keep the valid turn prefix, cancel only the in-flight request,
     # rebuild the tail with the correction. Drained at a role-safe boundary.
-    "_pending_redirect": None,
-    "_pending_redirect_lock": threading.Lock,
+    "_pending_redirect": None, "_pending_redirect_from_steer": False,
+    "_pending_redirect_lock": threading.Lock, "_preempt_requested": False,  # busy=steer preempt
     # Concurrent-tool worker tids: `_set_interrupt` on `_execution_thread_id` alone doesn't
     # reach ThreadPoolExecutor workers, so interrupt()/clear_interrupt() fan out to these.
     "_tool_worker_threads": set,

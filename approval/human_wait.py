@@ -29,6 +29,32 @@ class _HumanWaitState:
 _human_wait_lock = threading.Lock()
 _human_wait_states: dict[str, _HumanWaitState] = {}
 _HUMAN_WAIT_MAX_SESSIONS = 256
+# Thread idents currently parked in a human prompt (approval/clarify/sudo). A mid-turn steer skips
+# preemption while one of the agent's tool worker threads is listed: the pending prompt keeps its
+# current handling instead of being abandoned by the preemption.
+_waiting_threads: dict[int, int] = {}
+
+
+def _enter_prompt_wait_thread() -> None:
+    tid = int(threading.current_thread().ident or 0)
+    with _human_wait_lock:
+        _waiting_threads[tid] = _waiting_threads.get(tid, 0) + 1
+
+
+def _leave_prompt_wait_thread() -> None:
+    tid = int(threading.current_thread().ident or 0)
+    with _human_wait_lock:
+        count = _waiting_threads.get(tid, 0) - 1
+        if count > 0:
+            _waiting_threads[tid] = count
+        else:
+            _waiting_threads.pop(tid, None)
+
+
+def human_prompt_waiting_thread_ids() -> frozenset[int]:
+    """Thread idents currently blocked waiting for a human answer to a prompt."""
+    with _human_wait_lock:
+        return frozenset(_waiting_threads)
 # Margin added on top of approvals.timeout when clamping a window's contribution (read-side AND close-side) and when
 # bounding the authorization gate's serialization-lock acquire in agent/tool_executor.py. One constant so the clamps
 # can't drift apart.
@@ -114,9 +140,11 @@ def human_wait_window(session_key: str | None = None):
         if state.pending == 0:
             state.window_started = now
         state.pending += 1
+    _enter_prompt_wait_thread()
     try:
         yield
     finally:
+        _leave_prompt_wait_thread()
         now = time.monotonic()
         # Clamp the accrual too: a window that overstayed the ceiling was wedged —
         # record at most the ceiling, not the whole overstay.

@@ -17,11 +17,79 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Tuple
 
 from agent.display import KawaiiSpinner
+from agent.agent_runtime_helpers_placeholders import hidden_interrupt_placeholder_row
+from agent.message_metadata import append_message
+from agent.repetition_guard import REPETITION_LOOP_INTERRUPTED, is_runaway_repetition
 from agent.interrupt_control import interrupt_issuer, interrupted_during_api_call_reason
 from agent.turn_context_compaction import _reanchor
 from agent.turn_truncation import boosted_output_cap
 
 logger = logging.getLogger("agent.conversation_loop")
+
+
+# Shared by _apply_active_turn_redirect and the api_messages ghost-row filter so both sites cannot drift.
+_INTERRUPT_SCAFFOLD_MARKER = "[This response was interrupted by a user correction.]"
+
+
+# One-time wrap-up notice appended when a wall-clock run budget (--run-budget) crosses 80%.
+RUN_BUDGET_WRAPUP_NOTICE = (
+    "[SYSTEM NOTICE — run time budget nearly exhausted] Run time budget nearly exhausted. "
+    "Stop new discovery/verification work now. Produce the required final deliverable "
+    "(answer/JSON/summary) from the state you already have, completing only mandatory writes."
+)
+
+
+def _apply_active_turn_redirect(agent: Any, messages: list[dict[str, Any]], text: str, *, priority: bool = False) -> None:
+    """Append a provider-safe checkpoint and correction to the live turn so role alternation
+    holds and cached messages stay byte-identical. INVARIANTS: raw chain-of-thought never enters
+    replayable content (inlined CoT reads as a prefill jailbreak and bricks the session with
+    empty-response storms); the interruption scaffold is replay text carried only in the user
+    correction's ``api_content``; an on-screen-empty placeholder is ``display_kind=hidden``.
+    ``priority`` marks a busy=steer preemption: the model answers the new user message first and
+    resumes the interrupted work only if that still makes sense."""
+    visible = agent._strip_think_blocks(getattr(agent, "_current_streamed_assistant_text", "") or "").strip()
+
+    checkpoint_parts = [_INTERRUPT_SCAFFOLD_MARKER]
+    if priority:
+        checkpoint_parts.append(
+            "The user sent a new message while this step was in progress. Answer their new message FIRST; "
+            "resume the interrupted work only if that still makes sense."
+        )
+    if is_runaway_repetition(visible):
+        # Runaway shape only (a correct batch-style partial stays replayable): the looped bytes must
+        # reach neither the replayed correction nor the placeholder below (empty ``visible`` takes
+        # the hidden shape).
+        checkpoint_parts.append(REPETITION_LOOP_INTERRUPTED)
+        visible = ""
+    elif visible:
+        checkpoint_parts += ["Visible response before the interruption:", visible]
+    checkpoint = "\n\n".join(checkpoint_parts)
+    correction = f"[Context from the interrupted assistant response]\n{checkpoint}\n\n{text}"
+
+    # The live tail is normally user or tool, so an assistant placeholder + correction
+    # keeps strict alternation; if the tail is already assistant, the checkpoint is folded
+    # into the user correction instead of creating assistant→assistant. The placeholder
+    # preserves alternation only — scaffold bytes must never land in it, since api_content
+    # is substituted back into content on replay (#81841).
+    if not (messages and messages[-1].get("role") == "assistant"):
+        # Hidden row with a neutral api_content (#88955). Never _INTERRUPT_SCAFFOLD_MARKER:
+        # as assistant text the model echoes it (#81841).
+        append_message(messages, {"role": "assistant", "content": visible} if visible else hidden_interrupt_placeholder_row())
+    # Transcript shows the user's own words; the provider replays the scaffolded form.
+    append_message(messages, {"role": "user", "content": text, "api_content": correction})
+
+    # Stateful scrubber for <memory-context> spans split across stream deltas (#5719).  sanitize_context()
+    # alone can't survive chunk boundaries because the block regex needs both tags in one string.
+    # Stateful scrubber for reasoning/thinking tags in streamed deltas (#17924). Replaces the per-delta
+    # _strip_think_blocks regex that destroyed downstream state (e.g. MiniMax-M2.7 streaming '<think>' as
+    # delta1 and 'Let me check' as delta2 — the regex erased delta1, so downstream state machines never
+    # learned a block was open and leaked delta2 as content).
+    agent._current_streamed_assistant_text = ""
+    agent._stream_needs_break = True
+
+
+
+
 
 
 def _anchors_current_turn(messages: Any, idx: Any, user_message: Any) -> bool:
@@ -122,7 +190,6 @@ def _neutralise_replay_echo_ghosts(seq: list[dict[str, Any]]) -> tuple[list[dict
         _INTERRUPTED_PLACEHOLDER,
         _LEGACY_INTERRUPTED_PLACEHOLDER,
     )
-    from agent.conversation_loop import _INTERRUPT_SCAFFOLD_MARKER
     # Retire only spellings that predate the #132949 wording change: the scaffold
     # (#81841) and the old placeholder, both reproduced verbatim. The current
     # placeholder is the post-fix value — it stays (this is also what
@@ -356,9 +423,7 @@ def begin_iteration(
     """Iteration entry in the original order: apply a pending redirect, reset the checkpoint
     dedup, then the interrupt / review-budget / iteration-budget exits. ``api_call_count`` is
     incremented here (the grace call consumes its flag instead of the budget)."""
-    from agent.conversation_loop import (
-        _apply_active_turn_redirect, _review_input_budget_exhausted
-    )
+    from agent.conversation_loop import _review_input_budget_exhausted
 
     def _verdict(action: str) -> IterationStart:
         return IterationStart(
@@ -369,7 +434,12 @@ def begin_iteration(
 
     _redirect_text = agent._drain_pending_redirect()
     if _redirect_text:
-        _apply_active_turn_redirect(agent, messages, _redirect_text)
+        _priority_redirect = bool(getattr(agent, "_pending_redirect_from_steer", False))
+        agent._pending_redirect_from_steer = False
+        _apply_active_turn_redirect(agent, messages, _redirect_text, priority=_priority_redirect)
+        _mark_tickets = getattr(agent, "_mark_pending_redirect_tickets", None)
+        if callable(_mark_tickets):
+            _mark_tickets(True)  # the correction is in the transcript now: transferred steers delivered
         if isinstance(original_user_message, str):
             original_user_message = (
                 f"{original_user_message}\n\n" f"User correction during the turn: {_redirect_text}"

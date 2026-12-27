@@ -1185,8 +1185,8 @@ platform:
         description: "Stop the running Hermes agent"
         followup: "Stop requested~"
       steer:
-        description: "Inject a message after the next tool call (no interrupt)"
-        arg_prompt: "Text to inject into the agent's next tool result"
+        description: "Send a mid-turn message handled right away (preempts the current step)"
+        arg_prompt: "Text to send to the running agent (handled right away)"
       plan:
         description: "Write a markdown implementation plan (no execution)"
         arg_task: "What to plan. Leave empty to infer from the conversation."
@@ -1642,7 +1642,7 @@ slash:
   queue:
     description: "Queue a prompt for the next turn, or list/edit/rm/move/clear queued prompts"
   steer:
-    description: "Inject a message after the next tool call without interrupting"
+    description: "Send a mid-turn message handled right away (preempts the current step)"
   goal:
     description: "Set a standing goal Hermes works on across turns until achieved"
   refine:

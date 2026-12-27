@@ -320,7 +320,7 @@ const DESKTOP_COMMAND_SPECS: readonly DesktopCommandSpec[] = [
   { name: '/retry', description: 'Retry the last message (resend to agent)', surface: action('retry') },
   {
     name: '/steer',
-    description: 'Inject a message after the next tool call without interrupting',
+    description: 'Send a mid-turn message handled right away (preempts the current step)',
     aliases: ['/s'],
     surface: action('steer'),
     argumentMode: 'text'
