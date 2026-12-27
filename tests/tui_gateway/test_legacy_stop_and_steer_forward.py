@@ -15,14 +15,12 @@ claimed turn is held by a fake agent that blocks until stopped. Only discovery/d
 import asyncio
 import time
 
-import pytest
-
 from gateway.session_authority import LiveSession, SessionAuthority, admission_row
 from gateway.session_contract import SessionRef
 from gateway.owner_identity import principal_subject
 from persistence_assembly import open_persistence, profile_scope
 from tests.fixtures.storage_seed import seed_session
-from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
+from tests.gateway.fixtures.storage_handles import storage_handle
 from tests.gateway.test_busy_stop_steer_admissions import TurnAgent
 from tests.tui_gateway.test_legacy_submit_forwards_to_owner import _OwnerClient, _legacy
 from tui_gateway import server

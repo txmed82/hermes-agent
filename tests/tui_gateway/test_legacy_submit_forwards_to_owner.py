@@ -272,7 +272,7 @@ def test_a_receipt_lost_after_the_owner_queued_it_is_unconfirmed_not_resendable(
         # The server tries the busy-mode correction on the running owner turn first (here the default
         # ``interrupt`` mode -> session.redirect, refused because the stand-in has no redirect seam),
         # then queues the prompt in the owner's FIFO.
-        assert seen == ["session.resume", "session.redirect", "prompt.submit"] and len(mine) == 1
+        assert seen == ["session.resume", "config.get", "session.redirect", "prompt.submit"] and len(mine) == 1
         db.admissions.recover(epoch=db.runtime.begin_epoch(instance_id="gateway-2"))
         after = {row.admission_id: row.status for row in db.admissions.list(session_id=key)}
         assert after[mine[0].admission_id] == "queued"  # it survives the restart and will run
