@@ -153,6 +153,10 @@ class _Relay:
             corrected = await self._correct(client, target, attached)
             if corrected is not None:
                 self.admitted.set_result(corrected)
+                # A folded-in message mints no admission of its own: wait for the running claim's
+                # completion (matched by the generation this relay steered into) and settle the
+                # client's bubble so it cannot stay "working" when it never saw that turn's frames.
+                await self._settle_after_correct(client, attached.get("execution_generation"))
                 return
             receipt = await self._submit(client, target)
             if receipt.get("voice_stopped") is True:
@@ -193,6 +197,35 @@ class _Relay:
         if self.verb == "redirect" and status == "redirected":
             return {"status": "redirected", "text": self.text}
         return None
+
+    async def _settle_after_correct(self, client, generation) -> None:
+        """Wait for the running turn this prompt joined to finish, then emit an empty completion.
+
+        The steered text creates no admission, so the running claim's own ``message.complete`` (its
+        frame carries that claim's ``execution_generation``; a queued-admission settlement frame
+        does not) is the terminal event. The empty completion only settles the client's bubble: the
+        client re-reads the stored transcript there (Pantheon and Desktop both do), and a turn the
+        same connection already relays still delivers its real completion separately."""
+        settled = False
+        try:
+            async with asyncio.timeout(RELAY_TIMEOUT_S):
+                while not settled and not self.session.get("_finalized"):
+                    try:
+                        async with asyncio.timeout(RELAY_FINALIZE_POLL_S):
+                            frame = await client.events.get()
+                    except TimeoutError:
+                        continue
+                    if isinstance(frame, BaseException):
+                        return
+                    params = frame.get("params") if isinstance(frame, dict) else None
+                    if (not isinstance(params, dict) or params.get("type") != "message.complete"
+                            or params.get("execution_generation") != generation):
+                        continue
+                    self.emit("message.complete", self.sid, {"text": ""})
+                    settled = True
+        finally:
+            if not settled and not self.session.get("_finalized"):
+                self.emit("message.complete", self.sid, {"text": ""})
 
 
     async def _submit(self, client, target: str) -> dict:
@@ -320,9 +353,10 @@ def forward_interrupt(session: dict, *, home: Path | None = None) -> bool:
     if not key:
         return False
     status, _unreadable = server._canonical_ledger_pending(session)
-    # The ledger's pending status does not name the running head (a queued row can sort first), so
-    # any pending work is worth a look; the owner's own resume answer says whether a turn runs.
-    if status not in ("started", "queued"):
+    # The ledger's pending status does not name the running head (a queued row can sort first, and
+    # a worker execution reports other states), so any pending work is worth a look; the owner's
+    # own resume answer says whether a turn is running.
+    if status is None:
         return False
     home = Path(home or session.get("profile_home") or server._hermes_home).resolve()
     try:

@@ -49,14 +49,18 @@ def _owner(monkeypatch, db, key, epoch):
 
     import contextlib
 
+    clients = []
+
     @contextlib.asynccontextmanager
     async def connect(_home, endpoint):
         assert endpoint == "ready-owner"
-        yield _Client(authority)
+        client = _Client(authority)
+        clients.append(client)
+        yield client
 
     monkeypatch.setattr(owner_forward, "discover_owner", lambda _home: "ready-owner")
     monkeypatch.setattr(owner_forward, "connect_owner", connect)
-    return authority, live, seen
+    return authority, live, seen, clients
 
 
 def _long_tool_loop(db, authority, key, epoch, *, principal="desktop"):
@@ -93,7 +97,7 @@ def test_mid_turn_prompt_on_the_legacy_backend_steers_the_owners_running_turn(mo
     db, sid, key, turns, emitted = _serve_session(monkeypatch, tmp_path)
     try:
         epoch = db.runtime.begin_epoch(instance_id="gateway")
-        authority, live, seen = _owner(monkeypatch, db, key, epoch)
+        authority, live, seen, clients = _owner(monkeypatch, db, key, epoch)
         row, agent = _long_tool_loop(db, authority, key, epoch)
         before = len(db.admissions.list(session_id=key, pending_only=False))
 
@@ -110,6 +114,15 @@ def test_mid_turn_prompt_on_the_legacy_backend_steers_the_owners_running_turn(mo
         # No FIFO admission was minted for the steered message: only the long turn is in the ledger.
         assert len(db.admissions.list(session_id=key, pending_only=False)) == before
         assert elapsed < 2.0
+        # The running turn's completion (matched by the steered generation) settles the phone's
+        # bubble with an empty completion, so a client that never saw that turn's frames cannot
+        # stay "working" forever.
+        from tests.waiting import wait_until
+        wait_until(lambda: len(clients) == 1, timeout=5)
+        clients[0].write({"params": {"type": "message.complete", "execution_generation": row["generation"],
+                                     "payload": {"text": "long turn done"}}})
+        wait_until(lambda: any(e == "message.complete" and s == sid for e, s, _p in emitted), timeout=5)
+        assert next(p for e, s, p in emitted if e == "message.complete" and s == sid) == {"text": ""}
     finally:
         server._sessions.pop(sid, None)
         db.close()
@@ -122,7 +135,7 @@ def test_steer_refused_by_the_owner_falls_back_to_the_fifo_queue(monkeypatch, tm
     db, sid, key, turns, emitted = _serve_session(monkeypatch, tmp_path)
     try:
         epoch = db.runtime.begin_epoch(instance_id="gateway")
-        authority, live, seen = _owner(monkeypatch, db, key, epoch)
+        authority, live, seen, clients = _owner(monkeypatch, db, key, epoch)
         admitted, _ = db.admissions.admit(epoch=epoch, principal_id="desktop", session_id=key,
                                           request_id="long-tool-loop", payload={"text": "long"})
         claimed = db.admissions.claim(epoch=epoch, session_id=key)
@@ -160,7 +173,7 @@ def test_stop_on_the_legacy_backend_interrupts_the_owners_long_tool_loop(monkeyp
     db, sid, key, turns, emitted = _serve_session(monkeypatch, tmp_path)
     try:
         epoch = db.runtime.begin_epoch(instance_id="gateway")
-        authority, live, seen = _owner(monkeypatch, db, key, epoch)
+        authority, live, seen, clients = _owner(monkeypatch, db, key, epoch)
         row, agent = _long_tool_loop(db, authority, key, epoch)
         actor_subject = principal_subject(ACTOR_IDENTITY)
         for i in (1, 2):
@@ -193,7 +206,7 @@ def test_stop_with_no_owner_work_stays_on_the_local_interrupt(monkeypatch, tmp_p
     db, sid, key, turns, emitted = _serve_session(monkeypatch, tmp_path)
     try:
         epoch = db.runtime.begin_epoch(instance_id="gateway")
-        _authority, _live, seen = _owner(monkeypatch, db, key, epoch)
+        _authority, _live, seen, _clients = _owner(monkeypatch, db, key, epoch)
 
         reply = server.handle_request({"id": "s", "method": "session.interrupt",
                                        "params": {"session_id": sid}})
