@@ -186,6 +186,10 @@ def follow_bot_chat(authority, session_id, policy, live, picked=()):
     from persistence.conversation.sessions import parse_model_config
     saved = parse_model_config(owner.model_config) if owner is not None else {}
     row_pick = explicit_row_pick(saved, live)
+    if row_pick is not None and not entry_serves(row_pick, live):
+        # The pick's named entry moved endpoints (its key now belongs to another host): the row
+        # pick no longer holds, as on the recorded-pick path.
+        row_pick = None
     if following:
         # A chat that already follows its profile still has to see a composer pick another surface
         # committed to the row (its top-level model+provider), unless the policy already holds its

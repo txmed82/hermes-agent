@@ -228,7 +228,7 @@ class LocalSessionPolicy:
                 # came from moved endpoints) ends here as it always did. Only a policy that never
                 # recorded a pick consults the row another surface committed one to.
                 row_pick = None if pick is not None else self.row_pick(authority, live)
-                if row_pick is not None:
+                if row_pick is not None and entry_serves(row_pick, live):
                     config['model'] = _held_pick(row_pick, config.get('model') or {})
                     model = row_pick['default']
                 else:
@@ -288,7 +288,7 @@ class LocalSessionPolicy:
         effort: a row read must never break a turn; the followed profile stays the answer when
         the row is missing or unreadable.
         """
-        if not live:
+        if not live or not self.follows_profile:
             return None
         held = _TURN_ROW_PICK.get()
         if held is not None and (held[0] is self or (
@@ -1378,7 +1378,8 @@ def policy_scope(policy, *, authority=None, home=None):
                 terminal[path[1]] = value
     # A following session's turn reads its profile once; every resolution in the turn uses that read.
     profile_token = _TURN_PROFILE.set((policy, live))
-    row_pick_token = _TURN_ROW_PICK.set((policy, policy._load_row_pick(authority, live)))
+    row_pick_token = _TURN_ROW_PICK.set(
+        (policy, policy._load_row_pick(authority, live)) if policy.follows_profile and live else None)
     active = policy
     if policy.follows_profile:
         from dataclasses import replace
@@ -1465,7 +1466,8 @@ def profile_read_scope(policy, authority):
     reads the route, it runs nothing)."""
     live = policy.read_profile(authority)
     token = _TURN_PROFILE.set((policy, live))
-    row_token = _TURN_ROW_PICK.set((policy, policy._load_row_pick(authority, live)))
+    row_token = _TURN_ROW_PICK.set(
+        (policy, policy._load_row_pick(authority, live)) if policy.follows_profile and live else None)
     try:
         yield
     finally:
@@ -1479,7 +1481,8 @@ def turn_model(policy, authority):
     report the frozen model and the post-turn fallback check would evict every switched agent."""
     live = policy.read_profile(authority, for_turn=True)
     token = _TURN_PROFILE.set((policy, live))
-    row_token = _TURN_ROW_PICK.set((policy, policy._load_row_pick(authority, live)))
+    row_token = _TURN_ROW_PICK.set(
+        (policy, policy._load_row_pick(authority, live)) if policy.follows_profile and live else None)
     try:
         return policy.current_model(authority)
     finally:

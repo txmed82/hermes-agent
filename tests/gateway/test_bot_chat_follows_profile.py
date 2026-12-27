@@ -788,6 +788,67 @@ async def test_a_held_pick_ends_when_its_named_entry_moves_and_runs_the_profiles
 
 
 @pytest.mark.asyncio
+async def test_an_unrecorded_row_pick_ends_when_its_named_entry_moves_before_any_open(home, monkeypatch):
+    """The first gateway turn of a following chat has no recorded ``selection_profile`` yet and
+    reads the row's composer pick; if that pick's named provider entry has already moved
+    endpoints, the pick no longer holds and the profile's route answers instead of sending the
+    moved entry's new key to the old host."""
+    from gateway.session_policy import policy_for_source
+    from persistence.conversation.sessions import ReplaceSessionConfig
+    _named_profile(home, monkeypatch, 'providers', 'inline', 'http://127.0.0.1:5/v1', 'picked-key-one')
+    store, runner, authority, owner = _owner(home)
+    runner._peek_session_state = lambda key: None
+    try:
+        response = await owner.dispatch({'id': 'unrecorded', 'method': 'session.create', 'params': dict(
+            request_id='unrecorded', source='gui', cwd=str(home), follow_profile_config=True)})
+        assert 'result' in response, response
+        sid = response['result']['session_id']
+        live = authority.sessions[sid]
+        authority.persistence.sessions.replace_session_config(sid, ReplaceSessionConfig(model_config={
+            'model': 'picked-model', 'provider': 'custom:picked', 'base_url': 'http://127.0.0.1:5/v1',
+            'composer_override_profile': {'model': 'profile-model', 'provider': 'custom:primary'},
+        }, model='picked-model'))
+        policy = policy_for_source(runner, live.source)
+        assert policy is not None
+        assert json.loads(policy.config_json)['model'].get('selection_profile') is None
+        assert _route(runner, live)[:2] == ('picked-model', 'http://127.0.0.1:5/v1')
+        _named_profile(home, monkeypatch, 'providers', 'inline', 'http://127.0.0.1:6/v1', 'picked-key-two')
+        assert _route(runner, live) == ('profile-model', 'http://127.0.0.1:2/v1', 'primary-key-long')
+        config, model = policy.effective(authority)
+        assert (model, config['model']['provider']) == ('profile-model', 'custom:primary')
+    finally:
+        await owner.close()
+        store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
+async def test_a_frozen_session_never_loads_a_row_pick_in_its_turn_scope(home, monkeypatch):
+    """A non-following session's turn scope does not pay for a row pick it can never use."""
+    from gateway.session_policy import LocalSessionPolicy, policy_for_source, policy_scope
+    _profile(home, 'old-model', 1, 'k1')
+    store, runner, authority, owner = _owner(home)
+    runner._peek_session_state = lambda key: None
+    try:
+        response = await owner.dispatch({'id': 'frozen-scope', 'method': 'session.create', 'params': dict(
+            request_id='frozen-scope', source='gui', cwd=str(home), follow_profile_config=False)})
+        assert 'result' in response, response
+        sid = response['result']['session_id']
+        live = authority.sessions[sid]
+        policy = policy_for_source(runner, live.source)
+        assert policy is not None and not policy.follows_profile
+        calls, real = [], LocalSessionPolicy._load_row_pick
+        monkeypatch.setattr(LocalSessionPolicy, '_load_row_pick',
+                            lambda self, a, l: (calls.append(self.session_id), real(self, a, l))[1])
+        with policy_scope(policy, authority=authority):
+            assert policy.effective(authority)[1] == 'old-model'
+        assert calls == []
+        assert policy.row_pick(authority, {'model': {'default': 'old-model', 'provider': 'custom'}}) is None
+    finally:
+        await owner.close()
+        store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
 async def test_a_following_bot_chat_keeps_following_a_row_stamp_without_a_composer_marker(home):
     """A top-level runtime stamp without ``composer_override_profile`` is not an explicit pick:
     the following chat still runs the profile's current model."""
