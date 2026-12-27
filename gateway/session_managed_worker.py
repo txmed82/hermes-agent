@@ -367,12 +367,21 @@ class ManagedWorker:
             self.process.stderr.close()
 
 
-def interrupt_managed(authority, actor, ref, generation):
+def managed_interrupt_worker(authority, actor, ref, generation):
+    """The managed worker a Stop would signal, after the same authorization and generation checks;
+    None when this session's running turn is not a managed worker."""
     worker = getattr(authority, '_managed_workers', {}).get(ref.session_id)
     if worker is None:
-        return False
+        return None
     authority.authorize(actor, ref, 'session:control')
     authority.check_approval_generation(ref.session_id, generation)
+    return worker
+
+
+def interrupt_managed(authority, actor, ref, generation):
+    worker = managed_interrupt_worker(authority, actor, ref, generation)
+    if worker is None:
+        return False
     worker.control({'type': 'stop'})
     return True
 

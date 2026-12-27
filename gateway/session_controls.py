@@ -848,7 +848,7 @@ class AuthorityConnection:
         if self._voice_stop_replay(ref, params) or await self._typed_voice_stop(ref, params):
             self._record_voice_stop(ref, params)
             return {'voice_stopped': True}
-        submission = self.submission(ref, params)  # an attached viewer's well-formed input only
+        submission = await self.submission(ref, params)  # an attached viewer's well-formed input only
         self.authority.authorize(self.actor, ref, 'session:submit')
         from gateway.session_inbox import continue_if_inbox
         await continue_if_inbox(self, ref)  # a finished inbox run becomes this client's chat, once
@@ -908,8 +908,9 @@ class AuthorityConnection:
         from tui_gateway import server
         return await asyncio.to_thread(server._consume_typed_stop_phrase, text, ref.session_id, emit=False)
 
-    def submission(self, ref, params):
-        """The admission a ``prompt.submit``-shaped request asks for (``prompt.replace_queued`` too)."""
+    async def submission(self, ref, params, *, allow_steer=True):
+        """The admission a ``prompt.submit``-shaped request asks for (``prompt.replace_queued`` too).
+        ``allow_steer=False`` keeps the replacement at the FIFO tail (the replace verb's contract)."""
         if ref.session_id not in self.subscriptions:
             raise AuthorityRefusal('permission_denied')
         forbidden = set(params) - {'session_id', 'text', 'submission_id', 'input_id', 'queued', 'attachments', 'finite', 'unattended',
@@ -931,7 +932,29 @@ class AuthorityConnection:
         if self.client is not None:
             # The owner stamps the turn with the connection's announced label; the wire cannot.
             payload['client'] = self.client
-        return Submission(request_id, ref, payload, 'queue')
+        intent = await self._submission_intent(ref, params, payload) if allow_steer else 'queue'
+        return Submission(request_id, ref, payload, intent)
+
+    async def _submission_intent(self, ref, params, payload):
+        """A mid-turn prompt on a session whose busy mode is ``steer`` steers the running turn
+        instead of queueing a second turn behind it. Only plain text joins a running turn: a
+        submission carrying attachments, a finite run, a voice turn or a clarify batch keeps
+        its own queued turn."""
+        if (not isinstance(payload.get('text'), str) or not payload['text'].strip()
+                or params.get('display_kind') == 'hidden'
+                or 'attachments' in payload or payload.get('finite') is not None
+                or payload.get('voice_turn') is True or 'clarify_batch' in payload
+                or 'model_override' in payload or 'api_text' in payload):
+            return 'queue'
+        try:
+            handle = await asyncio.to_thread(self.authority._handle, ref)
+        except AuthorityRefusal:
+            return 'queue'
+        if handle.execution_state != 'running':
+            return 'queue'
+        from gateway.session_busy_controls import session_busy_mode
+        mode = await asyncio.to_thread(session_busy_mode, self.authority, ref)
+        return 'steer' if mode == 'steer' else 'queue'
 
     async def mutate(self, ref, params):
         from gateway.session_mutations import mutate_session
@@ -980,7 +1003,7 @@ class AuthorityConnection:
             # Stopped in this RPC: an editor that exits right after its cancel never sends a follow-up
             # interrupt. A stale generation means the turn already settled.
             try:
-                await self.interrupt(ref, {'execution_generation': receipt.execution_generation})
+                await self.interrupt(ref, {'execution_generation': receipt.execution_generation}, cancel_queued=False)
             except AuthorityRefusal as exc:
                 if exc.reason != 'stale_generation':
                     raise
@@ -991,7 +1014,7 @@ class AuthorityConnection:
         # API and ACP do) instead of refusing while the withdrawn prompt runs.
         row = await self.authority.cancel_or_claimed(self.actor, ref, admission_id)
         if row is not None:
-            await self.interrupt(ref, {'execution_generation': row['generation']})
+            await self.interrupt(ref, {'execution_generation': row['generation']}, cancel_queued=False)
         return asdict(await self.authority.receipt(self.actor, ref, admission_id))
 
     async def resolve_unknown(self, ref, params):
@@ -1000,11 +1023,21 @@ class AuthorityConnection:
         return asdict(await self.authority.resolve_unknown(
             self.actor, ref, params['admission_id'], params['execution_generation']))
 
-    async def interrupt(self, ref, params):
-        from gateway.session_managed_worker import interrupt_managed
-        if interrupt_managed(self.authority, self.actor, ref, params.get('execution_generation')):
+    async def interrupt(self, ref, params, *, cancel_queued=True):
+        from gateway.session_managed_worker import managed_interrupt_worker
+        generation = params.get('execution_generation')
+        worker = managed_interrupt_worker(self.authority, self.actor, ref, generation)
+        if worker is not None:
+            # Queue first, then send the worker its stop: a claimed replacement would start a turn.
+            if cancel_queued:
+                await self.authority._cancel_queued_for_stop(ref, self.actor)
+            worker.control({'type': 'stop'})
             return asdict(self.authority._handle(ref))
-        return asdict(await self.authority.interrupt(self.actor, ref, params.get('execution_generation')))
+        # A Stop from the UI owns the session: it cancels this principal's still-queued
+        # admissions too, so stopping one turn does not start the next queued message's turn.
+        # prompt.cancel stops one named admission and passes cancel_queued=False.
+        return asdict(await self.authority.interrupt(self.actor, ref, generation,
+                                                     cancel_queued=cancel_queued))
 
     def _resolve_response(self, frame):
         from gateway.session_presence import seen

@@ -22,7 +22,12 @@ final result has a failed child (``wakes_parent``) is a resume too, bounded: at 
 spend that limit: successful results and process exits, whatever their exit code, are not counted.
 """
 import json
+import logging
 from functools import partial
+
+from gateway.session_unattended_unknown import is_unattended
+
+logger = logging.getLogger(__name__)
 
 # ``_completion_delivery_identity`` kinds: an async delegation's result, a background process's exit
 # and its watch-pattern notices.
@@ -54,10 +59,32 @@ def _noted_descriptor(row):
     return native if native is not None and _producer(native['identity']) in _NATIVE_NOTED else None
 
 
-def noted_completion(row):
+def _row_text(payload):
+    text = payload.get('text')
+    if text is None:
+        text = (payload.get('native_text_v1') or {}).get('event', {}).get('text')
+    return text if isinstance(text, str) else ''
+
+
+def _row_descriptor(row):
+    payload = (row or {}).get('payload') or {}
+    descriptor = payload.get('local_automation_v1') or (payload.get('native_text_v1') or {}).get('automation')
+    return dict(descriptor) if isinstance(descriptor, dict) else None
+
+
+def stop_held(live, row):
+    """A user Stop parked this session (``LiveSession.stop_hold``) and *row* is automation: it must
+    be written as a note, never started as a turn, until the user's next message reaches the FIFO."""
+    return bool(live is not None and getattr(live, 'stop_hold', False)
+                and is_unattended({'principal_id': (row or {}).get('principal_id'),
+                                   'payload': (row or {}).get('payload') or {}}))
+
+
+def noted_completion(row, live=None):
     """*row* is a local completion admission (or a plugin card): a note when it runs with no viewer
-    attached (unless it wakes its parent, which ``note_if_unviewed`` decides when it runs)."""
-    return _noted_descriptor(row) is not None
+    attached (unless it wakes its parent, which ``note_if_unviewed`` decides when it runs), and any
+    automation row a user Stop is holding."""
+    return _noted_descriptor(row) is not None or stop_held(live, row)
 
 
 def _closed_by_user(authority, session_id):
@@ -114,33 +141,48 @@ async def note_if_unviewed(authority, ref, row):
     """The claimed *row*'s response when it was written as a note instead of running, else None.
     It is the FIFO head, so the note lands after every input committed before it and before every
     input committed after; the viewer check and the decision share one loop step."""
-    descriptor = _noted_descriptor(row)
     live = authority.sessions.get(ref.session_id)
+    descriptor = _noted_descriptor(row)
+    held = stop_held(live, row)
+    if descriptor is None and held:
+        # A Stop holds every automation producer, not only the completion kinds that are noted
+        # when nobody watches: a cron relay, a route wake or an internal note is noted too.
+        descriptor = _row_descriptor(row) or {'identity': str(row.get('request_id') or '')}
+    if live is not None and live.stop_parked and not held:
+        # The texts a Stop cancelled land as notes before this (the user's next) turn runs.
+        await flush_parked_notes(authority, ref, live)
     if live is not None and (live.subscribers or (descriptor is None and 'local_automation_v1' not in row['payload'])):
         live.unattended_wakes = 0  # someone is watching, or the user sent this: recoveries count afresh
     if descriptor is None:
         return None
-    from gateway.session_runtime_workers import tracked_write
-    if _producer(descriptor['identity']) == 'cron-report':
+    identity = descriptor.get('identity') or row.get('request_id') or ''
+    if _producer(identity) == 'cron-report':
         # Never fall through to a turn, even on missing live state or a refused readback.
         from gateway.session_cron_report import write_report
         await write_report(authority, ref, row)
         return ''
-    if (live is None or (live.subscribers and _producer(descriptor['identity']) not in _ALWAYS_NOTED)
-            or _wakes_unviewed_parent(authority, ref.session_id, live, descriptor)):
+    if not held and (live is None or (live.subscribers and _producer(identity) not in _ALWAYS_NOTED)
+                     or _wakes_unviewed_parent(authority, ref.session_id, live, descriptor)):
         # The claim left a closed row closed for a note; the turn reopens it as any first turn does.
         await reopen_for_turn(authority, ref)
         return None
+    return await _write_note(authority, ref, row, descriptor, live)
+
+
+async def _write_note(authority, ref, row, descriptor, live):
+    """Record *row*'s text as a completion note in its transcript (no model call), keyed by its
+    admission so a retry never duplicates it."""
     from gateway.session_persistence import authority_persistence
+    from gateway.session_runtime_workers import tracked_write
     from gateway.session_viewer_close import _physical_target
-    metadata = {'completion_note': sorted(set(descriptor.get('identities') or ()) | {descriptor['identity']})}
+    identity = str(descriptor.get('identity') or row.get('request_id') or '')
+    metadata = {'completion_note': sorted(set(descriptor.get('identities') or ()) | {identity})}
     metadata.update({key: descriptor[key] for key in ('display_text', 'notification_category', 'plugin_card')
                      if key in descriptor})
     target = _physical_target(authority, ref.session_id)
-    # Keyed by its admission: a claim is never replayed, and this keeps a write retry exact.
     await tracked_write(authority, partial(
-        authority_persistence(authority).messages.append_completion_note, target, row['admission_id'], row['payload']['text'],
-        descriptor.get('display_kind', 'internal_notification'), metadata))
+        authority_persistence(authority).messages.append_completion_note, target, row['admission_id'],
+        _row_text(row['payload']), descriptor.get('display_kind', 'internal_notification'), metadata))
     refresh = getattr(authority.runner, '_refresh_agent_cache_message_count', None)
     if refresh is not None:  # the owner's own row: a cached agent stays, as after a turn's writes
         await refresh(live.route, target)
@@ -149,3 +191,34 @@ async def note_if_unviewed(authority, ref, row):
         live.event_stream.publish(ref.session_id, card, event_type='plugin.card')
     authority.pending_results[row['admission_id']] = {'result': {'final_response': '', 'messages': []}, 'usage': {}}
     return ''
+
+
+async def flush_parked_notes(authority, ref, live):
+    """Write the automation texts a user Stop cancelled into the transcript as completion notes,
+    keyed by their admission, before the next turn is built: that turn (the user's) reads them as
+    context instead of the notes starting turns of their own."""
+    from gateway.session_persistence import authority_persistence
+    from gateway.session_runtime_workers import tracked_write
+    from gateway.session_viewer_close import _physical_target
+    parked = list(getattr(live, 'stop_parked', ()) or ())
+    if not parked:
+        return
+    target = _physical_target(authority, ref.session_id)
+    for item in parked:
+        descriptor = item.get('descriptor') or {}
+        key = str(item.get('request_id') or item['admission_id'])
+        metadata = {'completion_note': sorted(set(descriptor.get('identities') or ()) | {key})}
+        metadata.update({key2: descriptor[key2] for key2 in ('display_text', 'notification_category', 'plugin_card')
+                         if key2 in descriptor})
+        try:
+            await tracked_write(authority, partial(
+                authority_persistence(authority).messages.append_completion_note, target, item['admission_id'],
+                item['text'], descriptor.get('display_kind', 'internal_notification'), metadata))
+        except Exception:
+            logger.exception('Could not write the stopped automation note %s (%s)',
+                             item['admission_id'], (item['text'] or '')[:80])
+            continue  # kept for the next boundary: the note is never dropped, only delayed
+        live.stop_parked[:] = [p for p in live.stop_parked if p.get('admission_id') != item['admission_id']]
+    refresh = getattr(authority.runner, '_refresh_agent_cache_message_count', None)
+    if refresh is not None and not live.stop_parked:
+        await refresh(live.route, target)
