@@ -145,6 +145,8 @@ def _prepare(authority, session_id, mcp_only=False, adopt_only=False):
     generation = store.sessions.get(session_id).runtime_generation
     stored = store.bindings.receipt(session_id).policy
     old = restore_policy(stored)
+    if old.session_id is None:
+        old = replace(old, session_id=session_id)
     # A bypass launch never reads the profile; cron, Kanban and room routes are not resumed CLI sessions.
     if old.ignore_user_config or old.source not in SURFACES:
         return None

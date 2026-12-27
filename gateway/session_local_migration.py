@@ -164,12 +164,16 @@ def follow_bot_chat(authority, session_id, policy, live, picked=()):
     reaches the profile's route.
     """
     from gateway.session_policy import FOLLOW_ADOPTED, SESSION_PINS, present_sections, profile_target
-    if (policy.follows_profile or policy.ignore_user_config
-            or 'follow_profile_config' in json.loads(policy.request_json)):
+    from gateway.session_policy import entry_serves, explicit_row_pick
+    request = json.loads(policy.request_json)
+    if policy.ignore_user_config or request.get('follow_profile_config') is False:
+        return policy
+    following = policy.follows_profile
+    if not following and 'follow_profile_config' in request:
         return policy
     store = authority_persistence(authority)
     owner = store.sessions.get(session_id)
-    if not bot_chat_row(owner):
+    if not following and not bot_chat_row(owner):
         # Compression can carry the canonical title to a later segment of the same conversation.
         titled = store.sessions.get_by_title('Bot Chat')
         if titled is None:
@@ -179,14 +183,40 @@ def follow_bot_chat(authority, session_id, policy, live, picked=()):
     live = present_sections(live)
     config = json.loads(policy.config_json)
     model = config.get('model') if isinstance(config.get('model'), dict) else {}
-    if composer_pick_holds(owner, live) or ('model' in picked and model.get('selection_profile') is None):
+    from persistence.conversation.sessions import parse_model_config
+    saved = parse_model_config(owner.model_config) if owner is not None else {}
+    row_pick = explicit_row_pick(saved, live)
+    if row_pick is not None and not entry_serves(row_pick, live):
+        # The pick's named entry moved endpoints (its key now belongs to another host): the row
+        # pick no longer holds, as on the recorded-pick path.
+        row_pick = None
+    if following:
+        # A chat that already follows its profile still has to see a composer pick another surface
+        # committed to the row (its top-level model+provider), unless the policy already holds its
+        # own committed pick. Recording it the way a create records a pick keeps the frozen policy
+        # and every later turn on the user's explicit selection.
+        pick = model.get('selection_profile')
+        if pick is not None and pick == list(profile_target(live)) and entry_serves(model, live):
+            return policy
+        if pick is not None or row_pick is None:
+            # A pick the policy already recorded ends when it no longer holds (profile moved, or the
+            # named entry's endpoint moved) exactly as before; only a policy without one adopts the row's.
+            return policy
+        config['model'] = {**row_pick, 'selection_profile': list(profile_target(live))}
+        return replace(policy, model=row_pick['default'], config_json=json.dumps(config))
+    if row_pick is not None:
+        # The row's own top-level model+provider is the explicit pick: authoritative over the
+        # frozen creation model, held until the profile moves as a create records one.
+        config['model'] = {**row_pick, 'selection_profile': list(profile_target(live))}
+    elif composer_pick_holds(owner, live) or ('model' in picked and model.get('selection_profile') is None):
         # Recorded the way a create records a pick: it holds until the profile's model or provider moves.
         # A ``/model`` committed while the chat was frozen is such a pick too (its receipt, in *picked*).
         config.setdefault('model', {})['selection_profile'] = list(profile_target(live))
     pins = config.get(SESSION_PINS) if isinstance(config.get(SESSION_PINS), dict) else {}
     if 'reasoning' in picked and not isinstance(pins.get('reasoning'), bool):
         config[SESSION_PINS] = {**pins, 'reasoning': True}
-    return replace(policy, config_json=json.dumps({**config, FOLLOW_ADOPTED: True}))
+    return replace(policy, model=(row_pick['default'] if row_pick is not None else policy.model),
+                   config_json=json.dumps({**config, FOLLOW_ADOPTED: True}))
 
 
 def _route_is_usage_stamp(row):
@@ -335,6 +365,7 @@ def adopt_legacy_session(authority, actor, row):
     if policy.model != named:
         policy = replace(policy, model=named)
     policy = bind_launch_key(authority, sid, policy, None, config_secrets=private)
+    policy = replace(policy, session_id=sid)
     from gateway.session_local_recovery import local_source
     source = local_source(authority, sid, actor.subject)
     route = authority.runner.session_store._generate_session_key(source)
