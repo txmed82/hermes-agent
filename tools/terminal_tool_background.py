@@ -255,8 +255,9 @@ _SUBAGENT_NOTIFY_NOTE = (
 
 _YIELDED_NOTE = (
     "The user sent a message while this command was running, so it was moved to the "
-    "background WITHOUT being killed and is still running. You will be notified when it "
-    "exits (notify_on_complete). Read the user's message and respond to it now; use "
+    "background WITHOUT being killed and is still running. Answer the user's new message FIRST; "
+    "resume this command's work only if that still makes sense after answering. You will be "
+    "notified when it exits (notify_on_complete); use "
     "process_manage(action='poll'|'wait'|'log', session_id=...) to check on this command."
 )
 

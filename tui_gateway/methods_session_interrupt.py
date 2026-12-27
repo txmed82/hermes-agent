@@ -209,8 +209,8 @@ def _correction_method(name: str, verb: str, accepted_status: str, supported, un
         return _apply_correction(rid, session, verb, text, accepted_status)
 
 
-# Inject text into the next tool result without interrupting (AIAgent.steer(): no new user turn, no role
-# alternation violation).
+# Preempt the current step with this text (AIAgent.steer(): aborts an in-flight request or releases a
+# foreground tool wait, then answers it first in the same turn; no new user turn, role alternation held).
 _correction_method("session.steer", "steer", "queued", lambda agent: hasattr(agent, "steer"),
                    "agent does not support steer")
 # Redirect the active model turn while preserving valid work/context.
