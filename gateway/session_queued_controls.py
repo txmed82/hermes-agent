@@ -220,7 +220,17 @@ async def transfer_admitted_steer(authority, ref, admission_id):
     if row is None:
         raise AuthorityRefusal('not_found')
     if row.status != 'queued':
-        return authority._receipt(admission_row(row))  # an exact retry of a steered row
+        # Exact retry of a steered row: replay the delivery steer_queued performs (a transfer that
+        # committed before the process lost the reply; _deliver is idempotent per admission ticket).
+        if row.status == 'terminal' and row.outcome == 'steering' and steer_replayed(row):
+            live = authority.sessions.get(ref.session_id)
+            if live is not None:
+                with live.event_stream.lock:
+                    agent = _receiving_agent(authority, ref.session_id, row.generation)
+                    if agent is not None:
+                        _deliver(authority, ref.session_id, row.generation, agent, admission_id,
+                                 (row.payload or {}).get('text'))
+        return authority._receipt(admission_row(row))
     handle = authority._handle(ref)
     text = (row.payload or {}).get('text')
     if handle.execution_state != 'running' or not isinstance(text, str) or not text.strip():
