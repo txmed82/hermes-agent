@@ -53,6 +53,34 @@ _DELETE_COMPRESSION_LOCK_SQL = "DELETE FROM compression_locks WHERE session_id =
 _DISPLAY_ACTIVE_CLAUSE = " AND (active = 1 OR compacted = 1)"
 
 
+def _report_page_sql(active_clause: str, latest: bool) -> str:
+    """Move only reports after the older turns copied by in-place compaction.
+
+    Keep the active rows in physical order. Bound a tail read by the earliest logical
+    position of its last K turns: a report older than that cannot enter the last K.
+    If there are fewer than K live rows, include all reports. Sort ids, not payloads.
+    """
+    direction = "DESC" if latest else "ASC"
+    bound = "" if not latest else """
+        AND m.id >= (SELECT CASE WHEN COUNT(*) = :window THEN COALESCE(MIN(pos), 0) ELSE 0 END
+                     FROM (SELECT COALESCE(display_order, id) AS pos FROM messages
+                           WHERE session_id = :sid AND active = 1 ORDER BY id DESC LIMIT :window))"""
+    return f"""
+        WITH page AS (
+            SELECT id, CASE WHEN active THEN id ELSE COALESCE((
+                SELECT MAX(older.id) FROM messages older
+                WHERE older.session_id = m.session_id AND older.active = 1
+                  AND older.id > m.id AND older.display_order < m.id
+            ), id) END AS anchor
+            FROM messages m WHERE session_id = :sid{active_clause}{bound}
+            ORDER BY anchor {direction}, active {"ASC" if latest else "DESC"}, id {direction}
+            LIMIT :count OFFSET :offset
+        )
+        SELECT m.* FROM page JOIN messages m ON m.id = page.id
+        ORDER BY page.anchor, m.active DESC, m.id
+    """
+
+
 def _lineage_rows_sql(columns: str, session_ids, row_filter: str = "") -> str:
     """``SELECT <columns>`` of the rows of *session_ids* (one ``?`` each) that match *row_filter* (``""`` or
     ``" AND ..."``), in id order, without sorting the rows.

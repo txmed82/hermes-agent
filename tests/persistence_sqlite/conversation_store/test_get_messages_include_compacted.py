@@ -75,6 +75,28 @@ def _row_ids(db, sid, **kwargs):
     return [m["id"] for m in get_messages(db, sid, **kwargs)]
 
 
+def test_report_stays_between_turns_when_compaction_reinserts_the_older_turn(db):
+    from persistence.sqlite.conversation._store.detached_results import append_completion_note
+
+    sid = "forecast"
+    create_session(db, sid, source="cli")
+    append_message(db, sid, "user", "Old question")
+    old = get_messages(db, sid)
+    report = append_completion_note(db, sid, "receipt", "Scheduled report\n\nClear skies", "cron_report",
+                                    {"job_id": "weather", "execution_id": "weekly"})
+    archive_and_compact(db, sid, old)
+    newer = append_message(db, sid, "user", "New question")
+    previous, = _row_ids(db, sid, limit=1)
+    assert previous > report
+    assert _row_ids(db, sid, include_reports=True, latest=True, limit=2) == [report, newer]
+    assert _row_ids(db, sid, include_reports=True, latest=True, limit=2, offset=2) == [previous]
+    assert _row_ids(db, sid) == [previous, newer]
+    assert _row_ids(db, sid, include_reports=True) == [previous, report, newer]
+    assert [_row_ids(db, sid, include_reports=True, latest=True, limit=1, offset=i)
+            for i in range(3)] == [[newer], [report], [previous]]
+    assert _row_ids(db, sid, include_reports=True, after_id=report - 1, limit=1) == [report]
+
+
 class TestIncludeCompacted:
     def test_default_returns_only_active_rows(self, db):
         """Regression guard: the default read must not change behaviour."""

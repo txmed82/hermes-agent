@@ -840,6 +840,14 @@ async def get_session_messages(
     projected_messages = await asyncio.to_thread(
         _project_for_display, messages, home=_history_profile_home(profile),
         inline_images=inline_images)
+    # Lightweight chat clients discard system rows. Give a passive scheduled report
+    # a visible bubble only on their text-only tail pages. Never change storage,
+    # model history, or the archive used to count branchable conversation turns.
+    if order == "latest" and not inline_images and not include_compacted:
+        for message in projected_messages:
+            if (message.get("role") == "system" and message.get("display_kind") == "cron_report"
+                    and message.get("compacted") and not message.get("active")):
+                message.update(stored_role="system", role="assistant")
     return {
         "session_id": sid,
         # The same stamp list rows carry, so the Desktop keys a page under the
