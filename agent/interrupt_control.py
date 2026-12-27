@@ -242,7 +242,7 @@ class InterruptControlMixin:
                 _fence(), when_in_flight=False, failure_log="Compression hard-cancel fence admission failed"
             )
             if getattr(self, "_pending_redirect", None):
-                self._mark_pending_redirect_tickets(False)
+                self._mark_pending_redirect_tickets(False, locked=True)
             self._pending_redirect = None
             self._pending_redirect_from_steer = False
 
@@ -304,7 +304,7 @@ class InterruptControlMixin:
             getattr(self, "_hard_interrupt_requested", threading.Event()).clear()
             if not preserve_redirect:
                 if getattr(self, "_pending_redirect", None):
-                    self._mark_pending_redirect_tickets(False)
+                    self._mark_pending_redirect_tickets(False, locked=True)
                 self._pending_redirect = None
                 self._pending_redirect_from_steer = False
         self._interrupt_thread_signal_pending = False
@@ -338,10 +338,25 @@ class InterruptControlMixin:
         self._try_preempt_for_steer()
         return True
 
-    def _mark_pending_redirect_tickets(self, consumed: bool) -> None:
-        tickets = vars(self).pop("_pending_redirect_tickets", None) or []
-        for ticket in tickets:
-            _steer_fates(self)[ticket] = bool(consumed)
+    def _mark_pending_redirect_tickets(self, consumed: bool, *, locked: bool = False) -> None:
+        lock = getattr(self, "_pending_redirect_lock", None)
+        with (contextlib.nullcontext() if locked or lock is None else lock):
+            tickets = vars(self).pop("_pending_redirect_tickets", None) or []
+            for ticket in tickets:
+                _steer_fates(self)[ticket] = bool(consumed)
+
+    def _requeue_pending_redirect(self) -> Optional[str]:
+        """Hand an unapplied redirect back as the next user turn, settling its steer tickets."""
+        with _ic_lock(self, "_pending_redirect_lock"):
+            text = _ic_slot(self, "_pending_redirect_lock", "_pending_redirect")
+            if not text:
+                return None
+            self._pending_redirect = None
+            self._pending_redirect_from_steer = False
+            tickets = vars(self).pop("_pending_redirect_tickets", None) or []
+            for ticket in tickets:
+                _steer_fates(self)[ticket] = True  # text is handed back for the next user turn
+        return text
 
     def _take_steer_parts_for_redirect(self) -> Optional[str]:
         """Move buffered steers into the redirect correction; ticket settlement waits for the append."""
@@ -386,10 +401,13 @@ class InterruptControlMixin:
         if self._steer_waits_for_human():
             return False
         _model_active = getattr(self, "_model_request_active", None)
-        if _model_active is not None and _model_active.is_set():
-            return self._preempt_model_request()
+        if _model_active is not None and _model_active.is_set() and self._preempt_model_request():
+            return True
         if getattr(self, "_executing_tools", False):
             self._preempt_requested = True
+            if not getattr(self, "_executing_tools", False):  # batch ended before the flag landed
+                self._preempt_requested = False
+                return False
             for tid in _ic_worker_tids(self):
                 _request_yield(tid)
             return True
@@ -400,6 +418,12 @@ class InterruptControlMixin:
         if lock is None:
             return False
         with lock:
+            # Re-check under the lock: perform_api_call clears the marker under this same lock, so a
+            # request that finished between steer()'s check and here is observed as finished (no
+            # interrupt with no live request to abort).
+            _model_active = getattr(self, "_model_request_active", None)
+            if _model_active is None or not _model_active.is_set():
+                return False
             existing = _ic_slot(self, "_pending_redirect_lock", "_pending_redirect")
             if getattr(self, "_interrupt_requested", False) and not existing:
                 return False
@@ -411,6 +435,7 @@ class InterruptControlMixin:
             )
             self._interrupt_requested = True
             self._interrupt_message = None
+            self._tool_interrupt_reason = None
             self._turn_user_intervened = True
             self._pending_redirect_from_steer = True
         _execution_thread_id = getattr(self, "_execution_thread_id", None)

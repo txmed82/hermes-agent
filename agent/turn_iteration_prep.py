@@ -31,12 +31,6 @@ logger = logging.getLogger("agent.conversation_loop")
 _INTERRUPT_SCAFFOLD_MARKER = "[This response was interrupted by a user correction.]"
 
 
-# One-time wrap-up notice appended when a wall-clock run budget (--run-budget) crosses 80%.
-RUN_BUDGET_WRAPUP_NOTICE = (
-    "[SYSTEM NOTICE — run time budget nearly exhausted] Run time budget nearly exhausted. "
-    "Stop new discovery/verification work now. Produce the required final deliverable "
-    "(answer/JSON/summary) from the state you already have, completing only mandatory writes."
-)
 
 
 def _apply_active_turn_redirect(agent: Any, messages: list[dict[str, Any]], text: str, *, priority: bool = False) -> None:
@@ -239,6 +233,9 @@ def prepare_iteration(
     # 401 was a storm, and the pool benched the sole credential for all of them.
     agent._adopt_nous_key_before_expiry()
 
+    # A steer that raced the end of the previous tool batch may have set the flag after that
+    # batch cleared it; clear per iteration so it cannot skip the next legitimate batch.
+    agent._preempt_requested = False
     # Drain a /steer sent during the last API call so it lands THIS iteration. Delivered as a
     # standalone user row after the newest tool result (never smeared onto the tool row: that
     # row is already persisted append-only, so replay would diverge from the live request and
@@ -561,7 +558,8 @@ def apply_retry_restarts(
             )
             # The correction that tripped the cap was never applied; hand it back as the
             # next user turn (result["pending_steer"]) instead of losing it to clear_interrupt().
-            _unapplied = agent._drain_pending_redirect()
+            _requeue = getattr(agent, "_requeue_pending_redirect", None)
+            _unapplied = _requeue() if callable(_requeue) else agent._drain_pending_redirect()
             if _unapplied:
                 agent.steer(_unapplied)
             return _verdict("break")

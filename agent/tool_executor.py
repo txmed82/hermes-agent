@@ -33,7 +33,7 @@ from agent.display import (
 )
 from agent.compression_marker import _COMPRESSION_MARKER_PREFIX
 from agent.tool_executor_deadline import _ConcurrentToolAuthorizationGate
-from agent.interrupt_control import _REASON_USER_INTERRUPT, interrupt_skip_wording
+from agent.interrupt_control import _REASON_USER_INTERRUPT, _ic_worker_tids, interrupt_skip_wording
 from session_rules.turns import coalesce_tool_call_id
 from agent.onboarding import observe_tool_result as observe_onboarding_result
 from agent import plugin_live_notes
@@ -783,6 +783,9 @@ def _preempt_deferred_for_human_prompt(agent) -> bool:
     try:
         if callable(waits) and waits():
             agent._preempt_requested = False
+            from tools.context import consume_yield
+            for tid in _ic_worker_tids(agent):
+                consume_yield(tid)  # drop the yield asked for a preempt that was deferred
             return True
     except Exception:
         logger.debug("human-prompt preempt check failed", exc_info=True)
@@ -798,6 +801,13 @@ def _preempted_tool_message(function_name: str, function_args: Any) -> str:
         detail = str(safe_args)
     if len(detail) > 160:
         detail = detail[:160] + "..."
+    if function_name == "delegate_task":
+        return (
+            "[Tool execution cancelled — delegate_task was cut off because the user sent a new message. "
+            "The delegated subagents are still running in the background; their result is not included in this "
+            "tool call (check them with delegate_task action='list'). Answer the user's new message first; "
+            "wait for or retry this work only if it still makes sense.]"
+        )
     return (
         f"[Tool execution cancelled — {function_name} was cut off because the user sent a new message. "
         f"The call was still in progress ({detail}); its result is not included. "
@@ -1604,7 +1614,7 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
         _append_skipped_tool_results(
             agent, messages, tool_calls, effective_task_id,
             content=_skip_content,
-            hook_error_type="user_interrupt",
+            hook_error_type="user_interrupt" if agent._interrupt_requested else "tool_preempted",
             flush_stage="cancelled tool result",
             stop_on_flush_failure=False,
         )
@@ -1912,7 +1922,7 @@ def _execute_tool_calls_sequential(agent, assistant_message, messages: list, eff
                 agent, messages, tool_calls[i - 1:], effective_task_id,
                 notice="tool call(s)",
                 content=_skip_content,
-                hook_error_type="user_interrupt",
+                hook_error_type="user_interrupt" if agent._interrupt_requested else "tool_preempted",
                 hook_id=lambda tc: getattr(tc, "id", "") or "",
                 flush_stage="cancelled tool result",
             ):
