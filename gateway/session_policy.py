@@ -224,7 +224,10 @@ class LocalSessionPolicy:
             if held:
                 config['model'] = _held_pick(frozen, config.get('model') or {})
             else:
-                row_pick = self.row_pick(authority, live)
+                # An existing pick that no longer holds (the profile moved, or the entry its credential
+                # came from moved endpoints) ends here as it always did. Only a policy that never
+                # recorded a pick consults the row another surface committed one to.
+                row_pick = None if pick is not None else self.row_pick(authority, live)
                 if row_pick is not None:
                     config['model'] = _held_pick(row_pick, config.get('model') or {})
                     model = row_pick['default']
@@ -288,7 +291,8 @@ class LocalSessionPolicy:
         if not live:
             return None
         held = _TURN_ROW_PICK.get()
-        if held is not None and held[0] == self:
+        if held is not None and (held[0] is self or (
+                self.session_id is not None and held[0].session_id == self.session_id)):
             return held[1]
         return self._load_row_pick(authority, live)
 

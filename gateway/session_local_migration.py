@@ -194,7 +194,9 @@ def follow_bot_chat(authority, session_id, policy, live, picked=()):
         pick = model.get('selection_profile')
         if pick is not None and pick == list(profile_target(live)) and entry_serves(model, live):
             return policy
-        if row_pick is None:
+        if pick is not None or row_pick is None:
+            # A pick the policy already recorded ends when it no longer holds (profile moved, or the
+            # named entry's endpoint moved) exactly as before; only a policy without one adopts the row's.
             return policy
         config['model'] = {**row_pick, 'selection_profile': list(profile_target(live))}
         return replace(policy, model=row_pick['default'], config_json=json.dumps(config))

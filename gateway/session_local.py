@@ -572,9 +572,15 @@ def service_tier_fast(authority, ref, tier: str) -> bool:
 def local_session_info(authority, ref):
     live = authority.sessions[ref.session_id]
     agent = authority.agent(ref)
-    from gateway.session_authorities import served_profile_name
-    from gateway.session_policy import policy_for_source
+    from gateway.session_policy import policy_for_source, profile_read_scope
     policy = policy_for_source(authority.runner, live.source)
+    scope = profile_read_scope(policy, authority) if policy is not None else nullcontext()
+    with scope:
+        return _local_session_info_body(authority, ref, live, agent, policy)
+
+
+def _local_session_info_body(authority, ref, live, agent, policy):
+    from gateway.session_authorities import served_profile_name
     if live.source is None:  # a history mount: what its stored row says
         source = authority_persistence(authority).sessions.get(ref.session_id).source
     else:
