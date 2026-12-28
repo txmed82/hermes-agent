@@ -197,6 +197,20 @@ def test_a_coalesced_completion_batch_is_preempted_only_when_every_process_in_it
     assert 'preempted' not in deliver(False, True)
 
 
+def test_a_waiting_completion_folds_a_new_one_only_when_both_or_neither_were_cut_off():
+    """The FIFO-tail fold builds the joined admission from the NEW completion's metadata: folding a
+    plain exit into a preempted one (or the reverse) would turn a waking result into a note, or a
+    note into a turn. Mixed pairs stay separate admissions."""
+    from gateway.session_automation import _folds_with
+
+    card = {'display_kind': 'process_complete'}
+    assert _folds_with(card, dict(card))
+    assert _folds_with({**card, 'preempted': True}, {**card, 'completion_preempted': True})
+    assert not _folds_with({**card, 'preempted': True}, dict(card))
+    assert not _folds_with(card, {**card, 'completion_preempted': True})
+    assert not _folds_with(card, {'display_kind': 'async_delegation_complete'})
+
+
 def test_the_admission_descriptor_stores_preempted_and_refuses_anything_but_true(monkeypatch):
     from gateway import session_automation
     from persistence import AuthorityRefusal
