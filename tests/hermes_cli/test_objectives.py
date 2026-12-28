@@ -93,6 +93,8 @@ def test_complete_only_on_verified_result_and_strict_judgment(board, monkeypatch
     assert seen[0]["contract"]["outcome"].startswith("Restore and verify")
     assert seen[0]["verified"]["roundtrip"]["sha256"] == DIGEST
     assert objectives.status(board, tid)["wait"] == "completed"
+    duplicate = json.loads(tools._handle_complete({"summary": "verified", "metadata": meta}))
+    assert "already complete" in duplicate["error"] and "stale" not in duplicate["error"]
     assert kb.claim_task(board, tid) is None
 
 
@@ -240,7 +242,7 @@ def test_worker_feedback_pending_is_not_a_second_judgment(board, monkeypatch):
 
 
 @pytest.mark.parametrize("case", ["checkpoint", "diagnostic", "attempt"])
-def test_worker_feedback_unavailable_never_echoes_private_state(board, monkeypatch, case):
+def test_worker_feedback_unavailable_never_echoes_private_state(board, monkeypatch, case, caplog):
     from hermes_cli import goals, objectives, objective_returns, objective_feedback
 
     tid = create()
@@ -248,7 +250,7 @@ def test_worker_feedback_unavailable_never_echoes_private_state(board, monkeypat
     args = {"summary": "private report", "metadata": proof(board, tid)}
 
     def unreadable(*args):
-        raise ValueError("private checkpoint")
+        raise RuntimeError("private checkpoint")
 
     def judge(*unused):
         if case == "attempt":
@@ -262,9 +264,28 @@ def test_worker_feedback_unavailable_never_echoes_private_state(board, monkeypat
         monkeypatch.setattr(objective_feedback, "_detail", unreadable)
     error = json.loads(tools._handle_complete(args))["error"]
     assert "cannot confirm" in error.lower() and "private" not in error and "continue" not in error
-    if case != "checkpoint":
+    if case == "checkpoint":
+        assert "objective completion failed" in caplog.text and "private checkpoint" not in caplog.text
+    else:
         state = objectives.status(board, tid)
         assert state and state["judged"] == {"verdict": "continue"}
+
+
+def test_worker_feedback_reads_detail_only_after_refusal(board, monkeypatch):
+    from hermes_cli import objective_feedback
+
+    tid = create()
+    claim(board, tid, monkeypatch)
+    reads = []
+    detail = objective_feedback._detail
+
+    def observe(state):
+        reads.append(state["turn"])
+        return detail(state)
+
+    monkeypatch.setattr(objective_feedback, "_detail", observe)
+    error = json.loads(tools._handle_complete({"summary": "no proof"}))["error"]
+    assert len(reads) == 1 and "No judgment" in error
 
 
 def test_stall_gets_one_independent_alternative_no_replay(board, monkeypatch):
