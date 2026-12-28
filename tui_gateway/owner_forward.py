@@ -27,6 +27,8 @@ from concurrent.futures import TimeoutError as FutureTimeout
 from pathlib import Path
 from typing import Any
 
+from tui_gateway.owner_watch import first_relay
+
 logger = logging.getLogger(__name__)
 
 #: Ledger states a forwarded prompt may wait behind: they end on their own.
@@ -241,10 +243,14 @@ class _Relay:
                     if (not isinstance(params, dict) or params.get("type") != "message.complete"
                             or params.get("execution_generation") != generation):
                         continue
-                    self.emit("message.complete", self.sid, {"text": ""})
+                    # The session's owner watch may have relayed this completion already (owner_watch).
+                    if first_relay(self.session, generation, "message.complete"):
+                        self.emit("message.complete", self.sid, {"text": ""})
                     settled = True
         finally:
-            if not settled and not self.session.get("_finalized"):
+            # Unless the session's owner watch already settled this claim (owner_watch).
+            if (not settled and not self.session.get("_finalized")
+                    and first_relay(self.session, generation, "message.complete")):
                 self.emit("message.complete", self.sid, {"text": ""})
 
     async def _submit(self, client, target: str) -> dict:
@@ -279,6 +285,7 @@ class _Relay:
 
     async def _relay(self, client, admission_id: str) -> None:
         settled = False
+        generation = None  # the admission's claim, once a frame names it
         try:
             async with asyncio.timeout(RELAY_TIMEOUT_S):
                 while not settled and not self.session.get("_finalized"):
@@ -297,18 +304,24 @@ class _Relay:
                         continue
                     if params.get("admission_id") != admission_id:
                         continue
+                    if type(params.get("execution_generation")) is int:
+                        generation = params["execution_generation"]
                     event_type = params.get("type")
                     if event_type not in _RELAYED:
                         continue
                     payload = _payload_for(event_type, params.get("payload"))
                     if payload is None:
                         continue
-                    self.emit(event_type, self.sid, payload)
+                    # The session's owner watch sees the same owner frames: the client gets each once.
+                    if first_relay(self.session, params.get("execution_generation"), event_type):
+                        self.emit(event_type, self.sid, payload)
                     settled = event_type == "message.complete"
         finally:
-            if not settled and not self.session.get("_finalized"):
+            if (not settled and not self.session.get("_finalized")
+                    and first_relay(self.session, generation, "message.complete")):
                 # Lost the owner mid-relay: the work is durable and still runs there. An empty
-                # completion settles the bubble; the client re-reads the stored transcript.
+                # completion settles the bubble (unless the owner watch already relayed this claim's
+                # completion); the client re-reads the stored transcript.
                 self.emit("message.complete", self.sid, {"text": ""})
 
 

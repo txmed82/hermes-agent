@@ -949,6 +949,20 @@ def _resume_eager(ctx: _Resume) -> dict:
 
 @method("session.resume")
 def _(rid, params: dict) -> dict:
+    resp = _session_resume(rid, params)
+    # A chat whose turns the gateway owner runs (cron relays, teammate deliveries, background
+    # wake-ups into a Bot Chat) shows them here too, so the client offers Stop for them.
+    sid = ((resp or {}).get("result") or {}).get("session_id") if isinstance(resp, dict) else None
+    if isinstance(sid, str) and (session := _sessions.get(sid)) is not None:
+        try:
+            from tui_gateway.owner_watch import watch_owner
+            watch_owner(sid, session)
+        except Exception:  # health: allow BLE001 -- the resume answered already; a watch is best effort
+            logger.warning("owner watch did not start for %s", sid, exc_info=True)
+    return resp
+
+
+def _session_resume(rid, params: dict) -> dict:
     if not (target := params.get("session_id", "")):
         return _err(rid, 4006, "session_id required")
     ctx = _Resume(rid, params, target)
