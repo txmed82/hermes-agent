@@ -124,7 +124,8 @@ def test_new_build_binds_merged_publication_to_claim(boards, enabled, monkeypatc
     calls = []
     url = "https://github.com/example/repo/pull/1"
 
-    def collect(contract, published_pr, assignee):
+    def collect(contract, published_pr, assignee, *, objective_ci):
+        assert objective_ci == {"build"}
         assert not source.in_transaction
         calls.append(contract)
         branch = "objective/" + digest
@@ -133,7 +134,8 @@ def test_new_build_binds_merged_publication_to_claim(boards, enabled, monkeypatc
         return dict(ok=contract == published_pr == url, classification="success", pr_url=contract,
                     head_sha="a" * 40, head_ref=branch, head_repo="other/repo" if case == "fork" else "example/repo",
                     base_ref="dev" if case == "base" else "main", merge_sha=None if case == "open" else "c" * 40,
-                    checks=[dict(name="build", head_sha="a" * 40, conclusion="success")])
+                    checks=[dict(name="build", id=123, app_id=15368, head_sha="a" * 40,
+                                 classification="success", conclusion="success")])
 
     monkeypatch.setattr(store, "collect_acceptance", collect)
     monkeypatch.setattr(objectives, "_ask", lambda *a, **kw: dict(verdict="done", criteria=["build"], endpoint="positive"))

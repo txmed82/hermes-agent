@@ -267,6 +267,14 @@ def _attachment(conn, state, aid, digest, board=None):
     return None
 
 
+def _ci_binding(receipt):
+    refs = {key: receipt.get(key) for key in ("head_repo", "head_ref", "base_ref", "base_sha", "merge_sha",
+                                               "required", "policy")}
+    required = {r["context"] for r in receipt.get("required", [])}
+    observations = sorted((c["name"], c["id"]) for c in receipt["checks"] if c["name"] in required)
+    return _hash([refs, observations])
+
+
 def _ci(state, name, acceptance):
     if not acceptance:
         return None
@@ -280,8 +288,16 @@ def _ci(state, name, acceptance):
             or receipt.get("pr_url") != url or not re.fullmatch("[0-9a-f]{40}", sha or "")):
         return None
     checks = [c for c in receipt["checks"] if c.get("name") == name]
-    if len(checks) == 1 and checks[0].get("head_sha") == sha and checks[0].get("conclusion") == "success":
-        result = {"ci": name, "head_sha": sha, "pr_url": url, "run_id": run}
+    if len(checks) != 1:
+        return None
+    check = checks[0]
+    if (check.get("head_sha") == sha and check.get("conclusion") == "success"
+            and check.get("classification") == "success" and type(check.get("id")) is int
+            and type(check.get("app_id")) is int):
+        # Same SHA is not sufficient: a rerun or a change of base, producer or
+        # required policy during judgment is a different observation.
+        result = {"ci": name, "head_sha": sha, "pr_url": url, "run_id": run,
+                  "check_id": check["id"], "app_id": check["app_id"], "binding": _ci_binding(receipt)}
         contract = state["contract"]
         if contract.get("lane") == "build":
             repo = contract["repository"]

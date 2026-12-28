@@ -31,7 +31,7 @@ def classify(check: dict, sha: str, outcome: str | None, is_run: bool) -> str:
     return {"success": "success", "failure": "failure", "error": "infra", "pending": "pending"}.get(outcome, "infra")
 
 
-def read_head(api, repo: str, number: int, sha: str, branch: str) -> dict:
+def read_head(api, repo: str, number: int, sha: str, branch: str, *, inspect_checks=None) -> dict:
     """Collect the evidence on ``sha`` and every reason it is not clean.
 
     ``blockers`` is empty only for a clean head that is still the PR's. ``missing``, ``pending``
@@ -70,6 +70,8 @@ def read_head(api, repo: str, number: int, sha: str, branch: str) -> dict:
     unresolved = [t for t in threads if t["isResolved"] is not True]
     if unresolved:
         block("review", f"{len(unresolved)} unresolved review thread(s)")
+    if inspect_checks:
+        inspect_checks(checks, runs, statuses)
     # Read the PR again last: evidence for a head it has left is never transferable.
     current = api(f"repos/{repo}/pulls/{number}")
     if any(p["head"]["sha"] != sha or p["base"]["ref"] != branch for p in (pull, current)):

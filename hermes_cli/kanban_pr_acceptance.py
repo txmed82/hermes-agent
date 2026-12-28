@@ -16,7 +16,7 @@ import subprocess
 from pathlib import Path
 from urllib.parse import quote
 
-from hermes_cli.pr_evidence import REVIEW, REVIEW_APP, classify, read_head
+from hermes_cli.pr_evidence import ACTIONS_APP, REVIEW, REVIEW_APP, _listing, _review, classify, read_head
 
 _REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 _PR = re.compile(r"https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/([1-9][0-9]*)")
@@ -160,7 +160,7 @@ def _assignee_profile_home(assignee: str | None) -> str | None:
 
 
 def collect_acceptance(contract: str, published_pr: str | None,
-                       assignee: str | None = None) -> dict:
+                       assignee: str | None = None, *, objective_ci: frozenset[str] = frozenset()) -> dict:
     receipt = {"ok": False, "classification": "missing", "head_sha": None,
                "pr_url": published_pr, "checks": [],
                "recovery": "Fix required failures, rerun infrastructure checks or wait, then retry completion. "
@@ -176,7 +176,9 @@ def collect_acceptance(contract: str, published_pr: str | None,
         repo, number = match[1], int(match[2])
         receipt["pr_url"] = url
         owner, name = repo.split("/")
-        query = f'{{repository(owner:{json.dumps(owner)},name:{json.dumps(name)}){{pullRequest(number:{number:d}){{headRefOid baseRefName baseRefOid state\n            baseRef{{branchProtectionRule{{requiredStatusChecks{{context app{{databaseId}}}}}}}}}}}}}}'
+        refs = ("number headRefName headRepository{nameWithOwner} baseRepository{nameWithOwner} mergeCommit{oid}"
+                if objective_ci else "")
+        query = f'{{repository(owner:{json.dumps(owner)},name:{json.dumps(name)}){{pullRequest(number:{number:d}){{headRefOid baseRefName baseRefOid state {refs}\n            baseRef{{branchProtectionRule{{requiredStatusChecks{{context app{{databaseId}}}}}}}}}}}}}}'
         repository = _api("graphql", query=query, profile_home=profile_home)["data"]["repository"]
         if repository is None:
             # A private repo the login cannot read resolves to null, not an error.
@@ -194,7 +196,7 @@ def collect_acceptance(contract: str, published_pr: str | None,
         except _PlanLimited:
             if required or not _hermes_policy(receipt, repo, number, pr, profile_home, plan_refused=True):
                 raise
-            return _hermes_acceptance(receipt, repo, number, pr, profile_home)
+            return _hermes_acceptance(receipt, repo, number, pr, profile_home, objective_ci)
         demands = sorted({rule["type"] for page in rules for rule in page} - _RULES_WITHOUT_EVIDENCE)
         for page in rules:
             for rule in page:
@@ -202,12 +204,12 @@ def collect_acceptance(contract: str, published_pr: str | None,
                     required.update((r["context"], r.get("integration_id"))
                                     for r in rule["parameters"]["required_status_checks"])
         receipt["required"] = [{"context": c, "app_id": a} for c, a in sorted(required, key=str)]
+        if demands and (objective_ci or not required):
+            receipt["detail"] = f"GitHub requires evidence this reader cannot judge: {', '.join(demands)}."
+            return receipt
         if not required:
-            if demands:
-                receipt["detail"] = f"GitHub requires evidence this reader cannot judge: {', '.join(demands)}."
-                return receipt
             if _hermes_policy(receipt, repo, number, pr, profile_home, plan_refused=False):
-                return _hermes_acceptance(receipt, repo, number, pr, profile_home)
+                return _hermes_acceptance(receipt, repo, number, pr, profile_home, objective_ci)
             receipt["detail"] = "No repository-required checks are configured; explicitly use a local-only contract for non-CI tasks."
             return receipt
         pages = _api(f"repos/{repo}/commits/{sha}/check-runs?per_page=100&filter=latest",
@@ -217,31 +219,16 @@ def collect_acceptance(contract: str, published_pr: str | None,
             raise ValueError("Incomplete check-run pagination")
         statuses = [{**s, "sha": sha} for page in _api(f"repos/{repo}/commits/{sha}/statuses?per_page=100",
                                                        paginate=True, profile_home=profile_home) for s in page]
-        outcomes = []
-        for context, app_id in sorted(required, key=str):
-            matching = [r for r in runs if r["name"] == context and
-                        (app_id in (None, -1) or r["app"]["id"] == app_id)]
-            # Status APIs expose an actor, not the originating integration ID.
-            observed = [s for s in statuses if s["context"] == context]
-            latest = max(observed, key=lambda s: s["id"]) if observed else None
-            selected = matching + ([latest] if latest and app_id in (None, -1) else [])
-            if not selected:
-                if latest and app_id is not None and app_id != -1:
-                    outcomes.append(_record_unverifiable_status(receipt, latest, sha, app_id))
-                else:
-                    outcomes.append("missing")
-                    receipt["checks"].append({"name": context, "classification": "missing", "head_sha": sha})
-            for check in selected:
-                is_run = "conclusion" in check
-                outcome = check.get("conclusion") if is_run else check["state"]
-                classification = classify(check, sha, outcome, is_run)
-                outcomes.append(classification)
-                receipt["checks"].append({"name": context, "id": check["id"],
-                    "url": check.get("html_url") or check.get("target_url"),
-                    "head_sha": check.get("head_sha", check.get("sha")),
-                    "classification": classification, "conclusion": outcome})
+        outcomes = _required_checks(receipt, required, runs, statuses, sha)
+        if objective_ci:
+            def api(endpoint, **kwargs):
+                return _api(endpoint, profile_home=profile_home, **kwargs)
+
+            _named_checks(api, receipt, objective_ci, repo, number, pr, runs, statuses)
         # Re-read after all pages: old-head successes are never transferable.
         current = _api(f"repos/{repo}/pulls/{number}", profile_home=profile_home)
+        if objective_ci:
+            _verify_refs(receipt, repo, number, pr, current)
         if current["head"]["sha"] != sha or current["base"]["ref"] != branch or (current["state"] == "closed" and not current.get("merged")):
             receipt.update(classification="stale", detail="PR head/base changed while collecting evidence; retry.")
             return receipt
@@ -264,6 +251,132 @@ def collect_acceptance(contract: str, published_pr: str | None,
         # Never persist gh stderr (credentials/host details); the failed phase is actionable.
         receipt.update(classification="infra", detail="GitHub acceptance evidence unavailable or incomplete; check gh authentication/API access and retry.")
         return receipt
+
+
+def _required_checks(receipt, required, runs, statuses, sha):
+    outcomes = []
+    for context, app_id in sorted(required, key=str):
+        matching = [r for r in runs if r["name"] == context and
+                    (app_id in (None, -1) or r["app"]["id"] == app_id)]
+        # Status APIs expose an actor, not the originating integration ID.
+        observed = [s for s in statuses if s["context"] == context]
+        latest = max(observed, key=lambda s: s["id"]) if observed else None
+        selected = matching + ([latest] if latest and app_id in (None, -1) else [])
+        if not selected:
+            if latest and app_id is not None and app_id != -1:
+                outcomes.append(_record_unverifiable_status(receipt, latest, sha, app_id))
+            else:
+                outcomes.append("missing")
+                receipt["checks"].append({"name": context, "classification": "missing", "head_sha": sha})
+        for check in selected:
+            is_run = "conclusion" in check
+            outcome = check.get("conclusion") if is_run else check["state"]
+            classification = classify(check, sha, outcome, is_run)
+            outcomes.append(classification)
+            receipt["checks"].append({"name": context, "id": check["id"],
+                "url": check.get("html_url") or check.get("target_url"),
+                "head_sha": check.get("head_sha", check.get("sha")),
+                "classification": classification, "conclusion": outcome})
+    return outcomes
+
+
+def _verify_refs(receipt, repo, number, pr, current):
+    merged = pr["state"] == "MERGED"
+    head, base = current["head"], current["base"]
+    if (current["number"] != number or pr["number"] != number or current["merged"] is not merged
+            or current["state"] != ("closed" if merged else "open")
+            or head["repo"]["full_name"] != pr["headRepository"]["nameWithOwner"]
+            or head["ref"] != pr["headRefName"] or head["sha"] != pr["headRefOid"]
+            or base["repo"]["full_name"] != repo or pr["baseRepository"]["nameWithOwner"] != repo
+            or base["sha"] != pr["baseRefOid"] or base["ref"] != pr["baseRefName"]
+            or not re.fullmatch("[0-9a-f]{40}", base["sha"])
+            or (merged and current["merge_commit_sha"] != pr["mergeCommit"]["oid"])):
+        raise ValueError("PR identity changed")
+    receipt.update(base_sha=base["sha"], base_ref=base["ref"], head_ref=head["ref"],
+                   head_repo=head["repo"]["full_name"])
+
+
+def _named_checks(api, receipt, names, repo, number, pr, runs, statuses):
+    """Add frozen criteria, never as a substitute for repository evidence or its app pins."""
+    sha = pr["headRefOid"]
+    actions = []
+    if any(r["context"] == REVIEW for r in receipt["required"]):
+        names = names | {REVIEW}
+    for name in sorted(names):
+        matches = [r for r in runs if r["name"] == name]
+        if len(matches) != 1 or any(s["context"] == name for s in statuses):
+            raise ValueError("Missing or ambiguous objective check")
+        row = matches[0]
+        app = row["app"]["id"]
+        pins = {r["app_id"] for r in receipt["required"] if r["context"] == name and r["app_id"] not in (None, -1)}
+        if (type(app) is not int or app <= 0 or type(row["id"]) is not int or row["id"] <= 0
+                or (pins and pins != {app}) or row["head_sha"] != sha
+                or classify(row, sha, row["conclusion"], True) != "success"):
+            raise ValueError("Unsuccessful or mismatched objective check")
+        if name == REVIEW:
+            if app != REVIEW_APP:
+                raise ValueError("Wrong review producer")
+            if not receipt.get("policy"):
+                def reject(kind, detail):
+                    raise ValueError(kind)
+
+                pull = api(f"repos/{repo}/pulls/{number}")
+                _verify_refs(receipt, repo, number, pr, pull)
+                receipt["review"] = _review(api, repo, pull, sha, runs, reject)
+        elif app == ACTIONS_APP:
+            actions.append(row)
+        elif not pins or app == REVIEW_APP:
+            raise ValueError("Untrusted check producer")
+        # Classic protection and rulesets can require the very same check.
+        checks = receipt["checks"]
+        checks[:] = [c for c in checks if c["name"] != name]
+        checks.append(dict(name=name, id=row["id"], app_id=app, head_sha=sha, url=row.get("html_url"),
+                           classification="success", conclusion=row["conclusion"]))
+    if actions:
+        _verify_jobs(api, repo, number, pr, actions)
+
+
+def _verify_jobs(api, repo, number, pr, checks):
+    """A successful Actions check on this commit may be from a different event or attempt."""
+    sha = pr["headRefOid"]
+    workflows = _listing(api, f"repos/{repo}/actions/runs?head_sha={sha}&event=pull_request&per_page=100",
+                         "workflow_runs")
+    by_suite = {}
+    for check in checks:
+        by_suite.setdefault(check["check_suite"]["id"], []).append(check)
+    for suite, rows in by_suite.items():
+        workflow, = [w for w in workflows if w["check_suite_id"] == suite]
+        _verify_workflow(api, repo, number, pr, workflow)
+        run, attempt = workflow["id"], workflow["run_attempt"]
+        jobs = _listing(api, f"repos/{repo}/actions/runs/{run}/attempts/{attempt}/jobs?per_page=100", "jobs")
+        for check in rows:
+            job, = [j for j in jobs if j["name"] == check["name"]]
+            if (job["id"] != check["id"] or job["run_id"] != run or job["run_attempt"] != attempt
+                    or job["head_sha"] != sha or job["status"] != "completed" or job["conclusion"] != "success"):
+                raise ValueError("Not the successful job of the current attempt")
+
+
+def _verify_workflow(api, repo, number, pr, workflow):
+    source = pr["headRepository"]["nameWithOwner"]
+    branch = pr["headRefName"]
+    if (workflow["event"] != "pull_request" or workflow["head_sha"] != pr["headRefOid"]
+            or workflow["head_branch"] != branch or workflow["head_repository"]["full_name"] != source
+            or workflow["repository"]["full_name"] != repo or workflow["status"] != "completed"
+            or workflow["conclusion"] != "success"):
+        raise ValueError("Not successful PR CI on this head")
+    if workflow["pull_requests"] == [] and pr["state"] == "MERGED":
+        # GitHub can drop PR links after merge. Accept only an unambiguous source branch.
+        ref = quote(source.split("/")[0] + ":" + branch, safe="")
+        pages = api(f"repos/{repo}/pulls?state=all&head={ref}&per_page=100", paginate=True)
+        pull, = [p for page in pages for p in page]
+        if (pull["number"] != number or pull["head"]["sha"] != pr["headRefOid"]
+                or pull["head"]["repo"]["full_name"] != source or pull["head"]["ref"] != branch):
+            raise ValueError("Ambiguous merged workflow")
+    else:
+        link, = workflow["pull_requests"]
+        if (link["number"] != number or link["head"]["sha"] != pr["headRefOid"]
+                or link["base"]["ref"] != pr["baseRefName"]):
+            raise ValueError("Unrelated workflow")
 
 
 # Repositories of this immutable GitHub user id are judged on Hermes's own evidence when
@@ -317,15 +430,23 @@ def _hermes_policy(receipt: dict, repo: str, number: int, pr: dict, profile_home
     return True
 
 
-def _hermes_acceptance(receipt: dict, repo: str, number: int, pr: dict, profile_home: str | None) -> dict:
+def _hermes_acceptance(receipt: dict, repo: str, number: int, pr: dict, profile_home: str | None,
+                       objective_ci: frozenset[str]) -> dict:
     sha, branch = pr["headRefOid"], pr["baseRefName"]
 
     def api(endpoint, **kwargs):
         return _api(endpoint, profile_home=profile_home, **kwargs)
 
-    evidence = read_head(api, repo, number, sha, branch)
+    def inspect_checks(checks, runs, statuses):
+        receipt["checks"] = checks
+        _named_checks(api, receipt, objective_ci, repo, number, pr, runs, statuses)
+
+    evidence = read_head(api, repo, number, sha, branch,
+                         inspect_checks=inspect_checks if objective_ci else None)
     receipt.update({key: evidence[key] for key in ("checks", "review", "ci", "resolved_threads")})
     current = evidence["pull"]  # read again after everything else
+    if objective_ci:
+        _verify_refs(receipt, repo, number, pr, current)
     base = current["base"]
     if (current["head"]["sha"] != sha or current["merged"] is not True or base["ref"] != branch
             or base["sha"] != pr["baseRefOid"] or base["repo"]["full_name"] != repo
