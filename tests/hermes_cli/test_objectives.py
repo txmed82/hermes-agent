@@ -377,7 +377,7 @@ def test_exact_ci_revalidated_after_judgment(board, monkeypatch, change):
         if change == "unstable" and len(calls) > 3:
             sha = "c" * 40
         return dict(ok=True, classification="success", pr_url=url, head_sha=sha,
-                    checks=[dict(name="test", head_sha=sha, classification="success",
+                    checks=[dict(name="test", id=123, app_id=15368, head_sha=sha, classification="success",
                                  conclusion="neutral" if change == "neutral" else "success")])
     monkeypatch.setattr(kanban_pr_acceptance_store, "collect_acceptance", collect)
     judgments = []

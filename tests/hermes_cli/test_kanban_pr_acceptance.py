@@ -11,6 +11,11 @@ import pytest
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_pr_acceptance as acceptance
 from hermes_cli.kanban_db_connect import connect
+from tests.hermes_cli import test_objective_lanes, test_objective_returns
+
+
+boards = test_objective_returns.boards
+enabled = test_objective_lanes.enabled
 
 
 @pytest.fixture
@@ -396,7 +401,7 @@ def own_pr(monkeypatch):
                              "repo": {"full_name": "acme/repo", "owner": {"id": 169416900}}}},
     }
     listings = {f"commits/{_HEAD}/check-runs": "check_runs", "actions/runs": "workflow_runs",
-                "actions/workflows": "workflows"}
+                "actions/workflows": "workflows", "actions/runs/7/attempts/1/jobs": "jobs"}
 
     def graphql(query):
         assert query.count("{") == query.count("}"), query  # GitHub refuses an unbalanced document
@@ -433,6 +438,158 @@ def own_pr(monkeypatch):
 
     monkeypatch.setattr(acceptance.subprocess, "run", gh)
     return data
+
+
+def _named_pr(own_pr, branch):
+    data = own_pr
+    data.update(error=None, rules=[[{"type": "required_status_checks", "parameters": {
+        "required_status_checks": [{"context": "Hermes Review", "integration_id": 5660439}]}}]])
+    data["repo"]["pullRequest"].update(number=7, headRefName=branch, headRepository={"nameWithOwner": "acme/repo"},
+                                      baseRepository={"nameWithOwner": "acme/repo"}, mergeCommit={"oid": "c" * 40})
+    data["pulls/7"]["head"].update(ref=branch, repo={"full_name": "acme/repo"})
+    data[f"commits/{_HEAD}/statuses"] = []
+    runs = data[f"commits/{_HEAD}/check-runs"]
+    runs.append(dict(runs[1], id=44, name="lint"))
+    data["actions/runs"][0].update(head_branch=branch, run_attempt=1, repository={"full_name": "acme/repo"},
+                                  head_repository={"full_name": "acme/repo"}, pull_requests=[])
+    data["pulls"] = [data["pulls/7"]]
+    data["actions/runs/7/attempts/1/jobs"] = [dict(row, run_attempt=1, run_id=7) for row in runs[1:]]
+    return data
+
+
+@pytest.mark.parametrize("mode", ["build", "fixed", "ordinary", "rerun", "base_race", "rule_race", "failed"])
+@pytest.mark.usefixtures("enabled")
+def test_named_checks_survive_judgment(request, own_pr, monkeypatch, mode):
+    from hermes_cli import objectives
+
+    conn, _ = request.getfixturevalue("boards")
+    criteria = {key: {"check": key, "ci": key} for key in ("tests", "lint")}
+    spec = dict(test_objective_returns.SPEC, criteria=criteria)
+    build = mode not in {"ordinary", "fixed"}
+    if build:
+        spec.update(lane="build", base="fix/live")
+    tid = kb.create_task(conn, title="verify checks", assignee="default", created_by="default",
+                         goal_mode=True, goal_max_turns=4, max_runtime_seconds=300,
+                         objective=None if mode == "ordinary" else spec,
+                         completion_contract="acme/repo" if build else _URL)
+    kb.claim_task(conn, tid)
+    branch = "topic"
+    if build:
+        state = objectives.status(conn, tid)
+        assert state
+        branch = "objective/" + state["attempt_sha256"]
+    data = _named_pr(own_pr, branch)
+    reads = []
+    data["after"] = {f"commits/{_HEAD}/check-runs": lambda: reads.append(conn.in_transaction)}
+
+    def judge(*args, **kw):
+        assert reads == [False]
+        runs = data[f"commits/{_HEAD}/check-runs"]
+        if mode == "rerun":
+            runs[1]["id"] = data["actions/runs/7/attempts/1/jobs"][0]["id"] = 99
+        if mode == "failed":
+            runs[1]["conclusion"] = "failure"
+        if mode == "base_race":
+            data["repo"]["pullRequest"]["baseRefOid"] = data["pulls/7"]["base"]["sha"] = "d" * 40
+        if mode == "rule_race":
+            data["rules"][0][0]["parameters"]["required_status_checks"][0]["integration_id"] = -1
+        return dict(verdict="done", criteria=list(kw["verified"]), endpoint="positive")
+
+    monkeypatch.setattr(objectives, "_ask", judge)
+    metadata = dict(published_pr=_URL, objective=dict(endpoint="positive", evidence={}),
+                    checks=[{"name": "ignored"}], objective_ci=["ignored"])
+    with test_objective_returns.worker(conn, tid, "source") as run:
+        done = kb.complete_task(conn, tid, expected_run_id=run, metadata=metadata, summary="verified build")
+    task = kb.get_task(conn, tid)
+    assert task
+    if mode not in {"build", "fixed", "ordinary"}:
+        assert not done and task.status == "running" and task.completion_contract == "acme/repo"
+        assert reads == [False, False] and not kb._latest_event(conn, tid, "objective_publication")
+        return
+    assert done
+    event = kb._latest_event(conn, tid, "pr_acceptance")
+    assert event
+    receipt = json.loads(event[0])
+    assert [r["context"] for r in receipt["required"]] == ["Hermes Review"]
+    assert sorted(c["name"] for c in receipt["checks"]) == (
+        ["Hermes Review"] if mode == "ordinary" else ["Hermes Review", "lint", "tests"])
+    assert reads == ([False] if mode == "ordinary" else [False, False])
+    assert task.completion_contract == _URL
+    if mode != "ordinary":
+        state = objectives.status(conn, tid)
+        assert state and state["wait"] == "completed"
+
+
+@pytest.mark.parametrize("case", [
+    "overlap", "plan", "review", "linked", "missing", "wrong_pin", "untrusted", "status", "duplicate",
+    "failure", "pending", "neutral", "skipped", "wrong_head", "required_failed", "wrong_event", "wrong_pr",
+    "branch_reused", "wrong_branch", "stale_job", "wrong_attempt", "wrong_suite", "other_repo", "wrong_merge",
+    "extra_rule", "review_spoof", "job_pending", "workflow_failed", "review_missing", "no_required", "pinned_alias",
+])
+def test_objective_check_provenance(own_pr, case):
+    data = _named_pr(own_pr, "topic")
+    if case == "plan":
+        data.update(error=f"gh: {_PLAN_MESSAGE} (HTTP 403)", rules=[_PLAN_ERROR.copy()])
+    checks = data[f"commits/{_HEAD}/check-runs"]
+    job = data["actions/runs/7/attempts/1/jobs"][0]
+    workflow = data["actions/runs"][0]
+    required = data["rules"][0][0]["parameters"]["required_status_checks"] if case != "plan" else []
+    names = frozenset({"Hermes Review" if case.startswith("review") else "tests"})
+
+    def collect():
+        return acceptance.collect_acceptance(_URL, _URL, objective_ci=names)
+
+    assert collect()["ok"]
+    if case == "pinned_alias":
+        required.append({"context": "tests", "integration_id": 5660439})
+        checks[1].update(app={"id": 5660439})
+        assert acceptance.collect_acceptance(_URL, _URL)["ok"]
+    if case in ("overlap", "wrong_pin"):
+        required.append({"context": "tests", "integration_id": 15368 if case == "overlap" else 123})
+        data["repo"]["pullRequest"]["baseRef"]["branchProtectionRule"] = {"requiredStatusChecks": [{"context": "tests"}]}
+    if case in ("wrong_pr", "linked"):
+        workflow["pull_requests"] = [{"number": 7 if case == "linked" else 8, "head": {"sha": _HEAD},
+                                      "base": {"ref": "fix/live"}}]
+    if case in ("overlap", "linked", "plan", "review"):
+        receipt = collect()
+        assert receipt["ok"] and sum(c["name"] in names for c in receipt["checks"]) == 1
+        return
+    mutations = {
+        "missing": lambda: checks.pop(1),
+        "untrusted": lambda: checks[1].update(app={"id": 42}),
+        "status": lambda: data[f"commits/{_HEAD}/statuses"].append(dict(context="tests", id=99, state="success")),
+        "duplicate": lambda: checks.append(dict(checks[1], id=99)),
+        "pending": lambda: checks[1].update(status="queued"),
+        "wrong_head": lambda: checks[1].update(head_sha="f" * 40),
+        "required_failed": lambda: checks[0].update(conclusion="failure"),
+        "wrong_event": lambda: workflow.update(event="push"),
+        "branch_reused": lambda: data["pulls"].append({"number": 8}),
+        "wrong_branch": lambda: workflow.update(head_branch="other"),
+        "stale_job": lambda: job.update(id=99),
+        "wrong_attempt": lambda: job.update(run_attempt=2),
+        "wrong_suite": lambda: workflow.update(check_suite_id=10),
+        "other_repo": lambda: workflow.update(head_repository={"full_name": "other/fork"}),
+        "wrong_merge": lambda: data["pulls/7"].update(merge_commit_sha="a" * 40),
+        "extra_rule": lambda: data["rules"][0].append({"type": "workflows"}),
+        "review_spoof": lambda: checks[0].update(app={"id": 15368}),
+        "review_missing": lambda: data["issues/7/comments"][0].update(body="no summary"),
+        "job_pending": lambda: job.update(status="in_progress"),
+        "workflow_failed": lambda: workflow.update(conclusion="failure"),
+        "no_required": lambda: data.update(rules=[[]], repo=dict(data["repo"], viewerPermission="READ")),
+    }
+    if case in mutations:
+        mutations[case]()
+    if case in ("failure", "neutral", "skipped"):
+        checks[1]["conclusion"] = case
+    assert not collect()["ok"]
+
+
+def test_non_build_cannot_publish_repository_contract():
+    from hermes_cli import objectives
+
+    spec = dict(test_objective_returns.SPEC, criteria={"job": {"check": "CI", "ci": "tests"}})
+    with pytest.raises(ValueError, match="pin the exact PR"):
+        objectives.validate(spec, True, 4, 300, "default", False, "acme/repo")
 
 
 def _no_required_list(data):

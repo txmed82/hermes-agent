@@ -25,12 +25,21 @@ def prepare_acceptance(conn, task_id, expected_run_id, metadata):
     # repository snapshot for record_acceptance's CAS. Only a successful
     # terminal write may bind a URL, after objectives.accept rechecks all proof.
     if conn.execute("SELECT objective_version FROM tasks WHERE id=?", (task_id,)).fetchone()[0] is not None:
-        if match and contract == match[1]:
-            assignee = conn.execute("SELECT assignee FROM tasks WHERE id=?", (task_id,)).fetchone()[0]
-            receipt = collect_acceptance(published_pr, published_pr, assignee=assignee)
-            return (snapshot, receipt) if receipt.get("pr_url") == published_pr else False
-        if not contract.startswith("https://"):
+        from hermes_cli import objectives
+
+        state = objectives.status(conn, task_id)
+        if not state or state["wait"] or state["run_id"] != run_id:
             return False
+        frozen = state["contract"]
+        names = frozenset(c["ci"] for c in frozen["criteria"].values() if "ci" in c)
+        if frozen.get("lane") == "build":
+            if not match or contract != match[1] or contract != frozen["repository"]:
+                return False
+            contract = published_pr
+        if not names or not contract or not _PR.fullmatch(contract):
+            return False
+        receipt = collect_acceptance(contract, published_pr, assignee=frozen["assignee"], objective_ci=names)
+        return (snapshot, receipt) if receipt.get("pr_url") == contract else False
     # Publication binds once. Retrying cannot replace the task's PR with a green sibling.
     if match and contract == match[1]:
         with write_txn(conn):
