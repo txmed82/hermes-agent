@@ -19,7 +19,9 @@ from persistence.sqlite._schema_ddl import (
 )
 from persistence.sqlite.conversation._store.sql_common import _COMPRESSION_LOCK_ROW_SQL, _ENDED_ROW_SQL, _in_one_read, _placeholders
 from functools import partial
-from persistence.sqlite.conversation._store.compaction_display import later_tool_copy_ids, not_a_later_tool_copy_sql
+from persistence.sqlite.conversation._store.compaction_display import (
+    later_tool_copy_ids, not_a_later_tool_copy_sql, position_lineage_reports,
+)
 from persistence.sqlite.conversation._store.replayed_user import (
     _canonical_replayed_user_content, _exact_replayed_user_clone_key, _find_duplicate_replayed_user_message,
 )
@@ -33,7 +35,7 @@ from persistence.sqlite.conversation._store.messages_sql import (
     _DISPLAY_ACTIVE_CLAUSE, _DISPLAY_INDEX_MISSING_SQL, _DISPLAY_META_ROW_SQL, _INSERT_MESSAGE_SQL, _INVALID,
     _LIVE_IDENTITY_SQL, _MESSAGE_SCHEMA_KEYS, _MESSAGE_WRITE_COLUMNS, _RESET_COUNTERS_SQL, _SET_CODEX_REASONING_SQL,
     _SET_COUNTERS_SQL, _SET_DISPLAY_META_SQL, _SHADOWED_CHECKPOINT_ROWS_SQL, _TURN_LEASE_ROW_SQL, _coerce_timestamp,
-    _lineage_rows_sql, _parse_tool_calls, _scrub_surrogates, _stale_holder, _tool_calls_count, _tool_calls_len, logger,
+    _lineage_rows_sql, _parse_tool_calls, _report_page_sql, _scrub_surrogates, _stale_holder, _tool_calls_count, _tool_calls_len, logger,
 )
 from persistence.sqlite.conversation._store.rules import (
     CANONICAL_ROW, DATA_USE, DB_ROW_SNAPSHOT, TOOL_CALL_UID, _is_checkpoint_item, _newest_checkpoint_carrier,
@@ -1401,6 +1403,8 @@ def get_messages(holder: StoreHolder, session_id: str, include_inactive: bool = 
         sql = _lineage_rows_sql("*", session_ids, active_clause)
         rows = _dedupe_display_generations(holder, _display_set(holder, sql, session_ids) if display
                                            else holder._read_all(sql, session_ids), drop_removed=display)
+        if include_reports and not (include_compacted or include_inactive):
+            rows = position_lineage_reports(rows)
         rows = rows[::-1][offset:][:limit][::-1] if latest else rows[offset:][:limit]
     elif include_compacted and not include_inactive and _ensure_display_order(holder, session_id):
         # _read_retrying_ioerr: mode=ro pooled readers see a transient IOERR mid-checkpoint (#100871).
@@ -1412,6 +1416,11 @@ def get_messages(holder: StoreHolder, session_id: str, include_inactive: bool = 
         # identities and representative ids while scanning, then fetch the selected payloads.
         rows = _legacy_display_page(holder,
             session_id, active_clause=active_clause, limit=limit, offset=offset, latest=latest)
+    elif (include_reports and not include_inactive and after_id is None and holder._read_retrying_ioerr(
+            lambda conn: "display_order" in _message_column_names(holder, conn))):
+        rows = holder._read_all(_report_page_sql(active_clause, latest), {
+            "sid": session_id, "count": -1 if limit is None else limit, "offset": offset,
+            "window": -1 if limit is None or limit < 0 else limit + max(0, offset)})
     else:
         sql = (f"SELECT * FROM messages WHERE session_id = ?{active_clause}"
             f"{' AND id > ?' if after_id is not None else ''} ORDER BY id {'DESC' if latest else 'ASC'}")

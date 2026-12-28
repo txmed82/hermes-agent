@@ -75,6 +75,48 @@ def _row_ids(db, sid, **kwargs):
     return [m["id"] for m in get_messages(db, sid, **kwargs)]
 
 
+def test_report_stays_between_turns_when_compaction_reinserts_the_older_turn(db):
+    from persistence.sqlite.conversation._store.detached_results import append_completion_note
+
+    sid = "forecast"
+    create_session(db, sid, source="cli")
+    append_message(db, sid, "user", "Old question")
+    old = get_messages(db, sid)
+    report = append_completion_note(db, sid, "receipt", "Scheduled report\n\nClear skies", "cron_report",
+                                    {"job_id": "weather", "execution_id": "weekly"})
+    archive_and_compact(db, sid, old)
+    newer = append_message(db, sid, "user", "New question")
+    previous, = _row_ids(db, sid, limit=1)
+    assert previous > report
+    assert _row_ids(db, sid, include_reports=True, latest=True, limit=2) == [report, newer]
+    assert _row_ids(db, sid, include_reports=True, latest=True, limit=2, offset=2) == [previous]
+    assert _row_ids(db, sid) == [previous, newer]
+    assert _row_ids(db, sid, include_reports=True) == [previous, report, newer]
+    assert [_row_ids(db, sid, include_reports=True, latest=True, limit=1, offset=i)
+            for i in range(3)] == [[newer], [report], [previous]]
+    assert _row_ids(db, sid, include_reports=True, after_id=report - 1, limit=1) == [report]
+
+
+def test_passive_reports_keep_their_positions_in_a_compression_lineage(db):
+    from persistence.sqlite.conversation._store.detached_results import append_completion_note
+    from persistence.sqlite.conversation._store.sessions import end_session
+
+    create_session(db, "root", "cli")
+    root = append_message(db, "root", "user", "Earlier")
+    end_session(db, "root", "compression")
+    create_session(db, "tip", "cli", parent_session_id="root")
+    append_message(db, "tip", "user", "Before")
+    old = get_messages(db, "tip")
+    reports = [append_completion_note(db, "tip", key, key, "cron_report", {}) for key in ("sun", "rain")]
+    archive_and_compact(db, "tip", old)
+    before, = _row_ids(db, "tip")
+    after = append_message(db, "tip", "assistant", "After")
+    opts = dict(include_ancestors=True, include_reports=True, latest=True)
+    assert _row_ids(db, "tip", **opts, limit=3) == [*reports, after]
+    assert _row_ids(db, "tip", **opts, limit=3, offset=3) == [root, before]
+    assert _row_ids(db, "tip", include_ancestors=True) == [root, before, after]
+
+
 class TestIncludeCompacted:
     def test_default_returns_only_active_rows(self, db):
         """Regression guard: the default read must not change behaviour."""
