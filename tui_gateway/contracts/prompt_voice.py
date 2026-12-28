@@ -34,7 +34,11 @@ class PromptSubmitParams(SessionParams):
     text: JsonValue = ""
     display_kind: str | None = None  # only "hidden" is honoured; anything else renders as a user row
     interrupted: bool | None = None  # client-side barge-in: the turn's model message carries the note
-    queued: bool | None = None  # client queue drain — the busy path must hold it, never redirect/steer
+    # A busy send or client queue drain: never a redirect. On the owner path a plain mid-turn send
+    # still steers the running turn under busy=steer (Desktop and Ink mark every busy send queued).
+    queued: bool | None = None
+    # An explicit "run after" (the CLI's ``/queue``): held behind the running turn, never steered.
+    hold: bool | None = None
     surface: str | None = None  # a ClientSurface value; unknown values clear the surface
     voice_context: str | None = None  # recent spoken transcript, model input only (voice-live)
     voice_turn: bool | None = None  # a spoken voice-conversation turn: runs on auxiliary.voice_chat

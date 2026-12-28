@@ -3,8 +3,9 @@
 On main a prompt queued while a turn ran sat in the CLI's ``_pending_input``: no
 ``session_admissions`` row, so an owner restart or a disconnect lost it. Over the session authority
 ``/queue <prompt>`` typed while a turn runs is an ordinary queued admission (``prompt.submit
-{queued: true}``, the same path Ink and Desktop queue busy input on): the owner commits it at accept,
-keeps it across a restart and runs it once, in FIFO order, after the current turn.
+{queued: true, hold: true}``; Ink and Desktop send busy input as ``queued`` alone): the owner commits
+it at accept, keeps it across a restart and runs it once, in FIFO order, after the current turn.
+``hold`` keeps it there under ``busy_input_mode: steer`` too, where a plain mid-turn send steers.
 
 The CLI keeps no copy to resend. It remembers only which admissions it queued
 (``SessionState.queued_inputs``) so the turn the owner runs for one is painted like a typed turn
@@ -49,7 +50,7 @@ def submit_queued(cli, store, text: str) -> str:
     for attempt in (1, 2):
         try:
             receipt = store.call("prompt.submit", session_id=cli.session_id, submission_id=submission,
-                                 text=text, queued=True)
+                                 text=text, queued=True, hold=True)
             break
         except GatewayRPCError:
             raise

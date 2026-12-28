@@ -2931,6 +2931,7 @@ export interface PromptSubmitParams {
   display_kind?: string | null
   interrupted?: boolean | null
   queued?: boolean | null
+  hold?: boolean | null
   surface?: string | null
   voice_context?: string | null
   voice_turn?: boolean | null
@@ -5521,6 +5522,7 @@ export interface CanonicalSubmitParams {
   submission_id?: string | null
   input_id?: string | null
   queued?: boolean
+  hold?: boolean
   attachments?: CanonicalAttachment[] | null
   finite?: boolean
   unattended?: boolean

@@ -935,7 +935,7 @@ class AuthorityConnection:
         ``allow_steer=False`` keeps the replacement at the FIFO tail (the replace verb's contract)."""
         if ref.session_id not in self.subscriptions:
             raise AuthorityRefusal('permission_denied')
-        forbidden = set(params) - {'session_id', 'text', 'submission_id', 'input_id', 'queued', 'attachments', 'finite', 'unattended',
+        forbidden = set(params) - {'session_id', 'text', 'submission_id', 'input_id', 'queued', 'hold', 'attachments', 'finite', 'unattended',
                                    'surface', 'voice_context', 'interrupted', 'voice_turn', 'display_kind', 'title_preview',
                                    'turn_author', 'api_text', 'model_override', 'clarify_batch'}
         if forbidden:
@@ -961,7 +961,11 @@ class AuthorityConnection:
         """A mid-turn prompt on a session whose busy mode is ``steer`` steers the running turn
         instead of queueing a second turn behind it. Only plain text joins a running turn: a
         submission carrying attachments, a finite run, a voice turn or a clarify batch keeps
-        its own queued turn."""
+        its own queued turn, and so does an explicit ``hold`` (the CLI's ``/queue``). ``queued``
+        alone does not hold: Desktop and Ink mark every mid-turn send ``queued``, and those are
+        the sends steer mode exists for."""
+        if params.get('hold') is True:
+            return 'queue'
         if (not isinstance(payload.get('text'), str) or not payload['text'].strip()
                 or params.get('display_kind') == 'hidden'
                 or 'attachments' in payload or payload.get('finite') is not None

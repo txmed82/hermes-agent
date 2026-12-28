@@ -250,6 +250,9 @@ class CanonicalSubmitParams(CanonicalSessionParams):
     submission_id: str | None = None
     input_id: str | None = None
     queued: bool = False
+    # An explicit "run after" (the CLI's ``/queue``): never steered into the running turn, even under
+    # busy=steer, where a plain ``queued`` send (Desktop, Ink) still steers.
+    hold: bool = False
     attachments: list[CanonicalAttachment] | None = None
     finite: bool = False
     unattended: bool = False

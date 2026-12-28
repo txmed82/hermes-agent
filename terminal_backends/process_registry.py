@@ -152,6 +152,7 @@ class ProcessSession:
     wsl_chain: bool = False                     # spawned via wsl[.exe]: the host PID is the short-lived
                                                 # launcher; Linux-side workers outlive it (#120546)
     handoff_note: str = ""                      # why a subagent handed this process to its parent (rides the notice)
+    preempted: bool = False                     # moved off the foreground by a mid-turn message: exit is a note
     persist_on_release: bool = False           # opt out of agent-lifecycle cleanup (release()/turn-abandon kill
                                                 # sweeps), per terminal(background=true, persist_on_release=true) (#41225)
     output_log: str = ""                        # file the process writes to (worker spawns; no pipe to lose)
@@ -247,7 +248,7 @@ _CHECKPOINT_FIELDS = (
     "started_at", "task_id", "owner_task_id", "session_key",
     *(f"watcher_{k}" for k in _WATCHER_ROUTE_KEYS), "watcher_interval",
     "parent_session_id", "notify_on_complete", "completion_output_chars", "watch_patterns",
-    "heartbeat_seconds", "persist_on_release", "output_log")
+    "heartbeat_seconds", "persist_on_release", "output_log", "preempted")
 _CHECKPOINT_DEFAULTS = {
     f.name: ([] if f.name == "watch_patterns" else f.default)
     for f in ProcessSession.__dataclass_fields__.values()
@@ -838,14 +839,12 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         self, proc: subprocess.Popen, *, command: str, cwd: Optional[str], task_id: str = "",
         session_key: str = "", owner_task_id: str = "", output_so_far: str = "",
         notify_on_complete: bool = True) -> ProcessSession:
-        """Take over a still-running foreground Popen as a tracked background session
-        (yield-to-background: the user sent a message while the command was running).
-        The caller has stopped its own drain thread; the registry's reader continues from
-        the pipe's current position and ``output_so_far`` seeds the buffer so nothing
-        already captured is lost."""
+        """Take over a still-running foreground Popen as a tracked background ``preempted`` session
+        (yield-to-background: a user message arrived mid-command; its exit is a note, not a turn).
+        The caller has stopped its own drain thread; the registry's reader continues from the pipe's
+        current position and ``output_so_far`` seeds the buffer so nothing captured is lost."""
         session = self._new_session(command, task_id, owner_task_id, session_key, cwd)
-        session.process = proc
-        session.pid = proc.pid
+        session.preempted, session.process, session.pid = True, proc, proc.pid
         session.host_start_time = self._safe_host_start_time(session.pid)
         session.notify_on_complete = notify_on_complete
         handed_pgid = getattr(proc, "_hermes_owned_pgid", None)
@@ -1171,6 +1170,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
                 **producer_fields(session.sandbox_key),
                 "command": session.command,
                 **({"handoff_note": session.handoff_note} if session.handoff_note else {}),
+                **({"preempted": True} if session.preempted else {}),
                 **self._exit_fields(session),
                 # A consumer that relays the output (a bot DM's reply) must know it is not whole.
                 **_completion_output(session),

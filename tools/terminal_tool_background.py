@@ -256,9 +256,10 @@ _SUBAGENT_NOTIFY_NOTE = (
 _YIELDED_NOTE = (
     "The user sent a message while this command was running, so it was moved to the "
     "background WITHOUT being killed and is still running. Answer the user's new message FIRST; "
-    "resume this command's work only if that still makes sense after answering. You will be "
-    "notified when it exits (notify_on_complete); use "
-    "process_manage(action='poll'|'wait'|'log', session_id=...) to check on this command."
+    "resume this command's work only if that still makes sense after answering. Do not promise to "
+    "report back when it finishes: once this turn ends its exit does not start a new turn in a "
+    "Hermes chat, it is recorded there for the user's next message. If you need the result in this "
+    "turn, use process_manage(action='wait'|'poll'|'log', session_id=...)."
 )
 
 
