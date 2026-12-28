@@ -164,11 +164,18 @@ def _waiting_completion(authority, evt, event):
         return None
     if [identity[0] for identity in _identities([tail.request_id])] != ['completion']:
         return None
-    descriptor = _descriptor(tail.payload)
-    if (descriptor.get('notification_category', 'result') != event.metadata.get('notification_category', 'result')
-            or descriptor.get('display_kind') != event.metadata.get('display_kind')):
+    if not _folds_with(_descriptor(tail.payload), event.metadata):
         return None
     return {**admission_row(tail), '_skip': skip}
+
+
+def _folds_with(descriptor, metadata):
+    """A waiting completion (its *descriptor*) and a new one (its event *metadata*) share one admission
+    only when it decides the same way for both: same category and card, and both or neither cut off by
+    a mid-turn message (``preempted``, a note), so a fold never turns a waking result into a note."""
+    return (descriptor.get('notification_category', 'result') == metadata.get('notification_category', 'result')
+            and descriptor.get('display_kind') == metadata.get('display_kind')
+            and (descriptor.get('preempted') is True) == (metadata.get('completion_preempted') is True))
 
 
 _FOLD_HEADER = ('[IMPORTANT: {count} background process results arrived while this session was busy. '
