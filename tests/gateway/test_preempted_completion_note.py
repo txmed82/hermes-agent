@@ -76,6 +76,31 @@ async def test_a_preempted_process_exit_after_the_reply_is_a_note_not_a_new_turn
 
 
 @pytest.mark.asyncio
+async def test_a_preempted_completion_with_no_live_session_state_is_still_a_note(tmp_path, monkeypatch):
+    """``note_if_unviewed`` with the session's live record gone: the preempted exit is noted, not
+    reopened for a turn (an ordinary completion with no live state still runs as one)."""
+    from gateway import session_completion_notes as notes
+
+    db, authority, _connection, _live = _authority(tmp_path, monkeypatch, busy_mode='steer')
+    reopened = []
+
+    async def reopen(_authority, ref):
+        reopened.append(ref.session_id)
+    monkeypatch.setattr(notes, 'reopen_for_turn', reopen)
+    cut = _completion('proc_gone', 'RESULT_GONE', preempted=True)
+    plain = _completion('proc_plain', 'RESULT_PLAIN')
+    with db:
+        rows = _admit_automation_rows(authority, REF, cut, plain)
+        del authority.sessions['s']
+        payloads = [{'admission_id': row.admission_id, 'request_id': row.request_id, 'payload': row.payload,
+                     'principal_id': row.principal_id} for row in rows]
+        assert await notes.note_if_unviewed(authority, REF, payloads[0]) == ''
+        assert len(_completion_notes(authority, 's', 'RESULT_GONE')) == 1
+        assert await notes.note_if_unviewed(authority, REF, payloads[1]) is None
+        assert reopened == ['s']
+
+
+@pytest.mark.asyncio
 async def test_a_background_process_the_agent_started_still_wakes_a_watched_turn(tmp_path, monkeypatch):
     """Control: an ordinary ``terminal(background=true, notify_on_complete=true)`` exit keeps
     waking the watched session, so only the cut-off command changed."""
@@ -109,6 +134,25 @@ def test_the_preempted_flag_rides_from_the_adopted_process_to_its_completion(tmp
     assert notice['type'] == 'completion' and notice['session_id'] == session.id
     assert notice['preempted'] is True
     assert pr.ProcessSession(id='proc_x', command='x').preempted is False
+
+
+def test_a_retained_receipt_keeps_preempted_for_a_pruned_session(tmp_path, monkeypatch):
+    """The watcher reads a session pruned from the live registry back from its receipt; the flag
+    must survive there too, and a receipt written before the flag existed still loads."""
+    import json
+
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path / 'hermes-home'))
+    monkeypatch.setenv('HERMES_SESSION_ID', 'chat-1')
+    from terminal_backends.process_registry import ProcessSession
+    from terminal_backends.process_registry_results import load_completed_results, save_completed_result
+
+    for sid, preempted in (('proc_cut', True), ('proc_plain', False)):
+        save_completed_result(ProcessSession(id=sid, command='sleep 75', parent_session_id='chat-1',
+                                             exited=True, exit_code=0, preempted=preempted))
+    receipts = tmp_path / 'hermes-home' / 'logs' / 'process-results'
+    assert 'preempted' not in json.loads((receipts / 'proc_plain.json').read_text())
+    loaded = load_completed_results()
+    assert loaded['proc_cut'].preempted is True and loaded['proc_plain'].preempted is False
 
 
 def test_the_gateway_completion_event_and_admission_metadata_carry_preempted():

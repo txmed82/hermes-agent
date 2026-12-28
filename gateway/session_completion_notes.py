@@ -170,7 +170,7 @@ async def note_if_unviewed(authority, ref, row):
         return ''
     # A foreground command a mid-turn user message cut off (``preempted``): the turn that answered the
     # message has replied and ended, so its exit is a note the next turn reads, watched or not.
-    preempted = live is not None and descriptor.get('preempted') is True
+    preempted = descriptor.get('preempted') is True
     if not held and not preempted and (
             live is None or (live.subscribers and _producer(identity) not in _ALWAYS_NOTED)
             or _wakes_unviewed_parent(authority, ref.session_id, live, descriptor)):
@@ -195,7 +195,7 @@ async def _write_note(authority, ref, row, descriptor, live):
         authority_persistence(authority).messages.append_completion_note, target, row['admission_id'],
         _row_text(row['payload']), descriptor.get('display_kind', 'internal_notification'), metadata))
     refresh = getattr(authority.runner, '_refresh_agent_cache_message_count', None)
-    if refresh is not None:  # the owner's own row: a cached agent stays, as after a turn's writes
+    if refresh is not None and live is not None:  # the owner's own row: a cached agent stays, as after a turn's writes
         await refresh(live.route, target)
     if 'plugin_card' in descriptor:  # viewers attached now paint it; a later one hydrates the row
         card = {**descriptor['plugin_card'], 'text': descriptor['display_text']}
