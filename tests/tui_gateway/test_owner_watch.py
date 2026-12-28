@@ -169,6 +169,56 @@ def test_a_turn_the_ledger_ended_without_a_completion_frame_is_settled_and_detac
         db.close()
 
 
+def test_an_unreadable_ledger_neither_ends_the_running_turn_nor_detaches(monkeypatch, tmp_path):
+    """A store read that fails for a moment (a lock, an open error) is not "idle": the running turn
+    stays running on the client and the watch stays attached until a read says otherwise."""
+    _fast(monkeypatch)
+    db, sid, key, _turns, emitted = _serve_session(monkeypatch, tmp_path)
+    try:
+        epoch = db.runtime.begin_epoch(instance_id="gateway")
+        authority, _live, _seen, clients = _owner(monkeypatch, db, key, epoch)
+        _track_close(monkeypatch)
+        _row, _agent = _long_tool_loop(db, authority, key, epoch, principal="bot")
+        assert _resume(key) == sid
+        wait_until(lambda: _events(emitted, sid, "message.start"), timeout=5)
+
+        monkeypatch.setattr(owner_watch._Watch, "_running", lambda self: None)
+        time.sleep(0.4)
+        assert _events(emitted, sid, "message.complete") == []
+        assert clients[-1].closed is False
+    finally:
+        _finish(sid)
+        server._sessions.pop(sid, None)
+        db.close()
+
+
+def test_queued_work_does_not_attach_until_it_starts(monkeypatch, tmp_path):
+    """A queued admission (one parked behind a Stop's hold, or about to start) is not a running turn: the
+    watch attaches only when the owner claims it."""
+    _fast(monkeypatch)
+    db, sid, key, _turns, emitted = _serve_session(monkeypatch, tmp_path)
+    try:
+        db.sessions.set_title(key, "Bot Chat")
+        epoch = db.runtime.begin_epoch(instance_id="gateway")
+        authority, _live, _seen, clients = _owner(monkeypatch, db, key, epoch)
+        db.admissions.admit(epoch=epoch, principal_id="bot", session_id=key, request_id="queued-only",
+                            payload={"text": "waiting"})
+        assert _resume(key) == sid
+        time.sleep(0.4)
+        assert clients == [] and _events(emitted, sid, "message.start") == []
+
+        claimed = db.admissions.claim(epoch=epoch, session_id=key)
+        from gateway.session_authority import admission_row
+        from gateway.session_contract import SessionRef
+        authority._stamp_claim(SessionRef("owned", key), authority.sessions[key], admission_row(claimed))
+        wait_until(lambda: _events(emitted, sid, "message.start"), timeout=5)
+        assert len(clients) == 1
+    finally:
+        _finish(sid)
+        server._sessions.pop(sid, None)
+        db.close()
+
+
 def test_a_chat_the_gateway_runs_nothing_for_gets_no_watch(monkeypatch, tmp_path):
     """An ordinary chat with an idle ledger is not watched at all: no thread keeps reading it."""
     _fast(monkeypatch)

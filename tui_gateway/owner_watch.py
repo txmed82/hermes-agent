@@ -8,14 +8,17 @@ and offered no Stop, although ``session.interrupt`` here already reaches the own
 (``owner_forward.forward_interrupt``).
 
 A watch fixes that. While the client keeps the session open, one thread per legacy session reads the
-gateway's ledger for the chat once a second (a local read). When the ledger holds work, the watch
-attaches to the owner (read-only ``session.resume``, no transcript) and relays the owner's
-``message.start`` and ``message.complete`` for that chat until the work is over, then detaches, so an
-idle chat is not held open on the owner (its retirement, and with it the end of a Stop's automation
-hold, keeps its old timing). The client shows the turn running, its Stop goes through
-``session.interrupt`` as usual, and at ``message.complete`` it re-reads the stored transcript the owner
-wrote (deltas stay off, as for a forwarded prompt). Frames a forwarded prompt's own relay also carries
-are sent once (``first_relay``).
+gateway's ledger for the chat once a second, on one store handle it keeps for its lifetime. While an
+admission is ``started`` (the owner is running a turn for the chat) the watch attaches to the owner
+(read-only ``session.resume``, no transcript) and relays the owner's ``message.start`` and
+``message.complete`` for that chat; once nothing is started it detaches. Queued-only work does not
+attach (it attaches the moment the row starts), so an idle chat is not held open on the owner and its
+retirement, and with it the end of a Stop's automation hold, keeps its old timing. An unreadable
+ledger counts as neither idle nor busy: the watch keeps what it has and reads again.
+
+The client shows the turn running, its Stop goes through ``session.interrupt`` as usual, and at
+``message.complete`` it re-reads the stored transcript the owner wrote (deltas stay off, as for a
+forwarded prompt). Frames a forwarded prompt's own relay also carries are sent once (``first_relay``).
 """
 
 from __future__ import annotations
@@ -32,11 +35,11 @@ logger = logging.getLogger(__name__)
 
 #: Owner frames relayed onto the legacy session.
 WATCHED = frozenset({"message.start", "message.complete"})
-#: Ledger states that mean the owner has work for the chat (a running turn or one about to start).
-LEDGER_BUSY = frozenset({"started", "queued", "registered", "running"})
+#: Admission states that mean the owner is running a turn for the chat.
+RUNNING = frozenset({"started"})
 #: How often the watch reads the ledger, and how often an attached watch re-checks it between frames.
 WATCH_POLL_S = 1.0
-#: Wait before re-attaching after the owner could not be reached, doubled up to the cap.
+#: Wait after the owner or the store could not be reached, doubled up to the cap.
 WATCH_RETRY_S = 5.0
 WATCH_RETRY_MAX_S = 60.0
 #: Owner claims remembered per session for ``first_relay``.
@@ -66,62 +69,79 @@ def first_relay(session: dict, generation, event_type: str) -> bool:
         return True
 
 
-def _ledger(session: dict, key: str):
-    """``(is the chat the profile's Bot Chat, the ledger's pending status)`` for ``key``; None when unreadable."""
-    from tui_gateway import server
-    from tui_gateway.store_handles import _persistence_for
-    from bots.roster_probe import BOT_CHAT_TITLE
-    try:
-        with server._session_db(session) as db, _persistence_for(db) as persistence:
-            if persistence is None:
-                return None
-            title = (persistence.sessions.get_title(key) or "").strip()
-            return title == BOT_CHAT_TITLE, persistence.runtime.pending_ledger_status(key)
-    except Exception:  # health: allow BLE001 -- an unreadable store is read again on the next poll
-        logger.debug("owner watch: could not read the ledger for %s", key, exc_info=True)
-        return None
-
-
 class _Watch:
     def __init__(self, sid: str, session: dict, key: str, home: Path, emit):
         self.sid, self.session, self.key, self.home, self.emit = sid, session, key, home, emit
         self.open_generation = None  # the owner claim relayed as started and not yet completed
+        self.bot_chat = None  # read once: whether the chat is the profile's Bot Chat
+        self._store = None  # the persistence handle the watch reads the ledger with
+        self._store_cm = None
 
     def live(self) -> bool:
         return not self.session.get("_finalized") and self.session.get("_owner_watch") is self
 
-    def _busy(self) -> bool:
-        read = _ledger(self.session, self.key)
-        return read is not None and read[1] in LEDGER_BUSY
+    # ── ledger reads ────────────────────────────────────────────────────────
+    def _open_store(self) -> None:
+        from tui_gateway import server
+        from tui_gateway.store_handles import _is_handle
+        cm = server._session_db(self.session)
+        db = cm.__enter__()
+        if not _is_handle(db):
+            cm.__exit__(None, None, None)
+            return
+        self._store, self._store_cm = db, cm
 
-    def _first_read(self):
-        """The watch's first ledger read; a store unreadable for a moment is read again a few times."""
-        for attempt in range(_START_READS):
-            if (read := _ledger(self.session, self.key)) is not None or not self.live():
-                return read
-            if attempt + 1 < _START_READS:
-                self._sleep(WATCH_RETRY_S)
-        return None
+    def _close_store(self) -> None:
+        cm, self._store, self._store_cm = self._store_cm, None, None
+        if cm is not None:
+            with contextlib.suppress(Exception):
+                cm.__exit__(None, None, None)
+
+    def _running(self):
+        """True while the owner runs a turn for the chat, False when it runs none, None when unreadable."""
+        from bots.roster_probe import BOT_CHAT_TITLE
+        try:
+            if self._store is None:
+                self._open_store()
+            if self._store is None:
+                return None
+            if self.bot_chat is None:
+                self.bot_chat = (self._store.sessions.get_title(self.key) or "").strip() == BOT_CHAT_TITLE
+            return self._store.admissions.has_pending(session_ids=(self.key,), statuses=RUNNING)
+        except Exception:  # health: allow BLE001 -- an unreadable store is neither idle nor busy: read again
+            logger.debug("owner watch: could not read the ledger for %s", self.key, exc_info=True)
+            self._close_store()  # a broken handle is reopened on the next read
+            return None
 
     def _sleep(self, seconds: float) -> None:
         deadline = time.monotonic() + seconds
         while self.live() and (left := deadline - time.monotonic()) > 0:
             time.sleep(min(WATCH_POLL_S, left))
 
+    # ── the watch loop ──────────────────────────────────────────────────────
     def run(self) -> None:
         try:
-            read = self._first_read()
-            # Only a chat the gateway runs turns for: its Bot Chat, or one with work on the ledger now.
-            if read is None or not (read[0] or read[1] in LEDGER_BUSY):
+            running = None
+            for attempt in range(_START_READS):
+                if (running := self._running()) is not None or not self.live():
+                    break
+                if attempt + 1 < _START_READS:
+                    self._sleep(WATCH_RETRY_S)
+            # Only a chat the gateway runs turns for: its Bot Chat, or one the owner is running a turn in.
+            if running is None or not (self.bot_chat or running):
                 return
-            bot_chat = read[0]
             retry = WATCH_RETRY_S
             while self.live():
-                if self.open_generation is None and not self._busy():
-                    if not bot_chat:
-                        return  # another chat's gateway work is over: the next resume watches it again
-                    self._sleep(WATCH_POLL_S)
-                    continue
+                if self.open_generation is None:
+                    running = self._running()
+                    if running is None:
+                        self._sleep(WATCH_RETRY_S)  # unreadable: keep what we have and read again
+                        continue
+                    if not running:
+                        if not self.bot_chat:
+                            return  # another chat's gateway turn is over: the next resume watches it again
+                        self._sleep(WATCH_POLL_S)
+                        continue
                 try:
                     asyncio.run(self._attend())
                     retry = WATCH_RETRY_S
@@ -132,6 +152,7 @@ class _Watch:
                     continue
                 self._sleep(WATCH_POLL_S)
         finally:
+            self._close_store()
             with _lock:
                 if self.session.get("_owner_watch") is self:
                     self.session.pop("_owner_watch", None)
@@ -151,7 +172,7 @@ class _Watch:
             self.emit(event_type, self.sid, payload)
 
     async def _attend(self) -> None:
-        """Attach to the owner and relay its turn frames for this chat until it has no work left for it."""
+        """Attach to the owner and relay its turn frames for this chat until it runs no turn for it."""
         from tui_gateway.owner_forward import _payload_for, connect_owner, discover_owner
         endpoint = await asyncio.to_thread(discover_owner, self.home)
         async with connect_owner(self.home, endpoint) as client:
@@ -170,13 +191,14 @@ class _Watch:
                     async with asyncio.timeout(WATCH_POLL_S):
                         frame = await client.events.get()
                 except TimeoutError:
-                    if not await asyncio.to_thread(self._busy):
+                    running = await asyncio.to_thread(self._running)
+                    if running is False:
                         if self.open_generation is not None:
                             # The ledger says the turn is over but its completion frame never came: settle
                             # the client's bubble (the client re-reads the transcript the owner wrote).
                             self._relay("message.complete", self.open_generation, {"text": ""})
-                        return  # the owner's work for this chat is over: detach until the ledger has more
-                    continue
+                        return  # no turn running for this chat: detach until the ledger starts one
+                    continue  # running, or unreadable for now: stay attached
                 if isinstance(frame, BaseException):
                     return  # the owner connection closed: the next ledger read decides whether to re-attach
                 params = frame.get("params") if isinstance(frame, dict) else None
