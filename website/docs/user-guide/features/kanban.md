@@ -843,7 +843,16 @@ attachment ID to `kanban_complete`, for example:
 
 This proves byte equality, not authorship. For CI, pin an exact PR with
 `completion_contract` (`--completion-contract`) and use `"ci":"required check name"`
-instead of `sha256` on at least one criterion. Omit those IDs from `evidence`.
+instead of `sha256` on at least one criterion. Omit CI criterion IDs from
+`metadata.objective.evidence`. Use `"evidence": {}` for CI alone. In a mixed
+contract, supply attachment IDs only for the pinned byte criteria.
+
+Choose a job that actually exercises the acceptance test. For example, a green
+compile job does not verify a browser interaction. An attachment ID under a CI
+criterion is ignored, and a report cannot extend what that check proves. Assign
+separate local or offline checks to an independent QA owner with their own
+acceptance evidence. This does not replace any requirement in a frozen objective.
+
 Hermes reads the check itself and requires literal success on the same head after the
 judge. If the head moves during judgment, a fresh submission can replace that
 stale decision once per objective. This never launches a retry automatically.
@@ -851,6 +860,17 @@ Outside the decision lane, a negative endpoint must be declared as `negative` at
 its own proof. The current worker must satisfy **all** checks and obtain a strict
 whole-outcome verdict. Neither a report, manual force, review handoff, missing judge
 nor a legacy completion command substitutes for that verdict.
+
+A refusal describes the current turn, not necessarily a new judgment. If no
+judgment was recorded, check the endpoint and required proof. A `pending`
+judgment is unresolved. A `continue` verdict means the receipts verified but
+the judge did not accept the whole outcome. Do not resubmit the same proof or
+rephrase the report. Return a checkpoint for a new, authorized read-only check
+within the remaining budget, or stop. For `blocked`, `judge_error` or uncertain
+ownership, stop and reconcile the run with `kanban_show`. On a `judge_error`
+hold, `judged.verdict: error` means no valid completion verdict; a failed stall
+challenge (`challenged: true` without that error verdict) means no valid new
+plan. Neither identifies the underlying cause.
 
 For another step, return only a JSON object with `failed_approach`, `hypothesis` and
 `next_check` (each at most 240 characters), optionally `evidence` as above. Only new

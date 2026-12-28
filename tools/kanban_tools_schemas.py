@@ -155,7 +155,8 @@ KANBAN_COMPLETE_SCHEMA = _schema(
                 "Free-form dict of structured facts about this "
                 "attempt — {\"changed_files\": [...], \"tests_run\": 12, "
                 "\"findings\": [...]}. Surfaced to downstream "
-                "workers alongside ``summary``."
+                "workers alongside ``summary``. For objectives omit CI criterion IDs from "
+                "objective.evidence ({} for CI only). Attachment IDs and reports cannot prove separate offline QA."
         )),
         "result": _prop("string", (
                 "Short result log line (legacy field, maps to "
@@ -546,6 +547,7 @@ KANBAN_CREATE_SCHEMA = _schema(
             "With kanban.objective_lanes enabled an unpinned owner may select lane draft or verification "
             "(board-only pinned bytes), build (repo contract, base and CI), or decision (evaluated endpoint, "
             "result with check, input_sha256, evaluator_sha256 and independent compressed P-256 public_key). "
+            "Name CI jobs that actually exercise acceptance. Use an independent QA owner for separate local proof. "
             "Never include research data, secrets or single-use actions."
         )),
         "goal_max_turns": _prop("integer", (
