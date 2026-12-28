@@ -181,6 +181,73 @@ async def test_a_bare_refusal_does_not_warn(tmp_path, caplog):
         db.close()
 
 
+@pytest.mark.asyncio
+async def test_a_wire_contract_refusal_names_the_field_and_why(tmp_path, caplog, monkeypatch):
+    """The declared wire contract refuses before ``build_policy`` runs: ``session.create`` with an
+    inherited routing label (``source='local'``) answered ``{'reason', 'fields': ['source']}``, logged
+    nothing, and the CLI printed a bare ``invalid_params``. It names the field and the accepted values."""
+    from gateway.session_authority import SessionAuthority
+    from gateway.session_controls import AuthorityConnection
+    from persistence_assembly import open_persistence, profile_scope
+
+    db = open_persistence(profile_scope(home=tmp_path))
+    try:
+        epoch = db.runtime.begin_epoch(instance_id='test')
+        authority = SessionAuthority(SimpleNamespace(), profile_id='test', instance_id='test',
+                                     persistence=storage_handle(db.scope.profile_dir), epoch=epoch)
+        connection = AuthorityConnection(authority, object(), {'user_id': 'human'})
+        monkeypatch.setattr('gateway.session_controls._CONTRACT_REFUSALS', set())
+        with caplog.at_level('WARNING', logger='gateway.session_controls'):
+            reply = await connection.dispatch({'id': 9, 'method': 'session.create',
+                                               'params': {'request_id': 'r', 'source': 'local'}})
+            again = await connection.dispatch({'id': 10, 'method': 'session.create',
+                                               'params': {'request_id': 's', 'source': 'local'}})
+        assert again['error']['data'] == reply['error']['data']
+        data = reply['error']['data']
+        assert reply['error']['message'] == 'invalid_params' and data['reason'] == 'invalid_params'
+        assert data['fields'] == ['source'], data  # the existing key list is kept for current clients
+        assert data['field'] == 'source' and "'oneshot'" in data['detail'], data
+        assert "'local'" not in data['detail'], 'the detail names what is accepted, never echoes the input'
+        warned = [r.getMessage() for r in caplog.records if r.levelname == 'WARNING']
+        # One line names the check; a client repeating the same bad request cannot flood the log.
+        assert len([line for line in warned if 'session.create' in line and 'field=source' in line]) == 1, warned
+    finally:
+        db.close()
+
+
+def test_a_contract_refusal_from_an_older_gateway_names_its_fields():
+    """An owner that sends only ``fields`` still tells the user which key it refused."""
+    from hermes_cli.cli_chat_error_copy import agent_init_failure_message
+    from hermes_cli.gateway_client import GatewayRPCError
+
+    message = agent_init_failure_message(GatewayRPCError('invalid_params', 4001, {
+        'reason': 'invalid_params', 'fields': ['source']}))
+    assert 'invalid_params (source)' in message, message
+    many = agent_init_failure_message(GatewayRPCError('invalid_params', 4001, {
+        'reason': 'invalid_params', 'fields': ['a', 'b', 'c', 'd', 'e']}))
+    assert 'invalid_params (a, b, c, +2 more)' in many, many
+    junk = agent_init_failure_message(GatewayRPCError('invalid_params', 4001, {
+        'reason': 'invalid_params', 'fields': [None, 123, 'source']}))
+    assert 'invalid_params (source)' in junk, junk
+
+
+def test_contract_refusals_cannot_fill_the_storage_refusal_dedupe(monkeypatch, caplog):
+    """A client cycling distinct bad keys fills its own set; a stored refusal still warns once."""
+    from gateway import session_controls
+    from gateway.session_controls import _log_refusal
+
+    monkeypatch.setattr(session_controls, '_STORAGE_REFUSALS', set())
+    monkeypatch.setattr(session_controls, '_CONTRACT_REFUSALS', set())
+    for n in range(600):
+        _log_refusal('test', 'session.list', AuthorityRefusal('invalid_params', field=f'k{n}', detail='x'), once=True)
+    stored = AuthorityRefusal('storage_unavailable', field='policy', detail='receipt unreadable')
+    with caplog.at_level('DEBUG', logger='gateway.session_controls'):
+        _log_refusal('test', 'session.resume', stored)
+        _log_refusal('test', 'session.resume', stored)
+    levels = [r.levelname for r in caplog.records if 'session.resume' in r.getMessage()]
+    assert levels == ['WARNING', 'DEBUG'], levels
+
+
 def test_the_cli_copy_names_the_field_a_user_reads():
     """The panel line said ``invalid_params`` alone; it now carries the check (#138748)."""
     from hermes_cli.cli_chat_error_copy import agent_init_failure_message

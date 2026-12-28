@@ -36,6 +36,29 @@ def create_surface(source: str) -> str:
     return "gui" if source == "desktop" else source
 
 
+# The labels ``session.create`` accepts (gateway.session_policy.SURFACES and the wire contract's
+# ``source`` literal), for an owner that does not advertise its own list in ``runtime.describe``.
+CREATE_LABELS = frozenset({"cli", "tui", "gui", "acp", "tool", ONESHOT_SOURCE})
+
+
+def cli_create_label(sources=None) -> str:
+    """The label a CLI launch creates its gateway session under.
+
+    ``session_source_for`` keeps an inherited label on purpose (the turn's cache scope, accounting and
+    attendance read it), but a ``hermes chat`` started from a gateway-hosted turn's terminal inherits that
+    turn's ``local`` transport label (or a messaging platform's), which names no surface a session can be
+    created under: the owner refused ``source`` and every headless chat started from a chat failed before
+    its first model call. An inherited label the owner does not take falls back to this launch's own CLI
+    label (``oneshot`` for a finite run when the owner lists it, else ``cli``). A typed ``--source`` is
+    sent as typed, so the owner's named refusal answers it. ``sources`` is the owner's advertised list."""
+    accepted = frozenset(sources) if sources else CREATE_LABELS
+    label = create_surface(session_source_for("cli"))
+    if label in accepted or get_session_env("HERMES_SESSION_SOURCE_EXPLICIT", "") == "1":
+        return label
+    finite = get_session_env("HERMES_SINGLE_QUERY_SESSION", "") == "1"
+    return ONESHOT_SOURCE if finite and ONESHOT_SOURCE in accepted else "cli"
+
+
 def session_source_for(platform: Optional[str]) -> str:
     source = str(get_session_env("HERMES_SESSION_SOURCE", "") or "").strip()
     single_query = get_session_env("HERMES_SINGLE_QUERY_SESSION", "") == "1"

@@ -155,12 +155,21 @@ def canonical_param_problems(contract: MethodContract, params: dict) -> list[str
     """Key paths the canonical dispatcher refuses (``4001 invalid_params``): unknown and missing
     keys — the closed set its handlers enforced by hand. Value/type checks stay in the handlers,
     which own their domain reasons (``stale_generation``, ``not_found``, …)."""
+    return [path for path, _ in canonical_param_errors(contract, params)]
+
+
+def canonical_param_errors(contract: MethodContract, params: dict) -> list[tuple[str, str]]:
+    """``(key path, why)`` for each key :func:`canonical_param_problems` refuses. ``why`` is pydantic's
+    one-line message (``Input should be 'cli', 'tui', ... or 'oneshot'``), which names what the contract
+    accepts and never carries the refused value (that is in ``input``, which is not read here)."""
     try:
         contract.params.model_validate(params)
     except ValidationError as exc:
         # Shared methods preserve handler-owned missing-field/permission refusals,
         # while refusing malformed values before the handler indexes them.
-        return [".".join(str(p) for p in err.get("loc", ())) or "params" for err in exc.errors()
+        return [(".".join(str(p) for p in err.get("loc", ())) or "params",
+                 " ".join(str(err.get("msg") or "").split())[:200])
+                for err in exc.errors()
                 if (err.get("type") != "missing" if contract.name in METHODS
                     else err.get("type") in ("extra_forbidden", "missing"))]
     return []

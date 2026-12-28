@@ -49,7 +49,7 @@ def _profile_label(profile_id) -> str:
     return profile_name_for_home(text) or 'default'
 
 
-def _log_refusal(profile, method, exc: AuthorityRefusal) -> None:
+def _log_refusal(profile, method, exc: AuthorityRefusal, *, once: bool = False) -> None:
     """One line per refusal, at the level its audience deserves.
 
     A refusal that names the check that fired is a launch diagnostic (warning). A bare reason code is
@@ -59,7 +59,8 @@ def _log_refusal(profile, method, exc: AuthorityRefusal) -> None:
     a send already admitted (the dedupe working), so it is info: expected, never in errors.log. Any other
     reason tagged ``field=request_id`` (session.create's ``invalid_params``) is a real refusal: warning. The shape follows the
     gateway's own refusal log lines (``gateway/run_notifications.py``): what was refused, for which
-    profile, and why."""
+    profile, and why. ``once`` (a wire-contract refusal, which a version-skewed client repeats on every
+    poll) warns the first time a check fires and keeps the repeats at debug, as a stored refusal does."""
     line = '%s refused for profile=%s: %s%s%s'
     args = (method, _profile_label(profile), exc.reason,
             f' field={exc.field}' if getattr(exc, 'field', None) else '',
@@ -73,12 +74,27 @@ def _log_refusal(profile, method, exc: AuthorityRefusal) -> None:
         # A stored receipt refuses the same way on every retry (Desktop reopens a chat dozens of
         # times): the first line names the check, the repeats stay at debug.
         logger.debug(line, *args)
+    elif once and _seen_contract_refusal((method, *args[1:])):
+        logger.debug(line, *args)
     else:
         logger.warning(line, *args)
 
 
 # (method, profile, reason, field, detail) of the named storage refusals this process already warned.
 _STORAGE_REFUSALS = set()
+
+
+# The same for wire-contract refusals: their own set, so a client cycling many distinct bad keys can fill it
+# without stopping the storage refusals' dedupe.
+_CONTRACT_REFUSALS = set()
+
+
+def _seen_contract_refusal(key) -> bool:
+    if key in _CONTRACT_REFUSALS:
+        return True
+    if len(_CONTRACT_REFUSALS) < 512:
+        _CONTRACT_REFUSALS.add(key)
+    return False
 
 
 def _seen_storage_refusal(key) -> bool:
@@ -372,15 +388,21 @@ class AuthorityConnection:
             logger.debug('presence touch failed for %s', method, exc_info=True)
         ref = SessionRef(self.actor.profile_id, params.get('session_id', ''))
         from tui_gateway.contracts.registry import (
-            CANONICAL_METHODS, METHODS, canonical_param_problems, check_params_accepted, check_result,
+            CANONICAL_METHODS, METHODS, canonical_param_errors, check_params_accepted, check_result,
             unknown_method_message,
         )
         contract = CANONICAL_METHODS.get(method)
-        if contract is not None and (problems := canonical_param_problems(contract, params)):
+        if contract is not None and (errors := canonical_param_errors(contract, params)):
             # The declared wire contract (``tui_gateway/contracts/canonical.py``) is the closed
-            # key set: an unknown or missing key never reaches the handler.
+            # key set: an unknown or missing key never reaches the handler. The refusal names the first
+            # key and why, as a handler's own refusal does, so the client's copy and this log can say
+            # which check fired (``fields`` keeps every key for the clients that read it).
+            field, detail = errors[0]
+            exc = AuthorityRefusal('invalid_params', field=field, detail=detail or None)
+            _log_refusal(getattr(self.actor, 'profile_id', None), method, exc, once=True)
             return {'jsonrpc': '2.0', 'id': rid, 'error': {
-                'code': 4001, 'message': 'invalid_params', 'data': {'reason': 'invalid_params', 'fields': problems}}}
+                'code': 4001, 'message': 'invalid_params',
+                'data': {**_refusal_data(exc), 'fields': [path for path, _ in errors]}}}
         original_params = dict(params)
         contract = contract or METHODS.get(method)
         authority = self.authority

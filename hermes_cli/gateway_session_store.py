@@ -66,6 +66,10 @@ class GatewaySessionStore:
     # ``(prepared, abandon)`` while an owner-restart wait retries one open (``through_owner_restart``):
     # one dict freezing the first attempt's request across retries, and the Ctrl+C poll.
     retry: tuple | None = None
+    # The owner's ``session.create`` contract (``_describe``): class defaults so a stand-in built with
+    # ``__new__`` reads "not described yet", never ``__getattr__``'s refusal shim.
+    _create_parameters: list | None = None
+    _create_sources: tuple | list = ()
 
     def __init__(self, connection=None):
         self.connection = connection or GatewayConnection.shared()
@@ -75,6 +79,7 @@ class GatewaySessionStore:
         self.persistence = None  # the storage interface reader ``_reader`` reads through
         self._handles = None
         self._create_parameters = None
+        self._create_sources = ()
 
     def __bool__(self):
         return not self.connection.final
@@ -205,11 +210,13 @@ class GatewaySessionStore:
         return self._adopt(snapshot)
 
     def _create_params(self, launch, title, record_cwd):
-        from agent.session_source import CLI_FAMILY_SOURCES, create_surface, session_source_for
+        from agent.session_source import CLI_FAMILY_SOURCES, cli_create_label
         params = _creation_policy(launch or {})
         params["cwd"] = _launch_cwd()
-        # Main's row label: ``cli``, ``oneshot`` for a finite -q/-Q run, or an explicit --source.
-        params["source"] = create_surface(session_source_for("cli"))
+        # Main's row label: ``cli``, ``oneshot`` for a finite -q/-Q run, or an explicit --source. A label
+        # inherited from the chat whose terminal started this process (``local``) is not one the owner takes.
+        self._describe()
+        params["source"] = cli_create_label(self._create_sources)
         # Main's row stamp (run_agent._launch_cwd_for_session): this process's cwd (``-w`` never
         # chdirs, so the repo root), only for a CLI-family label on a local terminal backend.
         local = (os.getenv("TERMINAL_ENV") or "local").strip().lower() in ("", "local")
@@ -223,11 +230,17 @@ class GatewaySessionStore:
     def client_env(self):
         """This shell's ``client_env`` when the gateway takes it (one ``runtime.describe`` per store)."""
         from hermes_cli.gateway_chat import client_env_policy
+        self._describe()
+        return client_env_policy(self._create_parameters)
+
+    def _describe(self):
+        """The owner's ``session.create`` contract: its parameters and the source labels it takes (empty when
+        it does not advertise them). One ``runtime.describe`` per store."""
         if self._create_parameters is None:
             described = self.call("runtime.describe")
             contract = described.get("session_create") if isinstance(described, dict) else None
             self._create_parameters = list((contract or {}).get("parameters") or [])
-        return client_env_policy(self._create_parameters)
+            self._create_sources = [label for label in (contract or {}).get("sources") or [] if isinstance(label, str)]
 
     def branch(self, session_id, title=None):
         """``session.mutate branch``: the gateway forks the whole active transcript into a child it
