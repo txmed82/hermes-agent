@@ -12,6 +12,13 @@ exactly-once are the admission contract's. With a viewer attached it runs as the
 except a local cron result, which is always a note; messaging, Kanban, ``/loop`` and heartbeat wakes
 never reach here.
 
+A background process that a mid-turn user message moved off the foreground (``preempted``: the
+steer preemption yields a running terminal command to the background) is a note whether or not a
+viewer watches. The turn that answered that message already replied; its exit starting a turn of its
+own read to the user as the agent "starting to think again" after it said it was done. The process
+keeps running (killing it would lose work the user did not ask to stop) and the agent can still wait
+on it in the same turn; once that turn ends, the result waits for the user's next message.
+
 A result the parent carries on from (``resumes_parent``: an async delegation's final result, a
 background process's exit) runs as a turn with no viewer too. A viewer going away is not the user
 ending the work: a laptop asleep, a dropped socket or a closed browser tab leaves the session's plan
@@ -161,8 +168,12 @@ async def note_if_unviewed(authority, ref, row):
         from gateway.session_cron_report import write_report
         await write_report(authority, ref, row)
         return ''
-    if not held and (live is None or (live.subscribers and _producer(identity) not in _ALWAYS_NOTED)
-                     or _wakes_unviewed_parent(authority, ref.session_id, live, descriptor)):
+    # A foreground command a mid-turn user message cut off (``preempted``): the turn that answered the
+    # message has replied and ended, so its exit is a note the next turn reads, watched or not.
+    preempted = live is not None and descriptor.get('preempted') is True
+    if not held and not preempted and (
+            live is None or (live.subscribers and _producer(identity) not in _ALWAYS_NOTED)
+            or _wakes_unviewed_parent(authority, ref.session_id, live, descriptor)):
         # The claim left a closed row closed for a note; the turn reopens it as any first turn does.
         await reopen_for_turn(authority, ref)
         return None

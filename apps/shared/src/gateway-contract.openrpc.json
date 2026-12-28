@@ -12018,6 +12018,11 @@
             "title": "Queued",
             "type": "boolean"
           },
+          "hold": {
+            "default": false,
+            "title": "Hold",
+            "type": "boolean"
+          },
           "attachments": {
             "anyOf": [
               {
@@ -34653,6 +34658,18 @@
             ],
             "default": null,
             "title": "Queued"
+          },
+          "hold": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Hold"
           },
           "surface": {
             "anyOf": [

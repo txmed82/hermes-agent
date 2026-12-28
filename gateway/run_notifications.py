@@ -168,6 +168,10 @@ def _watch_notification_metadata(evt: dict, source) -> dict[str, Any]:
             metadata["completion_wakes_parent"] = True
         if completion_resumes_parent(evt) and "notification_category" not in metadata:
             metadata["completion_resumes_parent"] = True
+        if evt.get("type") == "completion" and evt.get("preempted") is True:
+            # A foreground command a mid-turn user message cut off: the turn that answered that
+            # message has replied, so its exit is a note for the next turn, not a turn of its own.
+            metadata["completion_preempted"] = True
     proven_session_id = str(evt.get("proven_session_id") or "").strip()
     if proven_session_id:
         metadata["gateway_proven_session_id"] = proven_session_id
@@ -1401,8 +1405,11 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
             # A duplicate primary returns None from the dedupe seam; try the next identity so a fresh
             # sibling is never discarded with it.
             delivered = None
+            # One admission covers the batch: it is a note only when every process in it was cut off.
+            preempted = all(evt.get("preempted") is True for _text, evt, _future in entries_to_deliver)
             for _text, candidate_evt, _future in entries_to_deliver:
-                candidate_evt = dict(candidate_evt, _display_text=display_text)
+                candidate_evt = {**{k: v for k, v in candidate_evt.items() if k != "preempted"},
+                                 "_display_text": display_text, **({"preempted": True} if preempted else {})}
                 if getattr(self, 'session_authority', None) is not None:
                     candidate_evt = dict(candidate_evt, _automation_identities=[
                         producer_identity(self, evt) for _text, evt, _future in entries_to_deliver])
@@ -1801,6 +1808,7 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
             "parent_session_id": (
                 watcher.get("parent_session_id") or getattr(session, "parent_session_id", "") or ""
             ),
+            **({"preempted": True} if getattr(session, "preempted", False) is True else {}),
         }
 
     def _format_process_final_message(self, session_id: str, session, notify_mode: str) -> str:
