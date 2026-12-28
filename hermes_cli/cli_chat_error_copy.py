@@ -51,7 +51,7 @@ def refusal_text(error: BaseException | str) -> str:
     field, detail = str(data.get("field") or "").strip(), str(data.get("detail") or "").strip()
     if not field and isinstance(data.get("fields"), list):
         # An owner predating the named contract refusal lists the refused keys alone.
-        names = [str(name).strip() for name in data["fields"] if str(name).strip()]
+        names = [name.strip() for name in data["fields"] if isinstance(name, str) and name.strip()]
         field = ", ".join(names[:3] + ([f"+{len(names) - 3} more"] if len(names) > 3 else []))
     if not field and not detail:
         return str(error)

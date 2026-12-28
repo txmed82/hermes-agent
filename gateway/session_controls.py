@@ -70,9 +70,11 @@ def _log_refusal(profile, method, exc: AuthorityRefusal, *, once: bool = False) 
         logger.debug(line, *args)
     elif field == 'request_id' and exc.reason == 'admission_conflict':
         logger.info(line, *args)
-    elif (exc.reason == 'storage_unavailable' or once) and _seen_storage_refusal((method, *args[1:])):
+    elif exc.reason == 'storage_unavailable' and _seen_storage_refusal((method, *args[1:])):
         # A stored receipt refuses the same way on every retry (Desktop reopens a chat dozens of
         # times): the first line names the check, the repeats stay at debug.
+        logger.debug(line, *args)
+    elif once and _seen_contract_refusal((method, *args[1:])):
         logger.debug(line, *args)
     else:
         logger.warning(line, *args)
@@ -80,6 +82,19 @@ def _log_refusal(profile, method, exc: AuthorityRefusal, *, once: bool = False) 
 
 # (method, profile, reason, field, detail) of the named storage refusals this process already warned.
 _STORAGE_REFUSALS = set()
+
+
+# The same for wire-contract refusals: their own set, so a client cycling many distinct bad keys can fill it
+# without stopping the storage refusals' dedupe.
+_CONTRACT_REFUSALS = set()
+
+
+def _seen_contract_refusal(key) -> bool:
+    if key in _CONTRACT_REFUSALS:
+        return True
+    if len(_CONTRACT_REFUSALS) < 512:
+        _CONTRACT_REFUSALS.add(key)
+    return False
 
 
 def _seen_storage_refusal(key) -> bool:

@@ -196,7 +196,7 @@ async def test_a_wire_contract_refusal_names_the_field_and_why(tmp_path, caplog,
         authority = SessionAuthority(SimpleNamespace(), profile_id='test', instance_id='test',
                                      persistence=storage_handle(db.scope.profile_dir), epoch=epoch)
         connection = AuthorityConnection(authority, object(), {'user_id': 'human'})
-        monkeypatch.setattr('gateway.session_controls._STORAGE_REFUSALS', set())
+        monkeypatch.setattr('gateway.session_controls._CONTRACT_REFUSALS', set())
         with caplog.at_level('WARNING', logger='gateway.session_controls'):
             reply = await connection.dispatch({'id': 9, 'method': 'session.create',
                                                'params': {'request_id': 'r', 'source': 'local'}})
@@ -226,6 +226,26 @@ def test_a_contract_refusal_from_an_older_gateway_names_its_fields():
     many = agent_init_failure_message(GatewayRPCError('invalid_params', 4001, {
         'reason': 'invalid_params', 'fields': ['a', 'b', 'c', 'd', 'e']}))
     assert 'invalid_params (a, b, c, +2 more)' in many, many
+    junk = agent_init_failure_message(GatewayRPCError('invalid_params', 4001, {
+        'reason': 'invalid_params', 'fields': [None, 123, 'source']}))
+    assert 'invalid_params (source)' in junk, junk
+
+
+def test_contract_refusals_cannot_fill_the_storage_refusal_dedupe(monkeypatch, caplog):
+    """A client cycling distinct bad keys fills its own set; a stored refusal still warns once."""
+    from gateway import session_controls
+    from gateway.session_controls import _log_refusal
+
+    monkeypatch.setattr(session_controls, '_STORAGE_REFUSALS', set())
+    monkeypatch.setattr(session_controls, '_CONTRACT_REFUSALS', set())
+    for n in range(600):
+        _log_refusal('test', 'session.list', AuthorityRefusal('invalid_params', field=f'k{n}', detail='x'), once=True)
+    stored = AuthorityRefusal('storage_unavailable', field='policy', detail='receipt unreadable')
+    with caplog.at_level('DEBUG', logger='gateway.session_controls'):
+        _log_refusal('test', 'session.resume', stored)
+        _log_refusal('test', 'session.resume', stored)
+    levels = [r.levelname for r in caplog.records if 'session.resume' in r.getMessage()]
+    assert levels == ['WARNING', 'DEBUG'], levels
 
 
 def test_the_cli_copy_names_the_field_a_user_reads():
