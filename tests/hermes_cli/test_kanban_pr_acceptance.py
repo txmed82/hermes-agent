@@ -524,7 +524,7 @@ def test_named_checks_survive_judgment(request, own_pr, monkeypatch, mode):
     "overlap", "plan", "review", "linked", "missing", "wrong_pin", "untrusted", "status", "duplicate",
     "failure", "pending", "neutral", "skipped", "wrong_head", "required_failed", "wrong_event", "wrong_pr",
     "branch_reused", "wrong_branch", "stale_job", "wrong_attempt", "wrong_suite", "other_repo", "wrong_merge",
-    "extra_rule", "review_spoof", "job_pending", "workflow_failed", "review_missing", "no_required",
+    "extra_rule", "review_spoof", "job_pending", "workflow_failed", "review_missing", "no_required", "pinned_alias",
 ])
 def test_objective_check_provenance(own_pr, case):
     data = _named_pr(own_pr, "topic")
@@ -540,6 +540,10 @@ def test_objective_check_provenance(own_pr, case):
         return acceptance.collect_acceptance(_URL, _URL, objective_ci=names)
 
     assert collect()["ok"]
+    if case == "pinned_alias":
+        required.append({"context": "tests", "integration_id": 5660439})
+        checks[1].update(app={"id": 5660439})
+        assert acceptance.collect_acceptance(_URL, _URL)["ok"]
     if case in ("overlap", "wrong_pin"):
         required.append({"context": "tests", "integration_id": 15368 if case == "overlap" else 123})
         data["repo"]["pullRequest"]["baseRef"]["branchProtectionRule"] = {"requiredStatusChecks": [{"context": "tests"}]}
@@ -578,6 +582,14 @@ def test_objective_check_provenance(own_pr, case):
     if case in ("failure", "neutral", "skipped"):
         checks[1]["conclusion"] = case
     assert not collect()["ok"]
+
+
+def test_non_build_cannot_publish_repository_contract():
+    from hermes_cli import objectives
+
+    spec = dict(test_objective_returns.SPEC, criteria={"job": {"check": "CI", "ci": "tests"}})
+    with pytest.raises(ValueError, match="pin the exact PR"):
+        objectives.validate(spec, True, 4, 300, "default", False, "acme/repo")
 
 
 def _no_required_list(data):

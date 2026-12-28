@@ -326,6 +326,8 @@ def _named_checks(api, receipt, names, repo, number, pr, runs, statuses):
         elif app == ACTIONS_APP:
             actions.append(row)
         elif not pins or app == REVIEW_APP:
+            # Only the canonical review context has a verifiable PR summary.
+            # An app pin alone cannot turn an alias into objective evidence.
             raise ValueError("Untrusted check producer")
         # Classic protection and rulesets can require the very same check.
         checks = receipt["checks"]
