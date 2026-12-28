@@ -369,6 +369,10 @@ _CI_TEXT = "on:\n  pull_request:\n    branches: ['fix/**']\njobs: {}\n"
 
 @pytest.fixture
 def own_pr(monkeypatch):
+    return _github_data(monkeypatch)
+
+
+def _github_data(monkeypatch):
     """A merged PR in a private repo of the pinned owner: plan refuses rules, CI and review green."""
     pr = {"headRefOid": _HEAD, "baseRefName": "fix/live", "baseRefOid": _BASE, "state": "MERGED",
           "isCrossRepository": False, "baseRef": {"branchProtectionRule": None}}
@@ -438,6 +442,108 @@ def own_pr(monkeypatch):
 
     monkeypatch.setattr(acceptance.subprocess, "run", gh)
     return data
+
+
+@pytest.mark.parametrize("legacy", ["reader", "catch_all", "verifier", "evidence"])
+def test_incompatible_worker_cannot_drop_named_ci(boards, enabled, monkeypatch, legacy):
+    from hermes_cli import kanban_pr_acceptance_store as store, objectives
+    from tools import kanban_tools
+
+    conn, _ = boards
+    spec = dict(test_objective_returns.SPEC, criteria={"suite": {"check": "suite", "ci": "tests"}})
+    tid = kb.create_task(conn, title="check", assignee="default", created_by="default", goal_mode=True,
+                         goal_max_turns=4, max_runtime_seconds=300, objective=spec, completion_contract=_URL)
+    kb.claim_task(conn, tid)
+    before = objectives.status(conn, tid)
+
+    def legacy_reader(contract, published_pr, assignee=None):
+        pytest.fail("must not retry without objective checks")
+
+    if legacy == "reader":
+        monkeypatch.setattr(store, "collect_acceptance", legacy_reader)
+    elif legacy == "catch_all":
+        monkeypatch.setattr(store, "collect_acceptance", lambda *a, **kw: pytest.fail("unnamed checks"))
+    elif legacy == "evidence":
+        monkeypatch.setattr(acceptance, "read_head", lambda *a: pytest.fail("old evidence reader"))
+    else:
+        monkeypatch.delattr(objectives, "_ci_binding")
+    monkeypatch.setattr(acceptance, "_api", lambda *a, **kw: pytest.fail("unexpected read"))
+    monkeypatch.setattr(objectives, "_ask", lambda *a, **kw: pytest.fail("unexpected judge"))
+    with test_objective_returns.worker(conn, tid, "source"):
+        result = json.loads(kanban_tools._handle_complete(dict(summary="verified", metadata=dict(
+            published_pr=_URL, objective=dict(endpoint="positive", evidence={})))))
+    assert "incompatible PR acceptance" in result["error"]
+    after = objectives.status(conn, tid)
+    assert before and after and before["event_id"] == after["event_id"]
+    assert not kb._latest_event(conn, tid, "pr_acceptance")
+    task = kb.get_task(conn, tid)
+    assert task and task.status == "running" and task.current_run_id == before["run_id"]
+
+
+def _worker_completion(branch, changed):
+    from hermes_cli import objectives
+    from tools import kanban_tools
+
+    with pytest.MonkeyPatch.context() as mp:
+        data = _named_pr(_github_data(mp), branch)
+        trace = []
+        runs = data[f"commits/{_HEAD}/check-runs"]
+        data["after"] = {f"commits/{_HEAD}/check-runs": lambda: trace.append(runs[1]["id"])}
+
+        def judge(*args, **kw):
+            trace.append(kw["verified"]["tests"]["check_id"])
+            if changed:
+                runs[1]["id"] = data["actions/runs/7/attempts/1/jobs"][0]["id"] = 99
+            return dict(verdict="done", criteria=["tests"], endpoint="positive")
+
+        mp.setattr(objectives, "_ask", judge)
+        result = json.loads(kanban_tools._handle_complete(dict(summary="verified", metadata=dict(
+            published_pr=_URL, objective=dict(endpoint="positive", evidence={})))))
+        assert trace == [43, 43, 99 if changed else 43], (trace, result)
+        assert bool(result.get("ok")) == (not changed), result
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_worker_bound_before_update_uses_one_acceptance_stack(boards, enabled, tmp_path, changed):
+    from hermes_cli import objectives
+
+    conn, _ = boards
+    spec = dict(test_objective_returns.SPEC, lane="build", base="fix/live",
+                criteria={"tests": {"check": "suite", "ci": "tests"}})
+    tid = kb.create_task(conn, title="build", assignee="default", created_by="default", goal_mode=True,
+                         goal_max_turns=4, max_runtime_seconds=300, objective=spec, completion_contract="acme/repo")
+    task = kb.claim_task(conn, tid)
+    state = objectives.status(conn, tid)
+    assert task and state
+    branch = "objective/" + state["attempt_sha256"]
+    context = dict(task_id=tid, board="source", db=conn.execute("PRAGMA database_list").fetchone()[2],
+                   run_id=task.current_run_id, claim_lock=task.claim_lock, workspace=str(tmp_path),
+                   workspaces_root=str(tmp_path), profile="default", branch=branch, tenant=None,
+                   goal_mode=True, max_runtime_seconds=300, objective_version=task.objective_version)
+    # Model a fast-forward by changing what a *new* import resolves to, not by
+    # manipulating the worker's module cache. Start cold, without pytest imports.
+    update = tmp_path / "update"
+    update.mkdir()
+    for name in ("kanban_pr_acceptance_store", "kanban_pr_acceptance", "pr_evidence", "objectives",
+                 "objective_returns", "kanban_db_dispatch", "kanban_db_respawn_guard", "handoff", "kanban_owner_recovery"):
+        (update / f"{name}.py").write_text(f"raise AssertionError('late import: {name}')\n")
+    code = """
+import json, sys, hermes_cli
+from gateway import session_kanban
+sys.path.insert(0, sys.argv[1])
+session_kanban._watch_submitter = lambda *args: None
+session_kanban.bind_worker_context({'policy': {'source': 'kanban', 'kanban_json': sys.argv[2]}})
+hermes_cli.__path__.insert(0, sys.argv[3])
+from tests.hermes_cli.test_kanban_pr_acceptance import _worker_completion
+_worker_completion(json.loads(sys.argv[2])['branch'], json.loads(sys.argv[4]))
+"""
+    subprocess.run([sys.executable, "-B", "-c", code, os.getcwd(), json.dumps(context), str(update),
+                    json.dumps(changed)], check=True, timeout=45)
+    current = kb.get_task(conn, tid)
+    assert current
+    assert current.status == ("running" if changed else "done")
+    assert current.completion_contract == ("acme/repo" if changed else _URL)
+    assert bool(kb._latest_event(conn, tid, "objective_publication")) == (not changed)
 
 
 def _named_pr(own_pr, branch):

@@ -189,6 +189,10 @@ def bind_worker_context(frame):
     if context['goal_mode']:
         env['HERMES_KANBAN_GOAL_MODE'] = '1'
     from hermes_cli.kanban_db_dispatch import _worker_terminal_timeout_env
+    if context.get('objective_version') is not None:
+        # Pin the attempt digest with the verifier, without loading recovery
+        # dependencies for every board reader.
+        from hermes_cli import objective_returns as _objective_returns
     for key in ('TERMINAL_TIMEOUT', 'TERMINAL_MAX_FOREGROUND_TIMEOUT'):
         value = _worker_terminal_timeout_env(context['max_runtime_seconds'], os.environ.get(key))
         if value:

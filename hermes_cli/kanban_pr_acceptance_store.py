@@ -1,6 +1,9 @@
 """Persist acceptance with the same ownership snapshot as the terminal write."""
 from __future__ import annotations
 
+from inspect import signature
+
+from hermes_cli import kanban_pr_acceptance, objectives
 from hermes_cli.kanban_db_connect import write_txn
 from hermes_cli.kanban_pr_acceptance import _PR, collect_acceptance
 
@@ -25,8 +28,6 @@ def prepare_acceptance(conn, task_id, expected_run_id, metadata):
     # repository snapshot for record_acceptance's CAS. Only a successful
     # terminal write may bind a URL, after objectives.accept rechecks all proof.
     if conn.execute("SELECT objective_version FROM tasks WHERE id=?", (task_id,)).fetchone()[0] is not None:
-        from hermes_cli import objectives
-
         state = objectives.status(conn, task_id)
         if not state or state["wait"] or state["run_id"] != run_id:
             return False
@@ -38,6 +39,13 @@ def prepare_acceptance(conn, task_id, expected_run_id, metadata):
             contract = published_pr
         if not names or not contract or not _PR.fullmatch(contract):
             return False
+        # A worker predating eager binding may already have an older reader
+        # or verifier cached. Never retry with only the branch requirements.
+        if ("objective_ci" not in signature(collect_acceptance).parameters
+                or "inspect_checks" not in signature(kanban_pr_acceptance.read_head).parameters
+                or not callable(getattr(objectives, "_ci_binding", None))):
+            raise ValueError("incompatible PR acceptance modules; reconcile this live attempt "
+                             "in a fresh process before retrying completion")
         receipt = collect_acceptance(contract, published_pr, assignee=frozen["assignee"], objective_ci=names)
         return (snapshot, receipt) if receipt.get("pr_url") == contract else False
     # Publication binds once. Retrying cannot replace the task's PR with a green sibling.

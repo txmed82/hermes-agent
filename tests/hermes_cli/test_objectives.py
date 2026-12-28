@@ -368,7 +368,8 @@ def test_exact_ci_revalidated_after_judgment(board, monkeypatch, change):
     tid = create(objective=spec, completion_contract=url, goal_max_turns=1)
     run = claim(board, tid, monkeypatch)
     calls = []
-    def collect(*args, **kwargs):
+    def collect(*args, objective_ci, **kwargs):
+        assert objective_ci == {"test"}
         assert not board.in_transaction
         calls.append(1)
         if change == "unavailable" and len(calls) == 2:
