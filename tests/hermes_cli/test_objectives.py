@@ -106,6 +106,167 @@ def drive(tid, first, turn):
     _run_kanban_goal_loop_q(None, first, run_turn=turn)
 
 
+def test_build_refusal_explains_ci_receipts_not_extra_attachments(board, monkeypatch):
+    from hermes_cli import config, goals, objectives, kanban_pr_acceptance_store as store
+
+    monkeypatch.setattr(config, "load_config", lambda *a, **kw: {"kanban": {"objective_lanes": True}})
+    names = ("server", "web")
+    spec = dict(SPEC, lane="build", base="main", criteria={k: {"check": k, "ci": k} for k in names})
+    tid = create(objective=spec, completion_contract="example/repo")
+    run = claim(board, tid, monkeypatch)
+    state = objectives.status(board, tid)
+    assert state
+    branch = "objective/" + state["attempt_sha256"]
+    url = "https://github.com/example/repo/pull/1"
+    prompts = []
+
+    def collect(contract, published_pr, assignee, *, objective_ci):
+        assert objective_ci == set(names)
+        return dict(ok=True, classification="success", pr_url=url, head_sha="a" * 40,
+                    head_ref=branch, head_repo="example/repo", base_ref="main", merge_sha="c" * 40,
+                    checks=[dict(name=k, id=i, app_id=15368, head_sha="a" * 40,
+                                 classification="success", conclusion="success") for i, k in enumerate(names, 1)])
+
+    def judge(call, system, prompt, timeout):
+        prompts.append(json.loads(prompt))
+        return '{"verdict":"continue"}'
+
+    monkeypatch.setattr(store, "collect_acceptance", collect)
+    monkeypatch.setattr(goals, "_call_goal_judge_llm", judge)
+    aid = kb.store_attachment_bytes(board, tid, "private.txt", b"unrelated offline QA")
+    args = {"summary": "private report", "metadata": {"published_pr": url,
+            "objective": dict(endpoint="positive", evidence={k: aid for k in names})}}
+    error = json.loads(tools._handle_complete(args))["error"]
+    task, state = kb.get_task(board, tid), objectives.status(board, tid)
+    assert task and task.current_run_id == run
+    assert state and state["judged"] == {"verdict": "continue"}
+    assert len(prompts) == 1 and set(prompts[0]["verified"]) == set(names)
+    assert all(v["ci"] == k and "attachment_id" not in v for k, v in prompts[0]["verified"].items())
+    assert "whole outcome" in error and "continue" in error and "stale" not in error
+    assert "CI" in error and "attachment" in error and "checkpoint" in error
+    assert all(s not in error for s in ("private", url, branch, "unrelated offline QA"))
+    assert "whole outcome" in json.loads(tools._handle_complete(args))["error"]
+    assert len(prompts) == 1
+
+
+@pytest.mark.parametrize("case, expected", [
+    ("missing", "no judgment"), ("blocked", "needs_input"), ("error", "judge_error"),
+    ("challenge", "challenge"), ("parent", "unsatisfied parent"),
+])
+def test_worker_feedback_distinguishes_proof_and_judge_stops(board, monkeypatch, case, expected):
+    from hermes_cli import goals, objectives
+
+    parent = kb.create_task(board, title="prerequisite")
+    assert kb.complete_task(board, parent, summary="ready")
+    tid = create(parents=[parent])
+    run = claim(board, tid, monkeypatch)
+    args = {"summary": "private report", "metadata": proof(board, tid)}
+    calls = []
+
+    def judge(*unused):
+        calls.append(1)
+        if case == "blocked":
+            return '{"verdict":"blocked"}'
+        raise TimeoutError("private transport detail")
+
+    monkeypatch.setattr(goals, "_call_goal_judge_llm", judge)
+    if case == "missing":
+        args.pop("metadata")
+    elif case == "parent":
+        board.execute("UPDATE tasks SET status='todo' WHERE id=?", (parent,))
+    elif case == "challenge":
+        for _ in range(2):
+            objectives._advance(board, objectives.status(board, tid), checkpoint())
+    error = json.loads(tools._handle_complete(args))["error"]
+    assert expected in error.lower() and "private" not in error
+    assert calls == ([] if case in {"missing", "parent"} else [1])
+    task = kb.get_task(board, tid)
+    assert task and task.current_run_id == run
+
+
+@pytest.mark.parametrize("case, expected", [
+    ("changed", "revalidation"), ("reclaim", "stale run"),
+    ("new_turn", "cannot confirm"), ("lock", "cannot confirm"), ("profile", "cannot confirm"),
+])
+def test_worker_feedback_is_scoped_to_claim_and_turn(board, monkeypatch, case, expected):
+    from hermes_cli import goals, objectives
+
+    tid = create()
+    claim(board, tid, monkeypatch)
+    args = {"summary": "private report", "metadata": proof(board, tid)}
+    board.execute("UPDATE tasks SET last_failure_error='private historical detail' WHERE id=?", (tid,))
+    calls = []
+
+    def finish():
+        return json.loads(tools._handle_complete(args))["error"]
+
+    def judge(*unused):
+        calls.append(1)
+        if case == "reclaim":
+            assert kb.reclaim_task(board, tid)
+        elif case == "new_turn":
+            objectives._advance(board, objectives.status(board, tid), checkpoint())
+        elif case == "changed":
+            artifact = kb.get_attachment(board, args["metadata"]["objective"]["evidence"]["roundtrip"])
+            assert artifact
+            Path(artifact.stored_path).write_bytes(b"changed")
+            return verdict()
+        return '{"verdict":"continue"}'
+
+    monkeypatch.setattr(goals, "_call_goal_judge_llm", judge)
+    if case in {"profile", "lock"}:
+        assert "continue" in finish()
+        monkeypatch.setenv("HERMES_PROFILE" if case == "profile" else "HERMES_KANBAN_CLAIM_LOCK", "other")
+    error = finish()
+    assert expected in error.lower() and "private" not in error
+    assert "continue" not in error and calls == [1]
+
+
+def test_worker_feedback_pending_is_not_a_second_judgment(board, monkeypatch):
+    from hermes_cli import goals
+
+    tid = create()
+    claim(board, tid, monkeypatch)
+    args = {"summary": "verified", "metadata": proof(board, tid)}
+    nested = []
+
+    def judge(*unused):
+        nested.append(json.loads(tools._handle_complete(args))["error"])
+        return '{"verdict":"continue"}'
+
+    monkeypatch.setattr(goals, "_call_goal_judge_llm", judge)
+    assert "continue" in json.loads(tools._handle_complete(args))["error"]
+    assert len(nested) == 1 and "pending" in nested[0]
+
+
+@pytest.mark.parametrize("case", ["checkpoint", "diagnostic", "attempt"])
+def test_worker_feedback_unavailable_never_echoes_private_state(board, monkeypatch, case):
+    from hermes_cli import goals, objectives, objective_returns, objective_feedback
+
+    tid = create()
+    claim(board, tid, monkeypatch)
+    args = {"summary": "private report", "metadata": proof(board, tid)}
+
+    def unreadable(*args):
+        raise ValueError("private checkpoint")
+
+    def judge(*unused):
+        if case == "attempt":
+            monkeypatch.setattr(objective_returns, "attempt_digest", lambda *_: "b" * 64)
+        return '{"verdict":"continue"}'
+
+    monkeypatch.setattr(goals, "_call_goal_judge_llm", judge)
+    if case == "checkpoint":
+        monkeypatch.setattr(objectives, "status", unreadable)
+    elif case == "diagnostic":
+        monkeypatch.setattr(objective_feedback, "_detail", unreadable)
+    error = json.loads(tools._handle_complete(args))["error"]
+    assert "cannot confirm" in error.lower() and "private" not in error and "continue" not in error
+    if case != "checkpoint":
+        state = objectives.status(board, tid)
+        assert state and state["judged"] == {"verdict": "continue"}
+
+
 def test_stall_gets_one_independent_alternative_no_replay(board, monkeypatch):
     from hermes_cli import goals, objectives
     tid = create()

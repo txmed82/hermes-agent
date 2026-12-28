@@ -226,13 +226,19 @@ def stopped(conn, tid, wait):
 def live(conn, tid, run):
     """Both CLI and managed worker bind these exact coordinates before inference."""
     from agent.delegation_context import owned_kanban_task
-    from hermes_cli.profiles import current_profile_name
 
     if type(run) is not int or owned_kanban_task() != tid:
         return None
     state = status(conn, tid)
     if not state or state["wait"] or state["run_id"] != run or state["remaining_seconds"] <= 0:
         return None
+    return _match_claim(conn, tid, run, state)
+
+
+def _match_claim(conn, tid, run, state):
+    """Match ownership independently of eligibility: a waiting claim can still be identified."""
+    from hermes_cli.profiles import current_profile_name
+
     lock = os.environ.get("HERMES_KANBAN_CLAIM_LOCK")
     path = os.environ.get("HERMES_KANBAN_DB")
     if (not lock or not path or str(run) != os.environ.get("HERMES_KANBAN_RUN_ID")
@@ -566,6 +572,9 @@ def notice(conn, tid):
     if state["contract"].get("lane") == "build" and state["attempt_sha256"]:
         instructions.append("Use the exact same-repository branch objective/" + state["attempt_sha256"] +
                             ". Require the approved merge gate; submit metadata.published_pr on the merged change.")
+    if any("ci" in item for item in state["contract"]["criteria"].values()):
+        instructions.append("Omit CI criteria from evidence ({} for CI only). Attachment IDs and reports cannot "
+                            "extend a named check to cover offline QA. Do not repeat a refused submission.")
     if state["contract"].get("lane") == "decision":
         instructions.append('No runs, retries or attachments. Read kanban_show objective.evaluation, not raw comments. '
                             'Submit the independently signed endpoint with evidence {} or stop with '
