@@ -118,6 +118,57 @@ def test_an_idle_bot_chat_is_not_held_on_the_owner_until_work_arrives(monkeypatc
         db.close()
 
 
+def test_only_the_open_claims_own_completion_ends_the_turn_on_the_client(monkeypatch, tmp_path):
+    """While a delivery runs, the owner may publish a completion that is not that turn's: a queued
+    admission cancelled or refused (no claim generation), or another claim. Neither may mark the chat
+    idle under the running turn, or the phone drops Stop while it still runs."""
+    _fast(monkeypatch)
+    db, sid, key, _turns, emitted = _serve_session(monkeypatch, tmp_path)
+    try:
+        epoch = db.runtime.begin_epoch(instance_id="gateway")
+        authority, _live, _seen, clients = _owner(monkeypatch, db, key, epoch)
+        row, _agent = _long_tool_loop(db, authority, key, epoch, principal="bot")
+        assert _resume(key) == sid
+        wait_until(lambda: _events(emitted, sid, "message.start"), timeout=5)
+
+        for stray in (None, row["generation"] + 1):
+            clients[-1].write({"params": {"type": "message.complete", "session_id": key,
+                                          "execution_generation": stray, "payload": {"text": ""}}})
+        time.sleep(0.3)
+        assert _events(emitted, sid, "message.complete") == []
+        clients[-1].write({"params": {"type": "message.complete", "session_id": key,
+                                      "execution_generation": row["generation"], "payload": {"text": "done"}}})
+        wait_until(lambda: _events(emitted, sid, "message.complete") == [{"text": "done"}], timeout=5)
+    finally:
+        _finish(sid)
+        server._sessions.pop(sid, None)
+        db.close()
+
+
+def test_a_turn_the_ledger_ended_without_a_completion_frame_is_settled_and_detached(monkeypatch, tmp_path):
+    """The owner settled the turn but its completion frame never reached the watch: once the ledger is
+    idle the client gets an empty completion (it re-reads the transcript) and the watch detaches."""
+    _fast(monkeypatch)
+    db, sid, key, _turns, emitted = _serve_session(monkeypatch, tmp_path)
+    try:
+        db.sessions.set_title(key, "Bot Chat")
+        epoch = db.runtime.begin_epoch(instance_id="gateway")
+        authority, _live, _seen, clients = _owner(monkeypatch, db, key, epoch)
+        _track_close(monkeypatch)
+        row, _agent = _long_tool_loop(db, authority, key, epoch, principal="bot")
+        assert _resume(key) == sid
+        wait_until(lambda: _events(emitted, sid, "message.start"), timeout=5)
+
+        db.admissions.settle(epoch=epoch, admission_id=row["admission_id"], generation=row["generation"],
+                             outcome="interrupted")
+        wait_until(lambda: _events(emitted, sid, "message.complete") == [{"text": ""}], timeout=5)
+        wait_until(lambda: clients[-1].closed, timeout=5)
+    finally:
+        _finish(sid)
+        server._sessions.pop(sid, None)
+        db.close()
+
+
 def test_a_chat_the_gateway_runs_nothing_for_gets_no_watch(monkeypatch, tmp_path):
     """An ordinary chat with an idle ledger is not watched at all: no thread keeps reading it."""
     _fast(monkeypatch)

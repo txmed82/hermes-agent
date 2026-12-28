@@ -41,6 +41,8 @@ WATCH_RETRY_S = 5.0
 WATCH_RETRY_MAX_S = 60.0
 #: Owner claims remembered per session for ``first_relay``.
 _RELAYED_MEMO = 64
+#: Ledger reads at the watch's start before an unreadable store counts as "nothing to watch".
+_START_READS = 3
 
 _lock = threading.Lock()
 
@@ -92,6 +94,15 @@ class _Watch:
         read = _ledger(self.session, self.key)
         return read is not None and read[1] in LEDGER_BUSY
 
+    def _first_read(self):
+        """The watch's first ledger read; a store unreadable for a moment is read again a few times."""
+        for attempt in range(_START_READS):
+            if (read := _ledger(self.session, self.key)) is not None or not self.live():
+                return read
+            if attempt + 1 < _START_READS:
+                self._sleep(WATCH_RETRY_S)
+        return None
+
     def _sleep(self, seconds: float) -> None:
         deadline = time.monotonic() + seconds
         while self.live() and (left := deadline - time.monotonic()) > 0:
@@ -99,13 +110,16 @@ class _Watch:
 
     def run(self) -> None:
         try:
-            read = _ledger(self.session, self.key)
+            read = self._first_read()
             # Only a chat the gateway runs turns for: its Bot Chat, or one with work on the ledger now.
             if read is None or not (read[0] or read[1] in LEDGER_BUSY):
                 return
+            bot_chat = read[0]
             retry = WATCH_RETRY_S
             while self.live():
                 if self.open_generation is None and not self._busy():
+                    if not bot_chat:
+                        return  # another chat's gateway work is over: the next resume watches it again
                     self._sleep(WATCH_POLL_S)
                     continue
                 try:
@@ -125,7 +139,13 @@ class _Watch:
     def _relay(self, event_type: str, generation, payload: dict) -> None:
         if event_type == "message.start":
             self.open_generation = generation
-        elif generation == self.open_generation:
+        else:
+            # Only a claim's own completion ends the turn on the client. A completion with no claim
+            # generation (a queued admission cancelled or refused) or for another claim, while one is
+            # open, must not mark the chat idle under the turn that is still running.
+            if type(generation) is not int or (self.open_generation is not None
+                                               and generation != self.open_generation):
+                return
             self.open_generation = None
         if first_relay(self.session, generation, event_type):
             self.emit(event_type, self.sid, payload)
@@ -150,7 +170,11 @@ class _Watch:
                     async with asyncio.timeout(WATCH_POLL_S):
                         frame = await client.events.get()
                 except TimeoutError:
-                    if self.open_generation is None and not await asyncio.to_thread(self._busy):
+                    if not await asyncio.to_thread(self._busy):
+                        if self.open_generation is not None:
+                            # The ledger says the turn is over but its completion frame never came: settle
+                            # the client's bubble (the client re-reads the transcript the owner wrote).
+                            self._relay("message.complete", self.open_generation, {"text": ""})
                         return  # the owner's work for this chat is over: detach until the ledger has more
                     continue
                 if isinstance(frame, BaseException):
