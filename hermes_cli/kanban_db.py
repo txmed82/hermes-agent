@@ -1148,7 +1148,6 @@ def create_task(
     from hermes_cli.kanban_db_graph import initial_task_state, inherit_creator_origin
     from hermes_cli.kanban_pr_acceptance import validate_contract
 
-    from hermes_cli import objectives
     completion_contract = validate_contract(completion_contract)
     if objective is not None:
         if idempotency_key:
@@ -2655,8 +2654,6 @@ def complete_task(
     # Cheap pre-check; re-checked inside the txn to close the parent-reopen race.
     if not _parents_satisfied(conn, task_id):
         return False
-    from hermes_cli.kanban_pr_acceptance_store import prepare_acceptance, record_acceptance
-    from hermes_cli import objectives
     task = get_task(conn, task_id)
     objective = task and task.objective_version is not None
     state = objectives.live(conn, task_id, expected_run_id) if objective else None
@@ -2673,7 +2670,7 @@ def complete_task(
             conn, task_id, metadata, summary=summary, result=result,
         )
     handoff_summary = summary if summary is not None else result
-    acceptance = prepare_acceptance(conn, task_id, expected_run_id, metadata)
+    acceptance = _pr_store.prepare_acceptance(conn, task_id, expected_run_id, metadata)
     if acceptance is False:
         return False
     reserved = objectives.prepare(conn, state, metadata, handoff_summary, acceptance) if state else None
@@ -2683,7 +2680,7 @@ def complete_task(
         # The PR can move while the judge is reading. Never perform I/O under the board lock.
         if not objectives.live(conn, task_id, expected_run_id):
             return False
-        refreshed = prepare_acceptance(conn, task_id, expected_run_id, metadata)
+        refreshed = _pr_store.prepare_acceptance(conn, task_id, expected_run_id, metadata)
         if not refreshed or not refreshed[1]["ok"] or refreshed[1]["head_sha"] != acceptance[1]["head_sha"]:
             return False
         acceptance = refreshed
@@ -2692,7 +2689,7 @@ def complete_task(
         # reopened while this task waited.
         if not _parents_satisfied(conn, task_id):
             return False
-        if acceptance is not None and not record_acceptance(conn, task_id, acceptance):
+        if acceptance is not None and not _pr_store.record_acceptance(conn, task_id, acceptance):
             return False
         if objective and not objectives.accept(conn, task_id, expected_run_id, reserved, metadata,
                                                 acceptance, handoff_summary):
@@ -4363,3 +4360,6 @@ from hermes_cli.kanban_db_dispatch import (
     _worker_survived_termination,
     _worker_terminal_timeout_env,
 )
+# Dispatch loads the reader via the respawn guard. Pin its peers before
+# a checkout update; module references also allow store-first startup.
+from hermes_cli import kanban_pr_acceptance_store as _pr_store, objectives

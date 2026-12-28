@@ -102,6 +102,15 @@ login. A login that cannot see the repository is rejected with
 `classification=auth`, naming the profile and repository, instead of a
 retryable infra failure.
 
+A running worker keeps its PR reader, receipt store and objective verifier together
+across checkout updates. It still reads GitHub before and after objective judgment.
+If a worker started before this safeguard reports `incompatible PR acceptance`,
+stop and inspect the original run, publication and judgment state. Once the update
+has settled, only the still-authorized owner can resubmit the same evidence through
+normal completion in a fresh process with the original live claim and deadline.
+If the attempt expired, ownership changed or a write is uncertain, preserve the
+hold for reconciliation. Do not replay the merge, force completion or drop checks.
+
 Rejection retains the active card and workspace. Durable `pr_acceptance` events
 store PR URL, SHA, required contexts, check IDs/URLs, classifications and recovery
 instructions; `last_failure_error` surfaces the next step. Fix failures, rerun
