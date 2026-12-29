@@ -302,6 +302,8 @@ def prompt_callback_accessors():
             (vault_unlock.get_unlock_prompt_callback, vault_unlock.set_unlock_prompt_callback),
             (vault_unlock.get_save_login_prompt_callback, vault_unlock.set_save_login_prompt_callback),
             (vault_unlock.get_code_prompt_callback, vault_unlock.set_code_prompt_callback),
+            # Whether a viewer can answer a one-shot (-q) turn's vault prompt (can_prompt_here).
+            (vault_unlock.get_viewer_reach, vault_unlock.set_viewer_reach),
             # The unlock owner: a manager unlocked on a worker must still be released with its session.
             (vault_unlock.get_current_session_id, vault_unlock.set_current_session_id),
             # A background fork's dispatch-side tool whitelist: without it a parallel batch escapes it.

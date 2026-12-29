@@ -22,12 +22,16 @@ logger = logging.getLogger(__name__)
 
 REQUEST_TIMEOUT_S = 120  # main: ``_ask("sudo", ..., timeout=120)``
 _POLL_S = 0.25
+# An every-viewer request whose viewers all declined once the one that could answer detached (the Desktop
+# closed) ends after this long, not at its deadline; a reload that re-attaches within it keeps the card.
+DECLINED_GRACE_S = 5.0
 
 
 class _Pending:
-    __slots__ = ("event", "events", "locked", "method", "params", "qids", "replay", "result", "session_id", "value")
+    __slots__ = ("declined", "event", "events", "locked", "method", "params", "qids", "replay", "result", "session_id",
+                 "value")
 
-    def __init__(self, session_id, qids=None, events=None, method=None, params=None, replay=True):
+    def __init__(self, session_id, qids=None, events=None, method=None, params=None, replay=True, every_viewer=False):
         self.event = threading.Event()
         self.session_id = session_id
         self.method = method
@@ -43,6 +47,14 @@ class _Pending:
         # A batch clarify: its question ids and the answers ``clarify.lock`` has locked so far.
         self.qids = tuple(qids) if qids else None
         self.locked = {}
+        # ``every_viewer``: the viewer connections that answered with an error (no card for it there, such
+        # as the ``chat -q`` client that submitted the turn). None: the first answer of any kind settles.
+        self.declined = [] if every_viewer else None
+
+
+def _every_viewer_declined(pending) -> bool:
+    """Every connection still attached to the request's stream has declined it (the caller holds ``_lock``)."""
+    return all(any(transport is seen for seen in pending.declined) for transport in pending.events.fanout.transports())
 
 
 _lock = threading.Lock()
@@ -78,19 +90,29 @@ def is_response_frame(frame) -> bool:
             and frame["id"].startswith("srq-") and ("result" in frame or "error" in frame))
 
 
-def resolve(frame, *, session_ok=lambda session_id, events: True, answered=None) -> bool:
-    """Settle the open request *frame* answers; False when nothing (here) waits for that id.
+def resolve(frame, *, session_ok=lambda session_id, events: True, answered=None, responder=None) -> bool:
+    """Settle the open request *frame* answers (or count a viewer's decline of it); False when nothing
+    (here) waits for that id.
     ``session_ok(session_id, events)`` lets the caller refuse an answer from a connection not entitled
     to that session: the caller's own authority must own ``events``, the stream the request was sent on
     (session ids are only unique per profile, and ``_open`` is process-wide). ``answered(session_id)``
     runs, before the waiter wakes, when the frame is a result (not an error, so no decline; a skip or
     cancel result counts) to a request a reconnecting viewer is handed again (not an automatic window
     request: reads, a preview click, the tour, a theme apply). A failure in it is logged and changes
-    nothing about the settlement."""
+    nothing about the settlement. ``responder()`` names the transport the frame came on: an error from
+    it to an ``every_viewer`` request is that viewer's decline alone, and the request settles with no
+    answer only once every attached viewer declined (a viewer that answers settles it at once)."""
     with _lock:
         pending = _open.get(frame["id"])
         if pending is None or not session_ok(pending.session_id, pending.events):
             return False
+        if "error" in frame and pending.declined is not None:
+            transport = responder() if responder is not None else None
+            if transport is not None:
+                if not any(transport is seen for seen in pending.declined):
+                    pending.declined.append(transport)
+                if not _every_viewer_declined(pending):
+                    return True  # counted; the card stays open for the viewers that can show it
         _open.pop(frame["id"], None)
         locked = dict(pending.locked) if pending.qids is not None else None
     result = frame.get("result") if "error" not in frame else None
@@ -119,12 +141,16 @@ def ask_viewer(events, session_id, method, params, *, cancelled=lambda: False, t
 
 
 def ask_viewer_result(events, session_id, method, params, *, cancelled=lambda: False, timeout=REQUEST_TIMEOUT_S,
-                      qids=None):
+                      qids=None, every_viewer=False):
     """The same round trip for a structured answer (``clarify``: ``ClarifyResult``): the viewer's
     ``result`` dict, or None on interrupt, timeout, an error response or no attached viewer.
     ``qids`` makes it a batch, which always ends with ``{answers: <locked so far>, outcome}`` once
-    asked: ``lock_answer`` (the ``clarify.lock`` verb) answers it per question."""
-    pending = _ask(events, session_id, method, params, cancelled=cancelled, timeout=timeout, qids=qids)
+    asked: ``lock_answer`` (the ``clarify.lock`` verb) answers it per question. ``every_viewer``: one
+    viewer's error response does not end the wait while another attached viewer may still answer
+    (:func:`resolve`).
+    """
+    pending = _ask(events, session_id, method, params, cancelled=cancelled, timeout=timeout, qids=qids,
+                   every_viewer=every_viewer)
     return pending.result if pending is not None else None
 
 
@@ -180,11 +206,11 @@ def lock_answer(request_id, question_id, answer, *, session_ok=lambda session_id
     return remaining
 
 
-def _ask(events, session_id, method, params, *, cancelled, timeout, qids=None, replay=True):
+def _ask(events, session_id, method, params, *, cancelled, timeout, qids=None, replay=True, every_viewer=False):
     if not events.fanout.transports():
         return None
     request_id = f"srq-{uuid.uuid4().hex[:12]}"
-    pending = _Pending(session_id, qids, events, method, {"session_id": session_id, **params}, replay)
+    pending = _Pending(session_id, qids, events, method, {"session_id": session_id, **params}, replay, every_viewer)
     with _lock:
         _open[request_id] = pending
     events.fanout.write({"jsonrpc": "2.0", "id": request_id, "method": method, "params": pending.params})
@@ -192,6 +218,7 @@ def _ask(events, session_id, method, params, *, cancelled, timeout, qids=None, r
     hooked = session_prompt_hooks.request_opened(events, session_id, request_id, method, pending.params, replay)
     waited = 0.0
     reason = "timeout"
+    declined_for = 0.0
     while not pending.event.wait(_POLL_S):
         waited += _POLL_S
         if cancelled():
@@ -199,6 +226,12 @@ def _ask(events, session_id, method, params, *, cancelled, timeout, qids=None, r
             break
         if timeout is not None and waited >= timeout:
             break
+        if pending.declined:
+            with _lock:
+                everyone = _every_viewer_declined(pending)
+            declined_for = declined_for + _POLL_S if everyone else 0.0
+            if declined_for >= DECLINED_GRACE_S:
+                break  # nobody left who could answer it: unanswered now, not at the deadline
     with _lock:
         still_open = _open.pop(request_id, None) is pending
         if still_open and pending.qids is not None:

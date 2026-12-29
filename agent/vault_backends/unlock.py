@@ -252,11 +252,41 @@ def is_unlocked(backend: str) -> bool:
     return _tokens.live(_key(backend), False) is not None
 
 
+def set_viewer_reach(probe: Optional[Callable[[], bool]]) -> None:
+    """Register the session owner's probe for this thread: True while some viewer is attached to the
+    session the prompt goes to. Only the owner that routes vault prompts to a session's viewers installs
+    one (``gateway/session_vault_prompt.py``)."""
+    _callback_tls.reach = probe
+
+
+def get_viewer_reach() -> Optional[Callable[[], bool]]:
+    return getattr(_callback_tls, "reach", None)
+
+
 def can_prompt_here(prompt: Optional[Callable] = None) -> bool:
     """False in contexts where no human can answer (cron, webhook, api_server, -q). ``prompt`` is the
     callback the caller is about to use (default: the unlock prompt): a chat surface installs only the
-    one-time-code prompt, and keying off the unlock prompt would report that nobody can answer."""
-    from approval.context import _no_user_can_answer
-    if _no_user_can_answer():
+    one-time-code prompt, and keying off the unlock prompt would report that nobody can answer.
+
+    A one-shot submission (``chat -q``: a restart resume, a cron relay, a teammate's message) says only
+    that the client that sent it will not answer. When the session owner sends the prompt to every viewer
+    attached to the session (a viewer reach probe is installed), a Desktop watching that chat can still
+    answer it, so the probe decides. Cron, unattended platforms and an unattended one-shot (``hermes -z``,
+    which auto-approves because nobody answers) never ask."""
+    from approval.context import (_is_cron_approval_context, _is_unattended_platform_approval_context,
+                                  _no_user_can_answer)
+    if (prompt if prompt is not None else get_unlock_prompt_callback()) is None:
         return False
-    return (prompt if prompt is not None else get_unlock_prompt_callback()) is not None
+    if not _no_user_can_answer():
+        return True
+    reach = get_viewer_reach()
+    if reach is None or _is_cron_approval_context() or _is_unattended_platform_approval_context():
+        return False
+    try:
+        from gateway.session_finite import unattended_turn
+    except ImportError:  # install without the gateway package: no admitted turn, so no -z flag either
+        pass
+    else:
+        if unattended_turn():
+            return False
+    return bool(reach())
