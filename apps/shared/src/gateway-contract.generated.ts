@@ -5086,6 +5086,14 @@ export interface SessionAutomationResult {
   value?: unknown | null
   error?: Record<string, string> | null
 }
+export interface SessionReleaseStopHoldParams {
+  session_id: string
+}
+/** ``gateway/session_stop_hold.py``: whether a Stop was holding this live session's automation. */
+export interface SessionReleaseStopHoldResult {
+  session_id: string
+  released: boolean
+}
 export interface SessionDetachParams {
   session_id: string
   subscription_id: string
@@ -7348,6 +7356,8 @@ export interface CanonicalRpcMethods {
   /** Local operator only: the owner deletes the ended sessions `hermes sessions prune` selected, skipping busy sessions and retained reset owners. */
   'session.prune': { params: SessionPruneParams; result: SessionPruneResult }
   'session.redirect': { params: CanonicalCorrectionParams; result: CanonicalCorrectionResult }
+  /** A person's turn started on a legacy backend (hermes serve) for this session: end the hold a user Stop put on its automation, so the next teammate delivery, cron relay or background completion runs as a turn instead of a note. A session that is not live here answers released=false and is not restored. */
+  'session.release_stop_hold': { params: SessionReleaseStopHoldParams; result: SessionReleaseStopHoldResult }
   'session.resume': { params: CanonicalResumeParams; result: CanonicalSnapshot }
   /** The session.usage dict on demand: what main's classic CLI read off its agent. */
   'session.stats': { params: SessionStatsParams; result: SessionStats }
@@ -7413,6 +7423,7 @@ export const CANONICAL_RPC_METHODS = [
   'session.mutate',
   'session.prune',
   'session.redirect',
+  'session.release_stop_hold',
   'session.resume',
   'session.stats',
   'session.steer',

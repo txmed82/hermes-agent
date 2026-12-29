@@ -960,6 +960,15 @@ def _(rid, params: dict) -> dict:
         internal_hosted_submit)
     if err is not None:
         return err
+    if not internal_hosted_submit and turn_author is None:
+        # A person's turn runs here: a Stop this backend forwarded parked the chat's automation on the
+        # gateway owner until the person's next message, which the owner never sees when it runs here.
+        try:
+            from tui_gateway import owner_forward
+            owner_forward.release_stop_hold(session)
+        except Exception:  # health: allow BLE001 -- the release is best effort and never blocks the turn
+            logger.warning("stop-hold release for %s could not start", session.get("session_key") or sid,
+                           exc_info=True)
     if turn_isolation:
         if turn_author:
             logger.debug("isolated compute turns carry no author yet; the turn from %s runs unattributed",

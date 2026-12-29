@@ -40920,6 +40920,40 @@
         "title": "SessionReclaimedPayload",
         "type": "object"
       },
+      "SessionReleaseStopHoldParams": {
+        "additionalProperties": false,
+        "properties": {
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id"
+        ],
+        "title": "SessionReleaseStopHoldParams",
+        "type": "object"
+      },
+      "SessionReleaseStopHoldResult": {
+        "additionalProperties": false,
+        "description": "``gateway/session_stop_hold.py``: whether a Stop was holding this live session's automation.",
+        "properties": {
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          },
+          "released": {
+            "title": "Released",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "session_id",
+          "released"
+        ],
+        "title": "SessionReleaseStopHoldResult",
+        "type": "object"
+      },
       "SessionResumeParams": {
         "additionalProperties": false,
         "description": "``session_id`` is the STORED id (or an exact title); the reply's ``session_id`` is the runtime id.",
@@ -52022,6 +52056,24 @@
         "name": "result",
         "schema": {
           "$ref": "#/components/schemas/CanonicalCorrectionResult"
+        }
+      }
+    },
+    {
+      "name": "session.release_stop_hold",
+      "summary": "A person's turn started on a legacy backend (hermes serve) for this session: end the hold a user Stop put on its automation, so the next teammate delivery, cron relay or background completion runs as a turn instead of a note. A session that is not live here answers released=false and is not restored.",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/SessionReleaseStopHoldParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/SessionReleaseStopHoldResult"
         }
       }
     },

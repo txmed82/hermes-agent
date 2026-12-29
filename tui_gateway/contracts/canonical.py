@@ -377,6 +377,25 @@ canonical_method("session.automation", params=SessionAutomationParams, result=Se
                      "goal judge, quality gates), run by the owner on the session's row.")
 
 
+class SessionReleaseStopHoldParams(Params):
+    session_id: str
+
+
+class SessionReleaseStopHoldResult(Result):
+    """``gateway/session_stop_hold.py``: whether a Stop was holding this live session's automation."""
+
+    session_id: str
+    released: bool
+
+
+canonical_method("session.release_stop_hold", params=SessionReleaseStopHoldParams,
+                 result=SessionReleaseStopHoldResult,
+                 doc="A person's turn started on a legacy backend (hermes serve) for this session: end "
+                     "the hold a user Stop put on its automation, so the next teammate delivery, cron "
+                     "relay or background completion runs as a turn instead of a note. A session that "
+                     "is not live here answers released=false and is not restored.")
+
+
 class SessionDetachParams(Params):
     session_id: str
     subscription_id: str
