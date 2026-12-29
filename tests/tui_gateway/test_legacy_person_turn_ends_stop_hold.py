@@ -302,3 +302,47 @@ async def test_release_needs_control_of_the_session(monkeypatch, tmp_path, live_
         assert live.stop_hold is True
     finally:
         db.close()
+
+
+def test_a_stop_whose_answer_was_lost_is_still_recorded(monkeypatch, tmp_path):
+    """The owner may hold the chat once the interrupt was sent, even when its answer never arrives:
+    the Stop is recorded anyway (serve falls back to its local interrupt), so the person's next turn
+    still ends the hold."""
+    from tui_gateway import owner_forward
+
+    @contextlib.asynccontextmanager
+    async def connect(_home, _endpoint, **_kwargs):
+        class _LosesTheAnswer:
+            async def rpc(self, method, **params):
+                if method == "session.resume":
+                    return {"session_id": "owner-chat", "running": True, "execution_generation": 4}
+                raise OSError("owner socket reset after the interrupt was sent")
+        yield _LosesTheAnswer()
+    monkeypatch.setattr(owner_forward, "discover_owner", lambda _home: "ready-owner")
+    monkeypatch.setattr(owner_forward, "connect_owner", connect)
+    monkeypatch.setattr(owner_forward, "_stop_holds", OrderedDict())
+    monkeypatch.setattr(server, "_canonical_ledger_pending", lambda _session: ("started", False))
+    session = {"session_key": "chat", "profile_home": str(tmp_path)}
+    assert owner_forward.forward_interrupt(session) is False
+    assert dict(owner_forward._stop_holds) == {(str(tmp_path.resolve()), "chat"): "owner-chat"}
+
+
+def test_a_release_that_could_not_start_is_kept(monkeypatch, tmp_path):
+    forward = _failing_owner(monkeypatch, AssertionError("unused"))
+    slot = (str(tmp_path.resolve()), "chat")
+    forward._remember_stop_hold(slot, "owner-chat")
+
+    def no_threads(*_a, **_k):
+        raise RuntimeError("can't start new thread")
+    monkeypatch.setattr("agent.memory_provider.spawn_context_thread", no_threads)
+    with pytest.raises(RuntimeError):
+        forward.release_stop_hold({"session_key": "chat", "profile_home": str(tmp_path)})
+    assert forward._stop_holds[slot] == "owner-chat"
+
+
+def test_a_kept_release_never_overwrites_a_newer_stop(monkeypatch, tmp_path):
+    forward = _failing_owner(monkeypatch, AssertionError("unused"))
+    slot = (str(tmp_path.resolve()), "chat")
+    forward._remember_stop_hold(slot, "newer-owner-chat")
+    forward._keep(slot, "older-owner-chat")
+    assert forward._stop_holds[slot] == "newer-owner-chat"

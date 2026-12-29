@@ -405,10 +405,12 @@ def forward_interrupt(session: dict, *, home: Path | None = None) -> bool:
             if type(generation) is not int:
                 return False
             target = str(attached.get("session_id") or key)
+            # Recorded before the interrupt is sent: once it is, the owner may hold the chat even if
+            # its answer is lost or times out here. A release for a chat that holds nothing is a no-op.
+            _remember_stop_hold((str(home), key), target)
             # The owner's UI Stop also cancels the queued admissions it holds (and parks automation
             # wakes); a queued-only workload is therefore stopped here too, not left scheduled.
             await client.rpc("session.interrupt", session_id=target, execution_generation=generation)
-            result["target"] = target
             return True
 
     result: dict = {}
@@ -429,12 +431,9 @@ def forward_interrupt(session: dict, *, home: Path | None = None) -> bool:
     if "error" in result:
         logger.warning("owner interrupt forward failed for %s: %s", key, result["error"])
         return False
-    if result.get("interrupted") is not True:
-        return False
     # The owner's Stop now holds the chat's automation until the person's next message; that message
-    # may run here, where the owner never sees it (``release_stop_hold``).
-    _remember_stop_hold((str(home), key), result.get("target") or key)
-    return True
+    # may run here, where the owner never sees it (``release_stop_hold``, recorded in ``stop``).
+    return result.get("interrupted") is True
 
 
 #: Chats whose owner holds automation after a Stop this backend forwarded: ``(home, session_key)`` ->
@@ -499,13 +498,20 @@ def release_stop_hold(session: dict, *, home: Path | None = None):
                     reply.get("released") if isinstance(reply, dict) else reply)
 
     from agent.memory_provider import spawn_context_thread
-    worker = spawn_context_thread(run, name=f"owner-release-hold-{key[:24]}")
-    worker.start()
+    try:
+        worker = spawn_context_thread(run, name=f"owner-release-hold-{key[:24]}")
+        worker.start()
+    except BaseException:
+        _keep(slot, target)  # nothing was sent: the next person turn tries again
+        raise
     return worker
 
 
-def _remember_stop_hold(slot: tuple[str, str], target: str) -> None:
+def _remember_stop_hold(slot: tuple[str, str], target: str, *, unless_newer: bool = False) -> None:
+    """Record *slot*'s owner target; ``unless_newer``: keep a record a newer Stop wrote meanwhile."""
     with _stop_holds_lock:
+        if unless_newer and slot in _stop_holds:
+            return
         _stop_holds[slot] = target
         _stop_holds.move_to_end(slot)
         while len(_stop_holds) > _STOP_HOLDS_MAX:
@@ -514,7 +520,4 @@ def _remember_stop_hold(slot: tuple[str, str], target: str) -> None:
 
 def _keep(slot: tuple[str, str], target: str) -> None:
     """A failed release stays recorded, unless a newer Stop already recorded the chat again."""
-    with _stop_holds_lock:
-        if slot in _stop_holds:
-            return
-    _remember_stop_hold(slot, target)
+    _remember_stop_hold(slot, target, unless_newer=True)

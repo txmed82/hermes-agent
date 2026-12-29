@@ -82,6 +82,8 @@ RESTART_WAIT_WS_METHODS = frozenset({
     "ping", "runtime.describe", "session.resume", "session.detach", "session.events.since",
     "session.info", "session.list", "prompt.submit", "prompt.receipt", "session.interrupt",
     "approval.pending", "approval.received", "approval.respond", "clarify.respond", "clarify.lock",
+    # A person's turn on a legacy backend ending this owner's Stop hold: an in-memory flag, no write.
+    "session.release_stop_hold",
 })
 
 

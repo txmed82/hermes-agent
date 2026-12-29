@@ -41,7 +41,11 @@ async def release_stop_hold(connection, ref, params):
         return {'session_id': ref.session_id, 'released': False}
     authority.authorize(actor, ref, CAPABILITY)
     live = authority.sessions.get(ref.session_id)
-    held = bool(live is not None and live.stop_hold)
-    if held:
+    if live is None:
+        return {'session_id': ref.session_id, 'released': False}
+    # The lock a Stop sets the hold under (``_cancel_queued_for_stop``): a release never interleaves
+    # with a Stop's list-and-cancel.
+    async with live.mutation_lock:
+        held = bool(live.stop_hold)
         live.stop_hold = False
     return {'session_id': ref.session_id, 'released': held}
