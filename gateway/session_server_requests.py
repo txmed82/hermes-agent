@@ -231,7 +231,10 @@ def _ask(events, session_id, method, params, *, cancelled, timeout, qids=None, r
                 everyone = _every_viewer_declined(pending)
             declined_for = declined_for + _POLL_S if everyone else 0.0
             if declined_for >= DECLINED_GRACE_S:
-                break  # nobody left who could answer it: unanswered now, not at the deadline
+                # Nobody left who could answer it: unanswered now, not at the deadline. ``resolved`` (as when
+                # the last decline settles it in ``resolve``) closes the card with no "timed out" copy.
+                reason = "resolved"
+                break
     with _lock:
         still_open = _open.pop(request_id, None) is pending
         if still_open and pending.qids is not None:

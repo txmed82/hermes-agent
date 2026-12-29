@@ -241,6 +241,11 @@ def test_the_desktop_closing_after_the_one_shot_declined_ends_the_wait_early(mon
     worker.join(10)
     assert time.monotonic() - started < 5
     assert out['result']['error_type'] == 'prompt_unavailable'
+    # It ended because nobody could answer, not at the deadline: renderers must not say "timed out".
+    wait_until(lambda: any(f.get('params', {}).get('type') == 'request.cancel' for f in one_shot.frames),
+               what='request.cancel')
+    cancel = next(f for f in one_shot.frames if f.get('params', {}).get('type') == 'request.cancel')
+    assert cancel['params']['payload']['reason'] == 'resolved'
 
 
 def test_a_reload_within_the_grace_keeps_the_card(monkeypatch):
