@@ -1082,7 +1082,9 @@ class AuthorityConnection:
             settler.append(connection)
             return connection is not None
         # A person's answer is their input on this connection, for the profile that asked.
-        if not resolve(frame, session_ok=entitled, answered=lambda session_id: seen(settler[-1], session_id)):
+        # The connection's own transport: an error from it declines an every-viewer request for it alone.
+        if not resolve(frame, session_ok=entitled, answered=lambda session_id: seen(settler[-1], session_id),
+                       responder=lambda: getattr(settler[-1], 'transport', None) if settler else None):
             import logging
             what = 'a server request this connection may not settle' if asked else 'unknown server request'
             logging.getLogger(__name__).debug('dropping response for %s id=%r', what, frame.get('id'))

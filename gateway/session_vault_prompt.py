@@ -38,7 +38,12 @@ def release_unlocks(session_id) -> None:
 def vault_prompt_scope(turn, agent):
     """Install the vault callbacks on this (agent) thread for a local viewer's turn; restore after.
     Tool workers inherit them through ``tools.context.propagate_context_to_thread``. A messaging
-    turn gets at most the one-time-code prompt (``gateway/session_vault_code_card.py``)."""
+    turn gets at most the one-time-code prompt (``gateway/session_vault_code_card.py``).
+
+    Who started the turn does not matter: a restart resume, a cron relay or a teammate's message arrives
+    as a one-shot ``chat -q`` submission, and a Desktop watching the chat still gets the card. The
+    viewer reach probe tells ``can_prompt_here`` a viewer is attached; the ``chat -q`` client's own
+    error answer is only its decline, so with no other viewer the prompt is unavailable at once."""
     from gateway.run_turn_progress import local_viewer_turn
     if not local_viewer_turn(turn):
         from gateway.session_vault_code_card import code_card_scope
@@ -48,14 +53,20 @@ def vault_prompt_scope(turn, agent):
     from agent.vault_backends import unlock
     authority, session_id, _generation = turn._approval_owner
 
+    def reach():
+        # A one-shot submitter (chat -q) is attached too and declines (an error response), which
+        # counts only as its own decline: another viewer of the chat (the Desktop) still gets the card.
+        live = authority.sessions.get(session_id)
+        return live is not None and bool(live.event_stream.fanout.transports())
+
     def ask(method, params, timeout):
-        # A request no viewer answered (none attached, an error response, a timeout) is not a decline:
-        # the tool must not tell the agent the user declined a card they were never shown.
+        # A request no viewer answered (none attached, every one declined with an error, a timeout) is not
+        # a decline: the tool must not tell the agent the user declined a card they were never shown.
         from gateway.session_server_requests import ask_viewer_result
         live = authority.sessions.get(session_id)
         result = None if live is None else ask_viewer_result(
             live.event_stream, session_id, method, params, timeout=timeout,
-            cancelled=lambda: bool(getattr(agent, "_interrupt_requested", False)))
+            cancelled=lambda: bool(getattr(agent, "_interrupt_requested", False)), every_viewer=True)
         if result is None:
             raise unlock.VaultPromptUnavailable
         return result.get("value") if isinstance(result.get("value"), str) else ""
@@ -76,11 +87,12 @@ def vault_prompt_scope(turn, agent):
         return ask("vault.code", {"site": site, "hint": hint}, CODE_TIMEOUT_S)
 
     previous = (unlock.get_unlock_prompt_callback(), unlock.get_save_login_prompt_callback(),
-                unlock.get_code_prompt_callback(), unlock.get_current_session_id())
+                unlock.get_code_prompt_callback(), unlock.get_current_session_id(), unlock.get_viewer_reach())
     unlock.set_unlock_prompt_callback(unlock_prompt)
     unlock.set_save_login_prompt_callback(save_login)
     unlock.set_code_prompt_callback(code_prompt)
     unlock.set_current_session_id(session_id)  # an unlock made on this turn is released when this session closes
+    unlock.set_viewer_reach(reach)
     try:
         yield
     finally:
@@ -88,3 +100,4 @@ def vault_prompt_scope(turn, agent):
         unlock.set_save_login_prompt_callback(previous[1])
         unlock.set_code_prompt_callback(previous[2])
         unlock.set_current_session_id(previous[3])
+        unlock.set_viewer_reach(previous[4])
