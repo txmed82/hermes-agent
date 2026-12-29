@@ -21,7 +21,9 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import threading
 import uuid
+from collections import OrderedDict
 from concurrent.futures import Future
 from concurrent.futures import TimeoutError as FutureTimeout
 from pathlib import Path
@@ -406,6 +408,7 @@ def forward_interrupt(session: dict, *, home: Path | None = None) -> bool:
             # The owner's UI Stop also cancels the queued admissions it holds (and parks automation
             # wakes); a queued-only workload is therefore stopped here too, not left scheduled.
             await client.rpc("session.interrupt", session_id=target, execution_generation=generation)
+            result["target"] = target
             return True
 
     result: dict = {}
@@ -426,4 +429,92 @@ def forward_interrupt(session: dict, *, home: Path | None = None) -> bool:
     if "error" in result:
         logger.warning("owner interrupt forward failed for %s: %s", key, result["error"])
         return False
-    return result.get("interrupted") is True
+    if result.get("interrupted") is not True:
+        return False
+    # The owner's Stop now holds the chat's automation until the person's next message; that message
+    # may run here, where the owner never sees it (``release_stop_hold``).
+    _remember_stop_hold((str(home), key), result.get("target") or key)
+    return True
+
+
+#: Chats whose owner holds automation after a Stop this backend forwarded: ``(home, session_key)`` ->
+#: the owner's session id. Process-wide, so a Stop pressed on one client (Pantheon) is released by the
+#: person's next message from any client of this backend (Desktop too).
+_stop_holds: OrderedDict[tuple[str, str], str] = OrderedDict()
+_stop_holds_lock = threading.Lock()
+#: Chats remembered at once; the oldest Stop is forgotten first (its hold then ends at the owner's
+#: retirement, as before this record existed).
+_STOP_HOLDS_MAX = 256
+#: How long one hold release may take on the owner before it is given up (and kept for the next turn).
+RELEASE_TIMEOUT_S = 10.0
+#: Owner refusals of a hold release that a retry would only repeat.
+_RELEASE_FINAL_REFUSALS = frozenset({"unknown_method", "not_found", "permission_denied", "profile_mismatch"})
+
+
+def release_stop_hold(session: dict, *, home: Path | None = None):
+    """A person's turn starts on this backend for a chat whose gateway owner a forwarded Stop parked:
+    tell the owner (``session.release_stop_hold``), so a later teammate delivery, cron relay or
+    background completion runs as a turn there again instead of being written as a note.
+
+    The owner ends that hold itself only when the person's message reaches it (a claim or a steer).
+    Once its ledger is idle the message runs here, so without this the hold stayed until the owner
+    retired the session. Returns the release thread (None when this backend forwarded no Stop for
+    the chat): the call never waits for the owner, so the turn starts as fast as before. A release
+    that fails while the owner may still hold is kept, and the next person turn tries again."""
+    from tui_gateway import server
+    key = str(session.get("session_key") or "")
+    if not key:
+        return None
+    home = Path(home or session.get("profile_home") or server._hermes_home).resolve()
+    slot = (str(home), key)
+    with _stop_holds_lock:
+        target = _stop_holds.pop(slot, None)
+    if target is None:
+        return None
+
+    async def release() -> dict:
+        endpoint = await asyncio.to_thread(discover_owner, home)
+        async with connect_owner(home, endpoint) as client:
+            return await client.rpc("session.release_stop_hold", session_id=target)
+
+    def run() -> None:
+        from hermes_cli.gateway_client import GatewayRPCError
+        try:
+            reply = asyncio.run(asyncio.wait_for(release(), timeout=RELEASE_TIMEOUT_S))
+        except OwnerNotRunning:
+            return  # no gateway serves the home: its hold went with it
+        except GatewayRPCError as exc:
+            # A refusal that will not change on a retry (an older owner without the verb, a chat it
+            # no longer knows, a socket that may not control it) drops the entry; anything else keeps it.
+            reason = exc.data.get("reason") or str(exc)
+            if not exc.unknown_method and reason not in _RELEASE_FINAL_REFUSALS:
+                _keep(slot, target)
+            logger.info("owner stop-hold release for %s refused: %s", key, reason or exc)
+            return
+        except Exception as exc:  # health: allow BLE001 -- the owner may still hold: kept for the next turn
+            _keep(slot, target)
+            logger.info("owner stop-hold release for %s failed: %s", key, exc)
+            return
+        logger.info("owner stop-hold release for %s: released=%s", key,
+                    reply.get("released") if isinstance(reply, dict) else reply)
+
+    from agent.memory_provider import spawn_context_thread
+    worker = spawn_context_thread(run, name=f"owner-release-hold-{key[:24]}")
+    worker.start()
+    return worker
+
+
+def _remember_stop_hold(slot: tuple[str, str], target: str) -> None:
+    with _stop_holds_lock:
+        _stop_holds[slot] = target
+        _stop_holds.move_to_end(slot)
+        while len(_stop_holds) > _STOP_HOLDS_MAX:
+            _stop_holds.popitem(last=False)
+
+
+def _keep(slot: tuple[str, str], target: str) -> None:
+    """A failed release stays recorded, unless a newer Stop already recorded the chat again."""
+    with _stop_holds_lock:
+        if slot in _stop_holds:
+            return
+    _remember_stop_hold(slot, target)

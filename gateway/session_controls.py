@@ -312,6 +312,8 @@ class AuthorityConnection:
         handlers.update(oneshot_handlers(self))
         from gateway.session_teammate_waits import handlers as teammate_wait_handlers
         handlers.update(teammate_wait_handlers(self))
+        from gateway.session_stop_hold import handlers as stop_hold_handlers
+        handlers.update(stop_hold_handlers(self))
         from gateway.session_images import attach_bytes
         from functools import partial
         handlers['image.attach_bytes'] = partial(attach_bytes, self)
