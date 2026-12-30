@@ -76,6 +76,7 @@ class FrameTrackingMixin:
                 parent_frame_id=frame.get("parentId") or old.parent_frame_id, is_oopif=old.is_oopif,
                 cdp_session_id=old.cdp_session_id, name=str(frame.get("name") or old.name),
             )
+            self._frame_navs[frame_id] = self._frame_navs.get(frame_id, 0) + 1
             if session_id and not frame.get("parentId"):
                 # A new top-level document on this session: a check made on the previous one no
                 # longer describes the page (``CDPSupervisor.insert_text``).
@@ -99,6 +100,10 @@ class FrameTrackingMixin:
         sid = params.get("sessionId")
         target_type = info.get("type")
         if not sid or target_type not in {"iframe", "worker"}:
+            return
+        if session_id is None and info.get("targetId") in self._frame_attach_pending:
+            # The vault's own attach to a card frame (``child_frames``): that session is its own, and
+            # recording it here would let its detach clear the frame's auto-attached routing session.
             return
         if target_type == "iframe":
             # Record the frame with its OOPIF session id for interaction routing;

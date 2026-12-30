@@ -24,6 +24,7 @@ from browser.supervisor_dialogs import (
     DEFAULT_DIALOG_POLICY, DEFAULT_DIALOG_TIMEOUT_S, RECENT_DIALOGS_MAX, _VALID_POLICIES, DialogRecord,
     DialogSupervisionMixin, PendingDialog,
 )
+from browser.supervisor_child_frames import ChildFrame, ChildFrameMixin, runtime_value
 from browser.supervisor_frames import FrameInfo, FrameTrackingMixin
 
 # ``websockets`` costs ~22 ms at import and is only needed once a supervisor connects.
@@ -98,7 +99,7 @@ class SupervisorSnapshot:
         return out
 
 
-class CDPSupervisor(DialogSupervisionMixin, FrameTrackingMixin):
+class CDPSupervisor(DialogSupervisionMixin, FrameTrackingMixin, ChildFrameMixin):
     """One supervisor per (task_id, cdp_url) pair. ``start()`` spawns a daemon thread
     running its own asyncio loop, connects, attaches to the first page target, enables
     domains and auto-attach. ``snapshot()`` / ``respond_to_dialog()`` / ``evaluate_runtime()``
@@ -134,6 +135,14 @@ class CDPSupervisor(DialogSupervisionMixin, FrameTrackingMixin):
         # ``evaluate_runtime`` reports the count its script was sent under; ``insert_text`` refuses
         # once it moved, so a keystroke checked on one document never lands in the next one.
         self._documents: dict[str, int] = {}
+        # Per frame id: how many documents it has committed, on whichever session reported it. A frame
+        # keystroke (``insert_text_frame``) refuses once its frame moved past the checked count.
+        self._frame_navs: dict[str, int] = {}
+        # Cross-origin child frames the vault registered (``child_frames``), by (page session, frame id),
+        # and the iframe targets it is attaching right now (their attach event is its own, not a frame
+        # for ``_frames``).
+        self._child_frames: dict[tuple[str, str], ChildFrame] = {}
+        self._frame_attach_pending: set[str] = set()
         # The tab the task's browser_exec daemon last drove (``set_driven_target``); ``focus_page`` prefers it.
         self._driven_target_id: Optional[str] = None
         # Dialog auto-dismiss watchdog handles (per dialog id) + id generator.
@@ -269,24 +278,12 @@ class CDPSupervisor(DialogSupervisionMixin, FrameTrackingMixin):
             except Exception as exc2:
                 return _err(exc2)
 
-        # Response: {"result": {"result": {"type", "value", ...}, "exceptionDetails"?}}
-        result_payload = response.get("result", {}) if isinstance(response, dict) else {}
-        exception_details = result_payload.get("exceptionDetails")
-        if exception_details:
-            exc_text = exception_details.get("text") or "JavaScript exception"
-            description = (exception_details.get("exception") or {}).get("description")
-            return _fail(f"{exc_text}: {description}" if description else exc_text)
-
-        result_obj = result_payload.get("result", {})
-        result_type = result_obj.get("type", "undefined")
-        if "value" in result_obj:
-            value = result_obj["value"]
-        elif result_type == "undefined":
-            value = None
-        else:
-            # Non-serializable (functions, DOM nodes…) — give the model the browser's description.
-            value = result_obj.get("description") or result_obj.get("unserializableValue")
-        return {"ok": True, "result": value, "result_type": result_type, "document": document}
+        # Response: {"result": {"result": {"type", "value", ...}, "exceptionDetails"?}}; a
+        # non-serializable value (functions, DOM nodes…) comes back as the browser's description.
+        out = runtime_value(response)
+        if out.get("ok"):
+            out["document"] = document
+        return out
 
     def _document_of(self, session_id: Optional[str]) -> int:
         with self._state_lock:

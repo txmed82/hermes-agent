@@ -112,6 +112,46 @@ _MOVED = {"success": False, "error_type": "supervisor_required",
 _MOVED_WHILE_TYPING = ("The browser moved to another tab or is reconnecting since the page origin was checked. "
                        "Nothing further was typed; retry in a moment.")
 
+# Origins of payment processors that host card fields in their own cross-origin frame on the merchant's
+# page (the bound origin): Stripe Elements. A payment item bound to the merchant also fills such a frame,
+# and a frame on another of the item's own saved origins (Google Ads billing embeds the add-card form of
+# payments.google.com), but only one that hangs directly from the bound page
+# (``CDPSupervisor.child_frames``); every script there asserts the frame's own origin in-page, and every
+# write first checks that the page embedding it is still on the bound origin. Logins never look at frames.
+HOSTED_CARD_FIELD_ORIGINS = ("https://js.stripe.com",)
+
+
+@dataclass(frozen=True)
+class _FrameCtx:
+    """A cross-origin card frame of the pinned page: its frame id (as the supervisor registered it), its
+    own origin (asserted inside every script sent there) and the bound origin of the page embedding it."""
+
+    frame_id: str
+    origin: str
+    page_origin: str
+
+
+# Inside ``_in_frame``: every script of the fill goes to this frame of the pinned page session, not to the page.
+_frame_ctx: ContextVar[Optional[_FrameCtx]] = ContextVar("vault_frame_ctx", default=None)
+
+
+@contextmanager
+def _in_frame(frame: Optional[_FrameCtx]) -> Iterator[None]:
+    token = _frame_ctx.set(frame)
+    try:
+        yield
+    finally:
+        _frame_ctx.reset(token)
+
+
+def _frame_guarded(expression: str, origin: str) -> str:
+    """``expression`` behind the frame's own origin check: on a frame that navigated to another origin
+    it returns a refusal before ``expression`` (which may carry a value) is evaluated at all."""
+    return ("(() => { \"use strict\"; if (window.location.origin !== " + json.dumps(origin) + ") "
+            "return { __proto__: null, refused: \"origin_changed\", found: window.location.origin }; "
+            "return (" + expression + "); })()")
+
+
 # Per-key pacing for a masked field. A mask processes keystrokes as they arrive, so a value typed
 # one character at a time (60 ms apart, roughly a fast human) survives where a bulk insert loses
 # characters. Only used after a bulk insert read back as a mismatch.
@@ -227,6 +267,8 @@ def _eval_js(task_id: str, expression: str) -> dict[str, Any]:
     page, session, refusal = _eval_channel(task_id)
     if refusal is not None:
         return refusal
+    if _frame_ctx.get() is not None:
+        return _frame_eval(task_id, page, session, expression, secret=False)
     if page is not None:
         return _page_eval(page, task_id, expression, secret=False)
     supervisor = _ensure_supervisor(task_id)
@@ -299,6 +341,8 @@ def _eval_js_secret(task_id: str, expression: str) -> dict[str, Any]:
     if taken is not None:
         return taken
 
+    if _frame_ctx.get() is not None:
+        return _frame_eval(task_id, page, session, expression, secret=True)
     if page is not None:
         return _page_eval(page, task_id, expression, secret=True)
     try:
@@ -316,6 +360,59 @@ def _eval_js_secret(task_id: str, expression: str) -> dict[str, Any]:
         else "eval_failed",
         "error": str(sup.get("error") or "eval failed"),
     }
+
+
+# A frame call refused because the page or the frame moved since the frames were found.
+_FRAME_MOVED = {"success": False, "error_type": "page_navigated",
+                "error": ("The page navigated since its card frame was found. Nothing further was written; retry "
+                          "once the page settles.")}
+
+
+def _frame_eval(task_id: str, page: Any, session: Optional[str], expression: str, *, secret: bool) -> dict[str, Any]:
+    """Evaluate ``expression`` in the current card frame (``_frame_ctx``) of the pinned page session,
+    behind the frame's own origin check. A SECRET script first checks that the page embedding the
+    frame is still on the bound origin. Supervisor only: a plugin page backend has no frame channel."""
+    frame = _frame_ctx.get()
+    supervisor = None if page is not None else _ensure_supervisor(task_id)
+    evaluate = getattr(supervisor, "evaluate_frame", None)
+    if frame is None or not session or not callable(evaluate):
+        return dict(_MOVED)
+    if secret:
+        moved = _embedding_page_refusal(task_id, frame)
+        if moved is not None:
+            return moved
+    try:
+        sup = evaluate(_frame_guarded(expression, frame.origin), session_id=session, frame_id=frame.frame_id)
+    except Exception as exc:  # health: allow BLE001 -- its text can quote the expression, i.e. the secret
+        logger.debug("vault fill: frame evaluate raised %s", type(exc).__name__)
+        sup = {"ok": False, "error": "evaluate failed"}
+    if sup.get("ok"):
+        return {"success": True, "result": sup.get("result"), "document": sup.get("document")}
+    if sup.get("code") == "session_changed":
+        return dict(_MOVED)
+    if sup.get("code") in ("document_changed", "frame_unknown"):
+        return dict(_FRAME_MOVED)
+    if secret:
+        return {"success": False, "error_type": "eval_failed", "error": "The browser could not run the vault script in the card frame."}
+    return {"success": False, "error": str(sup.get("error") or "evaluate failed")[:200]}
+
+
+def _embedding_page_refusal(task_id: str, frame: _FrameCtx) -> Optional[dict[str, Any]]:
+    """None while the pinned page (the one embedding ``frame``) is still on the bound origin, else the
+    refusal. Checked in-page on the page session before every secret script sent to the frame."""
+    from agent.vault_login_classifier import build_origin_check_js
+
+    with _in_frame(None):
+        res = _eval_js(task_id, build_origin_check_js(frame.page_origin))
+    verdict = _parse_json_result(res.get("result")) if res.get("success") else None
+    if isinstance(verdict, dict) and verdict.get("ok") is True:
+        return None
+    if res.get("error_type") == "supervisor_required":
+        return dict(_MOVED)
+    found = verdict.get("found") if isinstance(verdict, dict) else None
+    return {"success": False, "error_type": "origin_changed",
+            "error": (f"Refused: the page embedding the card frame left the bound origin ({frame.page_origin}) "
+                      f"(now on {found or 'unknown'}). Nothing further was written.")}
 
 
 def _human_lease_refusal(task_id: str) -> Optional[dict[str, Any]]:
@@ -432,6 +529,9 @@ def _card_frames_clear(task_id: str, page_origin: str) -> bool:
     pin = _fill_pin.get()
     session = pin.session if pin is not None else None
     supervisor = _ensure_supervisor(task_id)
+    frame = _frame_ctx.get()
+    if frame is not None:
+        return _card_frame_typing_clear(task_id, supervisor, session, frame)
     listing = getattr(supervisor, "page_frames", None)
     if not session or not callable(listing):
         return False
@@ -458,6 +558,23 @@ def _card_frames_clear(task_id: str, page_origin: str) -> bool:
                 grew = True
     expected = sum(1 for f in frames if f.get("parent") in walked)
     return expected == probe["seen"]
+
+
+def _card_frame_typing_clear(task_id: str, supervisor: Any, session: Optional[str], frame: _FrameCtx) -> bool:
+    """True when a card may be typed into the card frame ``frame``: it holds no frame of its own, as
+    its scripts see it (no <iframe>/<frame>, no rendered <object>/<embed>) and as the browser lists it.
+    Any frame inside it could take the focus between the focus check and the keystroke; such a card
+    frame gets the in-page write instead. Any doubt is a no."""
+    count = getattr(supervisor, "frame_subframes", None)
+    if not session or not callable(count):
+        return False
+    probe = _parse_json_result(_eval_js(task_id, _FOREIGN_FRAME_PROBE).get("result"))
+    if not isinstance(probe, dict) or probe.get("risky") is not False or probe.get("seen") != 0 \
+            or isinstance(probe.get("seen"), bool):
+        return False
+    listed = count(session_id=session, frame_id=frame.frame_id)
+    return isinstance(listed, dict) and listed.get("ok") is True and listed.get("count") == 0 \
+        and not isinstance(listed.get("count"), bool)
 
 
 def _focus_bound_origin(task_id: str, origins: str | tuple[str, ...], kind: str) -> Optional[_CheckedPage]:
@@ -856,8 +973,10 @@ def browser_vault_fill(handle: str, task_id: Optional[str] = None, *, with_ident
         if refusal is not None:
             return json.dumps(refusal)
         nonce = secrets.token_hex(8)  # binds this fill to THIS inspection's stamps
-        with _stamps_removed(effective_task_id, nonce):
-            return _fill_bound_page(backend, handle, meta, page.origin, effective_task_id, nonce, with_identifier)
+        with _stamps_removed(effective_task_id, nonce), \
+                _card_frames(effective_task_id, meta, page.origin, nonce) as frames:
+            return _fill_bound_page(backend, handle, meta, page.origin, effective_task_id, nonce, with_identifier,
+                                    frames)
 
 
 def _identifier_fill(classified: list, raw_controls: list[dict[str, Any]],
@@ -995,7 +1114,15 @@ def _trusted_typing_fill(supervisor: Any, task_id: str, type_fills: list[dict[st
             return _abort("human_has_control", taken["error"])
         # Typed only into the document the focus check ran on (``document``): a redirect that
         # committed since is refused by the supervisor.
-        typed = supervisor.insert_text(text, session_id=pinned, document=document)
+        frame = _frame_ctx.get()
+        if frame is None:
+            typed = supervisor.insert_text(text, session_id=pinned, document=document)
+        else:
+            # Into a card frame: the supervisor also checks, right before the key, that the frame still
+            # holds the checked document and that the top page is on the bound origin with its focus on
+            # this frame's element.
+            typed = supervisor.insert_text_frame(text, session_id=pinned, frame_id=frame.frame_id, document=document,
+                                                 page_origin=frame.page_origin)
         if typed.get("ok"):
             return None
         error_type, message = _INSERT_REFUSALS.get(typed.get("code"), ("fill_unverified", ""))
@@ -1112,6 +1239,13 @@ _INSERT_REFUSALS = {
     "session_changed": ("supervisor_required", _MOVED_WHILE_TYPING),
     "document_changed": ("page_navigated", "The page navigated after the focus check, before the value could be "
                                            "typed. Nothing further was typed; retry once the page settles."),
+    # A card frame (``insert_text_frame``).
+    "frame_unknown": ("page_navigated", "The page navigated after the focus check, before the value could be "
+                                        "typed. Nothing further was typed; retry once the page settles."),
+    "frame_not_focused": ("focus_lost", "Refused: the page's focus left the card frame before the value could be "
+                                        "typed. Nothing further was typed."),
+    "origin_changed": ("origin_changed", "Refused: the page embedding the card frame left the bound origin before "
+                                         "the value could be typed. Nothing further was typed."),
 }
 
 
@@ -1121,9 +1255,12 @@ def _channel_refusal(failure: Optional[dict[str, Any]]) -> Optional[dict[str, An
     A move is reported with the fixed ``_MOVED`` text (the browser's own error text stays out of the
     result); a takeover with the lease's text, which is Hermes's.
     """
-    if not failure or failure.get("error_type") not in ("supervisor_required", "human_has_control"):
+    if not failure or failure.get("error_type") not in ("supervisor_required", "human_has_control",
+                                                        "origin_changed", "page_navigated"):
         return None
-    text = failure.get("error") if failure["error_type"] == "human_has_control" else _MOVED["error"]
+    # A takeover's text is the lease's; a card frame's moved embedding page or document has Hermes's own
+    # fixed text (``_frame_eval``). Both are Hermes's, never the browser's.
+    text = _MOVED["error"] if failure["error_type"] == "supervisor_required" else failure.get("error")
     return {"success": False, "error_type": failure["error_type"], "filled_fields": 0, "error": str(text or "")}
 
 
@@ -1144,6 +1281,8 @@ def _typing_channel(task_id: str) -> tuple[Any, Any, Any]:
     except Exception as exc:  # health: allow BLE001 -- a missing supervisor is not a fill failure
         logger.debug("vault fill: supervisor unavailable for trusted typing (%s)", exc)
         return None, None, None
+    if _frame_ctx.get() is not None:
+        return supervisor, getattr(supervisor, "insert_text_frame", None), None
     return supervisor, getattr(supervisor, "insert_text", None), None
 
 
@@ -1235,16 +1374,74 @@ def _read_back(task_id: str, fills: list[dict[str, Any]], nonce: str, page_origi
 
 
 def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, effective_task_id: str,
-                     nonce: str, with_identifier: bool = False) -> str:
+                     nonce: str, with_identifier: bool = False, frames: tuple[_FrameCtx, ...] = ()) -> str:
     """Inspect the page (stamping under ``nonce``), resolve the item's secret and write it; runs inside
     the backend's fill_context after the origin guard passed. ``with_identifier`` also writes the
-    login's (non-secret) identifier."""
+    login's (non-secret) identifier. A card also goes into the card frames ``frames`` of the page
+    (``_card_frames``): processor-hosted fields (Stripe Elements) or the item's own other saved origin.
+
+    The page comes first, then each frame. A part with no matching field is skipped; the first part
+    whose write or read-back fails ends the fill with its refusal (nothing further is written). The
+    secret is resolved once, and registered for redaction before the first write anywhere."""
+    secret: dict[str, Any] = {}
+    parts: list[tuple[Optional[_FrameCtx], dict[str, Any]]] = []
+    skipped: Optional[dict[str, Any]] = None
+    for frame in (None, *frames):
+        with _in_frame(frame):
+            part = _fill_part(backend, handle, meta, frame.origin if frame else page_origin, effective_task_id,
+                              nonce, with_identifier, secret)
+        if "refusal" not in part:
+            parts.append((frame, part))
+            continue
+        # The page's own inspection failing is the fill failing; a frame that cannot be inspected (it
+        # navigated, its origin no longer matches) or holds no matching field is just not filled.
+        if part["stage"] == "write" or (frame is None and part["stage"] == "inspect"):
+            return json.dumps(part["refusal"])
+        skipped = skipped or part["refusal"]
+    if not parts:
+        return json.dumps(skipped)
+
+    landed = sum(p["landed"] for _f, p in parts)
+    out = {"success": True, "filled_fields": landed, "backend": backend.name,
+           "kind": meta.kind, "origin": page_origin}
+    if meta.kind == "login":
+        identifier_fill = parts[0][1]["identifier_fill"]
+        # The read-back passed, so every targeted field holds its value: the identifier was filled
+        # exactly when one was targeted.
+        out["identifier_filled"] = bool(identifier_fill)
+        out["next"] = _login_next(meta, identifier_filled=bool(identifier_fill))
+    if meta.kind != "login":
+        out["fields"] = sorted(t for _f, p in parts for t in p["fields"])  # the controls targeted, never values
+    framed = sorted({f.origin for f, _p in parts if f is not None})
+    if framed:
+        out["frames"] = framed  # the card frames' origins that took a field
+    if meta.kind == "payment":
+        # Typed as trusted input, or written by script (no CDP channel, or a frame that could take the
+        # focus is on the page): a site that ignores a value written by script still shows it empty.
+        # Judged on the parts that hold the card itself (a ZIP box on the merchant page beside a card
+        # frame says nothing about how the card went in).
+        card_parts = [p for _f, p in parts if {"cc-number", "cc-csc"} & set(p["fields"])] or [p for _f, p in parts]
+        typed_input = all(p["typed"] for p in card_parts)
+        out["typed"] = typed_input
+        if not typed_input:
+            out["next"] = ("The card was written in the page, not typed. If the site still reports the fields "
+                           "empty or invalid, ask the user to type or paste the card details themselves.")
+    return json.dumps(out)
+
+
+def _fill_part(backend: Any, handle: str, meta: Any, page_origin: str, effective_task_id: str, nonce: str,
+               with_identifier: bool, secret: dict[str, Any]) -> dict[str, Any]:
+    """Fill one part of the bound page: the page itself, or (inside ``_in_frame``) one card frame, where
+    ``page_origin`` is the frame's own origin and every script goes to the frame. ``secret`` is the
+    item's resolved secret, shared by the parts (resolved here on first use).
+
+    Returns ``{"landed", "fields", "typed", "identifier_fill"}`` or ``{"refusal": <result>, "stage"}``,
+    ``stage`` being ``inspect`` (the controls could not be read), ``match`` (no field for this item) or
+    ``write`` (resolving, writing or reading back failed: the fill stops there)."""
     from agent.redact import register_vault_redaction_value
     from agent.vault_login_classifier import (
         ClassifiedLoginControl,
         LoginControl,
-        build_fill_js,
-        build_fill_verify_js,
         build_inspection_js,
         classify_checkout_control,
         classify_login_control,
@@ -1252,7 +1449,10 @@ def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, eff
         select_password_fill,
     )
     from agent.vault_backends import UnlockRequired
-    from agent.vault_store import ADDRESS_FIELDS, PAYMENT_FIELDS, scrub_secret_from_text
+    from agent.vault_store import ADDRESS_FIELDS, PAYMENT_FIELDS
+
+    def refused(stage: str, result: dict[str, Any]) -> dict[str, Any]:
+        return {"refusal": result, "stage": stage}
 
     # ── Inspect + classify page controls ────────────────────────────────────
     # A card or address form can sit in a same-origin child frame of the bound page (Google Payments):
@@ -1260,14 +1460,13 @@ def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, eff
     frames = meta.kind != "login"
     inspect = _eval_js(effective_task_id, build_inspection_js(nonce, frames=frames))
     if not inspect.get("success"):
-        return json.dumps(
-            {"success": False, "error": f"Could not inspect page inputs: {inspect.get('error', 'eval failed')}"}
-        )
+        return refused("inspect", {"success": False,
+                                   "error": f"Could not inspect page inputs: {inspect.get('error', 'eval failed')}"})
     raw_controls = _parse_json_result(inspect.get("result"))
     if isinstance(raw_controls, str):
         raw_controls = _parse_json_result(raw_controls)
     if not isinstance(raw_controls, list):
-        return json.dumps({"success": False, "error": "Page input inspection returned no usable controls."})
+        return refused("inspect", {"success": False, "error": "Page input inspection returned no usable controls."})
 
     classify = classify_login_control if meta.kind == "login" else classify_checkout_control
     classified: list[ClassifiedLoginControl] = []
@@ -1283,28 +1482,29 @@ def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, eff
         if result is not None:
             classified.append(result)
     if not classified:
-        return json.dumps({"success": False, "error": f"No {meta.kind} form fields were found on the current page."})
+        return refused("match", {"success": False, "error": f"No {meta.kind} form fields were found on the current page."})
 
     # ── Resolve secret and fill (secret never enters any logged string) ─────
     identifier_fill: list[dict[str, Any]] = []
     try:
         if meta.kind == "login":
-            secret = {"password": backend.resolve_password(handle)}
+            if not secret:
+                secret["password"] = backend.resolve_password(handle)
             fills = select_password_fill(classified, secret["password"])
             if with_identifier:
                 identifier_fill = _identifier_fill(classified, raw_controls, fills, str(meta.identifier or ""),
                                                    meta.identifier_type)
                 fills += identifier_fill
         else:
-            secret = backend.resolve_secret(handle)
+            if not secret:
+                secret.update(backend.resolve_secret(handle))
             fills = select_checkout_fills(classified, secret, PAYMENT_FIELDS if meta.kind == "payment" else ADDRESS_FIELDS)
     except UnlockRequired:
-        return json.dumps({"success": False, "error_type": "unlock_required",
-                           "error": f"{backend.display_name} locked again; call browser_vault action=unlock."})
+        return refused("write", {"success": False, "error_type": "unlock_required",
+                                 "error": f"{backend.display_name} locked again; call browser_vault action=unlock."})
     if not fills:
-        return json.dumps(
-            {"success": False, "error": f"No fillable {meta.kind} field matched the saved item on this page."}
-        )
+        return refused("match", {"success": False,
+                                 "error": f"No fillable {meta.kind} field matched the saved item on this page."})
 
     # Register the secret bytes with the model-egress redaction boundary
     # BEFORE they touch the page: any later browser_* result (including
@@ -1323,7 +1523,8 @@ def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, eff
     # The trusted path types into the SUPERVISOR's page: only use it when that page is the page the
     # inspection stamped (no plugin page backend in front of it), and only with no frame on the page
     # that could take the focus between the check and the key: for a login any frame at all, for a
-    # card a rendered frame the fill cannot see into or one hidden from its scripts (``_card_frames_clear``).
+    # card a rendered frame the fill cannot see into or one hidden from its scripts (``_card_frames_clear``;
+    # inside a card frame, any frame of its own).
     # Typed: a login's identifier and a card's text fields. The password goes by the guarded JS write,
     # which addresses the stamped control itself (Input.insertText lands wherever focus is when the
     # browser processes it, and a frame inside a closed shadow root, which no page script can see, can
@@ -1345,38 +1546,58 @@ def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, eff
         typed = _trusted_typing_fill(supervisor, effective_task_id, type_fills, js_fills,
                                      page_origin, nonce, secret, frames=frames)
         if not typed.get("ok"):
-            return json.dumps({k: v for k, v in typed.items() if k != "ok"})
+            return refused("write", {k: v for k, v in typed.items() if k != "ok"})
     else:
         # A card that is not typed still goes in as trusted input where the browser allows it: the
         # script write uses the browser's insertText command on each focused field (``insert``).
         written = _js_write(effective_task_id, fills, page_origin, nonce, secret, frames=frames,
                             insert=meta.kind == "payment")
         if not written.get("success"):
-            return json.dumps(written)
+            return refused("write", written)
 
     checked = _read_back(effective_task_id, fills, nonce, page_origin, frames=frames)
     if not checked.get("success"):
-        return json.dumps(checked)
-    landed = int(checked["landed"])
+        return refused("write", checked)
+    return {"landed": int(checked["landed"]), "fields": [f["token"] for f in fills], "typed": typed_input,
+            "identifier_fill": identifier_fill}
 
 
-    out = {"success": True, "filled_fields": landed, "backend": backend.name,
-           "kind": meta.kind, "origin": page_origin}
-    if meta.kind == "login":
-        # The read-back passed, so every targeted field holds its value: the identifier was filled
-        # exactly when one was targeted.
-        out["identifier_filled"] = bool(identifier_fill)
-        out["next"] = _login_next(meta, identifier_filled=bool(identifier_fill))
-    if meta.kind != "login":
-        out["fields"] = sorted(f["token"] for f in fills)  # which controls were targeted, never the values
-    if meta.kind == "payment":
-        # Typed as trusted input, or written by script (no CDP channel, or a frame that could take the
-        # focus is on the page): a site that ignores a value written by script still shows it empty.
-        out["typed"] = typed_input
-        if not typed_input:
-            out["next"] = ("The card was written in the page, not typed. If the site still reports the fields "
-                           "empty or invalid, ask the user to type or paste the card details themselves.")
-    return json.dumps(out)
+@contextmanager
+def _card_frames(task_id: str, meta: Any, page_origin: str, nonce: str) -> Iterator[tuple[_FrameCtx, ...]]:
+    """The card frames of the pinned page a payment fill also writes, for the duration of the fill.
+
+    Frames on a processor origin (``HOSTED_CARD_FIELD_ORIGINS``) or on another of the item's own saved
+    origins, hanging directly from the bound page (``CDPSupervisor.child_frames``); never for a login or
+    an address, and never on a plugin page backend (no frame channel). On exit the fill's stamps are
+    removed inside each frame and the supervisor lets the frames go."""
+    from agent.vault_login_classifier import build_unstamp_js
+
+    pin = _fill_pin.get()
+    session = pin.session if pin is not None else None
+    supervisor = None
+    found: tuple[_FrameCtx, ...] = ()
+    if meta.kind == "payment" and session and pin.page is None and _page_backend(task_id) is None:
+        supervisor = _ensure_supervisor(task_id)
+    lookup = getattr(supervisor, "child_frames", None)
+    if callable(lookup):
+        origins = tuple(dict.fromkeys((*HOSTED_CARD_FIELD_ORIGINS, *saved_origins(meta))))
+        listed = lookup(session, page_origin, tuple(o for o in origins if o != page_origin))
+        entries = listed.get("frames") if isinstance(listed, dict) and listed.get("ok") is True else None
+        if isinstance(entries, list):
+            found = tuple(_FrameCtx(str(e["frame_id"]), str(e["origin"]), page_origin) for e in entries
+                          if isinstance(e, dict) and e.get("frame_id") and e.get("origin") in origins
+                          and e.get("origin") != page_origin)
+        elif isinstance(listed, dict):
+            logger.debug("vault fill: card frames unavailable (%s)", listed.get("code") or "lookup failed")
+    try:
+        yield found
+    finally:
+        for frame in found:
+            with _in_frame(frame):
+                _eval_js(task_id, build_unstamp_js(nonce))
+        release = getattr(supervisor, "release_child_frames", None)
+        if callable(lookup) and callable(release):
+            release(session)
 
 
 def _login_next(meta: Any, *, identifier_filled: bool) -> str:
