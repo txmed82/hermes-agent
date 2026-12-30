@@ -1033,7 +1033,16 @@ def _trusted_typing_fill(supervisor: Any, task_id: str, type_fills: list[dict[st
                     and not int(checked.get("reverted", 0) or 0))
 
         def _focused_insert(text: str, *, refocus: bool = True) -> Optional[dict[str, Any]]:
-            return _assert_focus(refocus=refocus) or _insert(text, last["document"])
+            return _assert_focus(refocus=refocus) or _frames_clear() or _insert(text, last["document"])
+
+        def _frames_clear() -> Optional[dict[str, Any]]:
+            # A card key goes only while the browser still lists no frame the scripts cannot see and the
+            # page holds no rendered frame they cannot see into: checked right before EVERY insert (the
+            # bulk one and each key of a retype), after the focus check, so the gap is one round trip.
+            if not frames or _card_frames_clear(task_id, page_origin):
+                return None
+            return _abort("frame_on_page", "Refused: a frame that could take the focus is on the page; "
+                                           "nothing further was typed.")
 
         def _assert_focus(*, refocus: bool = True) -> Optional[dict[str, Any]]:
             focus = _script(build_focus_js([f], nonce, expected_origin=page_origin, refocus=refocus, frames=frames))
@@ -1084,10 +1093,6 @@ def _trusted_typing_fill(supervisor: Any, task_id: str, type_fills: list[dict[st
                       "typed key by key. Nothing is filled.")
 
     for f in type_fills:
-        # A card field is typed only while the browser still lists no frame the scripts cannot see.
-        if frames and not _card_frames_clear(task_id, page_origin):
-            return _abort("frame_on_page", "Refused: a frame that could take the focus is on the page; "
-                                           "nothing further was typed.")
         aborted = _type_field(f)
         if aborted:
             return aborted
@@ -1312,9 +1317,6 @@ def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, eff
     # inspection stamped (no plugin page backend in front of it), and only with no frame on the page
     # that could take the focus between the check and the key: for a login any frame at all, for a
     # card a rendered frame the fill cannot see into or one hidden from its scripts (``_card_frames_clear``).
-    trusted = (bool(callable(insert_text)) and page_backend is None
-               and (_card_frames_clear(effective_task_id, page_origin) if meta.kind == "payment"
-                    else _eval_js(effective_task_id, _FRAME_PROBE).get("result") is not True))
     # Typed: a login's identifier and a card's text fields. The password goes by the guarded JS write,
     # which addresses the stamped control itself (Input.insertText lands wherever focus is when the
     # browser processes it, and a frame inside a closed shadow root, which no page script can see, can
@@ -1324,6 +1326,12 @@ def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, eff
                   and type_by_index[f["index"]] not in ("select", "checkbox", "radio")
                   and ((meta.kind == "login" and f.get("token") != "current-password") or meta.kind == "payment")]
     js_fills = [f for f in fills if f not in type_fills]
+    trusted = bool(callable(insert_text)) and page_backend is None
+    if trusted and meta.kind == "payment":
+        # Only asked when there is something to type (a card of selects only has nothing).
+        trusted = bool(type_fills) and _card_frames_clear(effective_task_id, page_origin)
+    elif trusted:
+        trusted = _eval_js(effective_task_id, _FRAME_PROBE).get("result") is not True
 
     typed_input = bool(trusted and type_fills)
     if typed_input:

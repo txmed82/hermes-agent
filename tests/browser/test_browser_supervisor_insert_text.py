@@ -220,3 +220,12 @@ def test_page_frames_refuses_a_session_the_supervisor_moved_off(supervisor):
     assert sup.focus_page("https://example.com")["ok"] is True
     out = sup.page_frames(pinned)
     assert out["ok"] is False and out["code"] == "session_changed"
+
+
+def test_page_frames_without_parent_frame_ids_is_no_listing(supervisor):
+    """Chrome names the parent of each out-of-process frame (``parentFrameId`` on the iframe target).
+    A browser that does not cannot say which page its frames are on: no listing, so no card is typed."""
+    sup, cdp = supervisor
+    cdp.iframes = [{"targetId": "X1", "type": "iframe", "url": "https://ads.test/slot"}]
+    out = sup.page_frames(sup.current_page_session())
+    assert out["ok"] is False and "parent frame" in out["error"]

@@ -540,6 +540,46 @@ def test_a_hidden_frame_added_after_the_first_field_stops_the_typing(tmp_path):
     assert CARD_NUMBER not in json.dumps(out)
 
 
+def test_a_frame_added_during_a_key_by_key_retype_stops_the_next_key(tmp_path):
+    """The listing is checked right before every insert, the keys of a masked retype included."""
+    sup = _CardPage(_CARD[:1])
+    reads = {"n": 0}
+    answer = sup._answer
+
+    def mangled_once(expression):
+        if "reverted" in expression:
+            reads["n"] += 1
+            if reads["n"] == 1:  # the bulk insert reads back wrong: retype key by key
+                return {"landed": 0, "reverted": 1, "missing": []}
+        return answer(expression)
+
+    sup._answer = mangled_once
+    real_insert = sup.insert_text
+
+    def insert(text, **kwargs):
+        out = real_insert(text, **kwargs)
+        if len(sup.typed) == 3:  # the bulk insert and two keys went; then a frame shows up
+            sup.frames.append({"id": "X9", "parent": "F0", "origin": "https://ads.example.net", "oopif": True})
+        return out
+
+    sup.insert_text = insert
+    with patch("tools.browser_vault_tool._TYPE_PER_KEY_DELAY_S", 0):
+        out = _fill_card(sup, tmp_path)
+    assert out["success"] is False and out["error_type"] == "frame_on_page", out
+    assert sup.typed == [CARD_NUMBER, CARD_NUMBER[0], CARD_NUMBER[1]]
+
+
+def test_a_card_of_selects_only_never_asks_for_the_frame_listing(tmp_path):
+    controls = [{"autocomplete": "cc-exp-month", "formIndex": 0, "index": 0, "label": "", "name": "m", "type": "select"},
+                {"autocomplete": "cc-exp-year", "formIndex": 0, "index": 1, "label": "", "name": "y", "type": "select"}]
+    sup = _CardPage(controls)
+    calls = []
+    real = sup.page_frames
+    sup.page_frames = lambda *a, **k: calls.append(1) or real(*a, **k)
+    out = _fill_card(sup, tmp_path)
+    assert out["success"] is True and calls == [] and out["typed"] is False, out
+
+
 def test_a_supervisor_that_cannot_list_frames_does_not_type_a_card(tmp_path):
     sup = _CardPage(_CARD)
     sup.page_frames = lambda *a, **k: {"ok": False, "error": "no frame tree"}

@@ -362,8 +362,9 @@ class CDPSupervisor(DialogSupervisionMixin, FrameTrackingMixin):
         compares this listing with what its own walk found. Two sources, because neither has them all:
         ``Page.getFrameTree`` on the page session lists the frames in the page's process (the top frame,
         same-origin and same-site frames, at every depth), and ``Target.getTargets`` lists the frames in
-        other processes (``type`` iframe) with the frame they hang from (``parentFrameId``); only those
-        hanging from a frame of this page count. A frame inside an out-of-process frame is that frame's
+        other processes (``type`` iframe) with the frame they hang from (``parentFrameId``, which Chrome
+        reports for iframe targets); only those hanging from a frame of this page count, and a browser
+        that leaves ``parentFrameId`` out gets no listing at all. A frame inside an out-of-process frame is that frame's
         business: the vault never looks into one.
 
         Returns ``{"ok": True, "main": <top frame id>, "frames": [{"id", "parent", "origin", "oopif"}]}``
@@ -401,7 +402,13 @@ class CDPSupervisor(DialogSupervisionMixin, FrameTrackingMixin):
             local = {f["id"] for f in frames}
             targets = (await self._cdp("Target.getTargets", timeout=timeout)).get("result", {}).get("targetInfos", [])
             for target in targets:
-                if target.get("type") != "iframe" or target.get("parentFrameId") not in local:
+                if target.get("type") != "iframe":
+                    continue
+                if "parentFrameId" not in target:
+                    # A browser that does not name the frame an out-of-process frame hangs from cannot say
+                    # whether it is on this page: no listing (the vault then types nothing).
+                    return _fail("the browser does not name the parent frame of its out-of-process frames")
+                if target["parentFrameId"] not in local:
                     continue
                 try:
                     origin = normalize_origin(str(target.get("url") or ""))
