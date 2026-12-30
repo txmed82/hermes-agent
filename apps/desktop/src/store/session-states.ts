@@ -24,6 +24,7 @@ import { routeSessionId } from '@/app/routes'
 import type { ClientSessionState } from '@/app/types'
 import { findGroupOfPane } from '@/components/pane-shell/tree/model'
 import {
+  $activeTreeGroup,
   $layoutTree,
   focusedSessionTabAnchor,
   isPaneVisible,
@@ -87,7 +88,7 @@ import {
 } from './session'
 import { $sessionsWaitingOnCard, sessionNeedsInput } from './session-card-wait'
 import { secondaryProfileOwnerForEvent } from './session-event-provenance'
-import { $focusedStoredSessionId, $focusedTreePaneId, TILE_PANE_PREFIX } from './session-focus'
+import { $focusedStoredSessionId, TILE_PANE_PREFIX } from './session-focus'
 import { turnHasReply, withNoReplyNotice } from './session-no-reply'
 import { assertSessionOwnerResolved } from './session-owner-resolution'
 import {
@@ -2972,12 +2973,14 @@ export const $focusedWorkspaceCwd = computed(
   }
 )
 
-/** A PRIMARY navigation (sidebar resume, route change, new chat) homes focus to
- *  the workspace — UNLESS the selected id is already an open TILE, where
+/** A PRIMARY navigation (sidebar resume, route change) homes focus to the
+ *  workspace — UNLESS the selected id is already an open TILE, where
  *  `focusOpenSession` owns the move and homing would yank every stacked tile
- *  behind the workspace (A+B "disappear" when switching to C). */
+ *  behind the workspace (A+B "disappear" when switching to C). A null
+ *  selection never homes: resets clear it too, and a deliberate new chat
+ *  fronts the workspace itself (startFreshSessionDraft). */
 export const selectionHomesToWorkspace = (selected: null | string, tiles: readonly SessionTile[]): boolean =>
-  !(selected && tiles.some(t => t.storedSessionId === selected))
+  Boolean(selected) && !tiles.some(t => t.storedSessionId === selected)
 
 // Statusbar timer: stamp "focused since" for non-primary tiles so they share
 // the primary's contract instead of the row's durable started_at (#103123).
@@ -3034,10 +3037,13 @@ export function markSelectionRestore() {
 let lastPrimarySelection: null | string = $selectedStoredSessionId.get()
 let selectionBeforeReset: null | string = null
 
-// The memory only bridges a reset and its rebind. Once the user moves focus
-// (clicks a tab, fronts a tile) the next selection is their own navigation
-// again, even when it names the chat the reset cleared.
-$focusedTreePaneId.listen(() => {
+// The memory only bridges a reset and its rebind. Once the user interacts with
+// a zone (pointerdown/focusin, or an open that fronts a tab) the next selection
+// is their own navigation again, even when it names the chat the reset
+// cleared. Keyed on the interaction tracker, not the derived focused pane: a
+// reconnect re-docks tiles and rewrites the layout tree, and those programmatic
+// edits must not erase the memory before the rebind arrives.
+$activeTreeGroup.listen(() => {
   selectionBeforeReset = null
 })
 

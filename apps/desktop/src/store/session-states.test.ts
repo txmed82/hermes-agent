@@ -1097,8 +1097,8 @@ describe('orderTilesByTree', () => {
 describe('selectionHomesToWorkspace', () => {
   const tiles = [tile('a'), tile('b')]
 
-  it('homes for a null selection or a non-tile session', () => {
-    expect(selectionHomesToWorkspace(null, tiles)).toBe(true)
+  it('homes for a non-tile session, never for a null selection (resets clear it too)', () => {
+    expect(selectionHomesToWorkspace(null, tiles)).toBe(false)
     expect(selectionHomesToWorkspace('c', tiles)).toBe(true)
   })
 
@@ -1194,6 +1194,22 @@ describe('boot-restore selection homing (⌘R tab persistence)', () => {
     expect(activePane()).toBe(tilePane('t'))
 
     $selectedStoredSessionId.set('main-a')
+    expect(activePane()).toBe(tilePane('t'))
+    noteActiveTreeGroup(null)
+  })
+
+  it('a programmatic layout edit between the reset and the rebind does not erase the memory', () => {
+    $layoutTree.set(mainGroup())
+    $selectedStoredSessionId.set('main-e')
+    $layoutTree.set(mainGroup())
+    noteActiveTreeGroup('main')
+
+    $selectedStoredSessionId.set(null)
+    // A reconnect re-docks tiles: the tile leaves the tree and comes back,
+    // nobody touched a zone.
+    $layoutTree.set(group(['workspace'], { active: 'workspace', id: 'main' }))
+    $layoutTree.set(mainGroup())
+    $selectedStoredSessionId.set('main-e')
     expect(activePane()).toBe(tilePane('t'))
     noteActiveTreeGroup(null)
   })

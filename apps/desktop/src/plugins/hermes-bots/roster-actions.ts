@@ -215,15 +215,18 @@ function focusExistingBotTab(bot: RosterRow): null | { registryId: string; store
 }
 
 let bootBotChatFocusSettled = false
-let bootBotChatFocusStartedAt = Date.now()
+// Stamped by the first roster answer, not at import: a slow wake/reconnect can
+// take longer than the window before any roster answer is possible.
+let bootBotChatFocusStartedAt: null | number = null
 
-/** How long after launch the restore may still act. A tile the layout has not
- *  re-docked yet cannot be fronted, so a miss retries on the next roster answer
- *  inside this window; past it, the screen belongs to whatever the user did. */
+/** How long after the first roster answer the restore may still act. A tile
+ *  the layout has not re-docked yet cannot be fronted, so a miss retries on the
+ *  next roster answer inside this window; past it, the screen belongs to
+ *  whatever the user did. */
 export const BOOT_BOT_CHAT_FOCUS_WINDOW_MS = 60_000
 
 /** Test-only: let the next roster hydration run the boot restore again. */
-export function resetBootBotChatFocus(now = Date.now()): void {
+export function resetBootBotChatFocus(now: null | number = null): void {
   bootBotChatFocusSettled = false
   bootBotChatFocusStartedAt = now
 }
@@ -233,7 +236,7 @@ export function resetBootBotChatFocus(now = Date.now()): void {
  *  The reload re-docks every persisted tile and can land on main, which holds
  *  whatever ordinary thread the route remembered; the user, seeing the bot
  *  still selected, typed into that thread. Decided once per window and only
- *  just after launch: the first roster answer settles it (a launch into
+ *  just after the first roster answer, which settles it (a launch into
  *  Sessions, the Bot Chat already focused, or a user open all settle it as a
  *  no-op), except that a canonical tab the layout has not re-docked yet is
  *  retried on later answers within BOOT_BOT_CHAT_FOCUS_WINDOW_MS. Presentation
@@ -244,6 +247,8 @@ export function restoreSelectedBotChatFocus(bot: null | RosterRow | undefined, n
   if (bootBotChatFocusSettled) {
     return null
   }
+
+  bootBotChatFocusStartedAt ??= now
 
   if (now - bootBotChatFocusStartedAt > BOOT_BOT_CHAT_FOCUS_WINDOW_MS) {
     bootBotChatFocusSettled = true

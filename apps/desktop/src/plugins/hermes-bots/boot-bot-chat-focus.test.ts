@@ -147,6 +147,13 @@ describe('boot restore of the selected bot’s Bot Chat', () => {
     expect(hostMock.focusOpenWorkspaceSession).toHaveBeenCalledTimes(2)
   })
 
+  it('the window opens at the first roster answer, so a slow reconnect still restores', async () => {
+    const { actions } = await load({})
+
+    // First answer ten minutes after the module loaded (a long wake/reconnect).
+    expect(actions.restoreSelectedBotChatFocus(personal, Date.now() + 10 * 60_000)).toBe('bot-chat-tip')
+  })
+
   it('past the launch window the screen belongs to the user', async () => {
     const { actions } = await load({})
     const t0 = Date.now()
