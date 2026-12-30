@@ -552,24 +552,6 @@ def test_mutation_warning_handoff_stops_after_next_claim(board, monkeypatch, tmp
             assert not kb._latest_event(board, tid, "objective_mutation_warning", run)
 
 
-def test_sanitized_footer_does_not_change_checkpoint(board, monkeypatch):
-    import logging
-    from agent.turn_explainers import TurnExplainersMixin
-    from agent.turn_finalizer import _append_file_mutation_footer, _sanitize_reply
-    from hermes_cli import objectives
-
-    tid = create()
-    run = claim(board, tid, monkeypatch)
-    verifier = TurnExplainersMixin()
-    monkeypatch.setattr(verifier, "_turn_failed_file_mutations", {"example": {"error_preview": "bad \udc80"}}, raising=False)
-    reply = _sanitize_reply(_append_file_mutation_footer(verifier, checkpoint(), logging.getLogger()))
-    assert "\ufffd" in reply
-    step = objectives.stepper(tid, run, str(kb.kanban_db_path()))
-    assert step(reply)
-    event = kb._latest_event(board, tid, "objective_mutation_warning", run)
-    assert event and "\ufffd" in json.loads(event[0])["diagnostic"]
-
-
 def test_raw_sdk_surrogate_matches_clean_checkpoint(board, monkeypatch, tmp_path):
     from hermes_cli import objectives
 

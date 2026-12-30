@@ -28,7 +28,7 @@ from tools.connectors.effects import ApprovalSnapshot, approvals_checked, enforc
 from tools.context import CallIds
 from tools.registry import registry, tool_error
 from tools.results import DEFAULT_RESULT_SIZE_CHARS, _sanitize_tool_error
-from tools.tool_search_catalog import BRIDGE_TOOL_NAMES
+from session_rules.tool_call_entries import BRIDGE_TOOL_NAMES
 from tools.toolsets import _select_tool_names
 from tools.user_device.dispatch import device_dispatch
 

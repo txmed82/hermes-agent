@@ -284,7 +284,7 @@ class TestAnthropicEnvAuthTypeClassification:
         assert entry.auth_type == AUTH_TYPE_API_KEY
     def test_api_key_env_var_is_not_seeded(self, isolated_hermes_home):
         """OAuth only: ANTHROPIC_API_KEY is not a credential this install looks for."""
-        from agent.credential_pool import _seed_from_env
+        from agent.credential_pool.seeding import _seed_from_env
         _write_env_file(isolated_hermes_home, ANTHROPIC_API_KEY="sk-ant-api03-ignored-12345")
         entries = []
         _seed_from_env("anthropic", entries)
