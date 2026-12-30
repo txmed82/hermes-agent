@@ -4,7 +4,20 @@ Rebound onto server.py's globals at install time (``method_ctx.bind_module``), s
 bodies reference server globals bare (``_ok``, ``_err``, ``_sessions``, ...).
 """
 
+from typing import TYPE_CHECKING
+
 from .method_ctx import HandlerRegistry, bind_module
+
+if TYPE_CHECKING:
+    # Installed by bind_module against the owning server namespace, not imported at runtime.
+    from collections.abc import Callable
+    from typing import Any
+
+    _sessions: dict[str, dict]
+    _launch_home: Callable[[], Any]
+    _err: Callable[..., dict]
+    _resolve_model: Callable[[], str]
+    _model_picker_context: Callable[..., Any]
 
 _registry = HandlerRegistry()
 method = _registry.method
@@ -321,15 +334,29 @@ def _model_skew_err(rid) -> dict | None:
 @_profile_scoped
 @_catch(5033)
 def _(rid, params: dict) -> dict:
-    from hermes_cli.model_skew import RestartPending, model_options
-    # A spawned agent owns the live provider/model/base_url; empty attributes must
-    # NOT clobber disk config (with_overrides is truthy-only).
-    try:
-        return _ok(rid, model_options(
-            lambda: _model_picker_context(_session_agent(params)), explicit_only=bool(params.get("explicit_only")),
-            include_unconfigured=bool(params.get("include_unconfigured")), refresh=bool(params.get("refresh"))))
-    except RestartPending as pending:  # stale code and no list from before the update
-        return _model_skew_err(rid) or _err(rid, 5098, str(pending))
+    skew = _model_skew_err(rid)
+    if skew is not None:
+        return skew
+    from hermes_cli.inventory import build_model_options_payload
+    session = _sessions.get(params.get("session_id")) if params.get("session_id") else None
+    if session and params.get("profile"):
+        # An explicit profile takes precedence in _profile_scoped. Never carry a different
+        # session owner's retained credential into its worker or cache.
+        from pathlib import Path
+        from hermes_constants import get_hermes_home
+        if Path(session.get("profile_home") or _launch_home()).resolve() != Path(get_hermes_home()).resolve():
+            return _err(rid, 4064, "Session and requested profile do not match")
+    agent = session.get("agent") if session else None
+    if params.get("session_id") and agent is None:
+        from hermes_cli.inventory import session_picker_context
+        ctx = session_picker_context(None, session_requested=True, fallback_model=_resolve_model())
+    else:
+        ctx = _model_picker_context(agent)
+    return _ok(rid, build_model_options_payload(
+        ctx,
+        explicit_only=bool(params.get("explicit_only")),
+        picker_usage=params.get("picker_usage") is True,
+        include_unconfigured=bool(params.get("include_unconfigured")), refresh=bool(params.get("refresh"))))
 
 
 @method("model.save_key")

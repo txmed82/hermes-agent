@@ -16,6 +16,7 @@ __all__ = [
     "LEGACY_CREATION_SOURCES",
     "LEGACY_LOCAL_SOURCES",
     "NOT_CLIENT_LABELS",
+    "REPLY_SURFACES",
     "RETRY_HORIZON_S",
     "STEERING",
     "OwnerRule",
@@ -71,18 +72,17 @@ def admission_fingerprint(*, canonical_target: str, payload: Any) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
+REPLY_SURFACES = frozenset({"desktop", "cli", "tui"})
+
+
 def retry_input(payload: Any) -> Any:
-    """The part of a session input payload that is its exact-retry identity: the payload without the
-    owner's ``surface_v1.client`` stamp (and without ``surface_v1`` when nothing else is left in it).
-    The stamp names the connection that sent the request, and an app updated between a send and its
-    retry is still the same request. The host's monotonic arrival stamp is also metadata, not
-    identity. The stored payload keeps both stamps; the first admitted timestamp wins on retry."""
-    if not isinstance(payload, dict):
+    """An upgrade between send and retry can change both the owner's client stamp and the
+    negotiated fields (reply format, ``hud_origin``). Keep the first admission's values but omit them from its digest.
+    HUD and live voice carry distinct user intent and still participate in the comparison."""
+    surface = payload.get("surface_v1") if isinstance(payload, dict) else None
+    if not isinstance(surface, dict) or not surface:
         return payload
-    if "ingress_arrival_v1" in payload:
-        payload = {key: value for key, value in payload.items() if key != "ingress_arrival_v1"}
-    surface = payload.get("surface_v1")
-    if not isinstance(surface, dict) or "client" not in surface:
-        return payload
-    rest = {key: value for key, value in surface.items() if key != "client"}
+    rest = {key: value for key, value in surface.items() if key not in ("client", "hud_origin")}
+    if rest.get("surface") in REPLY_SURFACES:
+        del rest["surface"]
     return {key: value for key, value in payload.items() if key != "surface_v1"} | ({"surface_v1": rest} if rest else {})

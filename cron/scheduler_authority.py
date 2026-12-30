@@ -8,85 +8,31 @@ import json
 import signal
 import threading
 import uuid
+from typing import Any
 
 
 class CronExecutionUnknown(RuntimeError):
     """The owner may have accepted this fire; never book it as failed or re-fire."""
 
 
-def _run_sync(make_coro):
-    """Run ``make_coro()`` to completion from synchronous code and return its result.
+def job_executes_in_gateway(job: dict) -> bool:
+    """Whether *job*'s work runs inside the gateway process via ``run_canonical_job``.
 
-    With no event loop running in this thread this is plain ``asyncio.run``. A caller that already
-    runs a loop here (an agent turn in a kanban worker or ``hermes chat -q`` calling
-    ``cronjob(action='run')``) cannot nest ``asyncio.run``, so the coroutine runs on a fresh loop in
-    a one-worker thread while this thread waits, in the caller's context so the profile ContextVars
-    (home override, cron store) carry over. The coroutine is created only on the loop that runs it,
-    so no unstarted coroutine is left behind and a RuntimeError raised by the coroutine itself is
-    never mistaken for the nesting refusal.
-
-    If the wait is interrupted (Ctrl-C, including the first one under ``asyncio.run``), the worker's
-    task is cancelled, as ``asyncio.run`` cancels its own on SIGINT: an admitted fire is left to
-    receipt reconciliation, and no thread keeps observing a run that the interpreter would then
-    wait on at exit.
+    Only script-only jobs (``no_agent=True``) execute inside an external worker process; every
+    other job submits its turn back to the gateway over RPC, so a gateway restart ends the fire
+    even when the observing worker owns its own transient systemd scope.
     """
-    try:
-        asyncio.get_running_loop()
-        nested = True
-    except RuntimeError:
-        nested = False
-    if not nested:  # outside the handler, so the coroutine's own errors carry no probe context
-        return asyncio.run(make_coro())
+    return not bool(job.get("no_agent"))
 
-    lock = threading.Lock()
-    state = {'abandoned': False, 'loop': None, 'task': None}
 
-    async def main():
-        with lock:
-            if state['abandoned']:
-                raise asyncio.CancelledError
-            state['loop'], state['task'] = asyncio.get_running_loop(), asyncio.current_task()
-        return await make_coro()
+def external_worker_is_restart_safe(job: dict, dispatch_mode: str) -> bool:
+    """True only when the worker owns its own scope AND executes *job* outside the gateway."""
+    return dispatch_mode == "scoped" and not job_executes_in_gateway(job)
 
-    def abandon():
-        with lock:
-            state['abandoned'] = True
-            loop, task = state['loop'], state['task']
-        if task is not None:
-            with contextlib.suppress(RuntimeError):  # the loop closed meanwhile
-                loop.call_soon_threadsafe(task.cancel)
 
-    # ``asyncio.run``'s own SIGINT handler only queues a cancel for the caller's task on the first
-    # Ctrl-C, which this blocked thread could never run. While the main thread waits, a Ctrl-C
-    # cancels the worker first and then reaches whichever handler was installed before, so the
-    # caller's turn still ends exactly as that handler decides (a cancel, or KeyboardInterrupt).
-    previous = None
-    pool = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix='cron-sync')
-    future = None
-    try:
-        if threading.current_thread() is threading.main_thread():
-            installed = signal.getsignal(signal.SIGINT)
-            if callable(installed):
-                def on_sigint(signum, frame):
-                    abandon()
-                    installed(signum, frame)
-                with contextlib.suppress(ValueError):  # not the main interpreter: plain wait
-                    signal.signal(signal.SIGINT, on_sigint)
-                    previous = installed
-        # Submission sits inside the guard: an interrupt landing between queueing the worker and
-        # waiting on it still marks it abandoned, so a worker that has not started never runs.
-        future = pool.submit(contextvars.copy_context().run, lambda: asyncio.run(main()))
-        return future.result()
-    except BaseException:
-        if future is None or not future.done():
-            abandon()
-            if future is not None:
-                concurrent.futures.wait([future], timeout=5)
-        raise
-    finally:
-        if previous is not None:
-            signal.signal(signal.SIGINT, previous)
-        pool.shutdown(wait=False)
+def external_worker_work_label(job: dict) -> str:
+    """Log description of where an external worker's job actually executes."""
+    return "gateway (a restart ends this fire)" if job_executes_in_gateway(job) else "worker"
 
 
 def journal_path(job_id, request_id):
@@ -132,7 +78,15 @@ def _lift_pause(job_id, pause):
             pass
 
 
-def run_canonical_job(job, *, extra_prompt=None, cancel_event=None, execution_id=None):
+def run_canonical_job(job, *, extra_prompt=None, cancel_event=None, execution_id=None, pregate=None, booked=None):
+    """Admit and observe one agent fire.
+
+    ``pregate()`` -> ``(early_result, prepared)``: the firer's gates (cron/scheduler_pregate.py), run
+    only for a fresh identity and only once the owner receiving this submission affirms it consumes
+    forwarded output (in-process owner, or ``consumes_prepared`` on this connection's ``recover``).
+    An early result returns with nothing admitted; ``prepared`` rides the journal record, outside
+    params. ``booked``: the result a finished ledger identity already booked; such an identity is
+    only observed (its existing admission) and never submitted again."""
     from gateway.session_cron import owner_for_home, operation
     from hermes_cli.gateway_client import connect_gateway
     from hermes_constants import get_hermes_home
@@ -146,7 +100,7 @@ def run_canonical_job(job, *, extra_prompt=None, cancel_event=None, execution_id
               'extra_prompt': extra_prompt}
     root = get_hermes_home() / 'cron' / 'admissions'
     journal = journal_path(params['job_id'], params['request_id'])
-    record = {'params': params, 'receipt': None}
+    record: dict[str, Any] = {'params': params, 'receipt': None}
     if journal.exists():
         record = json.loads(journal.read_text(encoding='utf-8-sig'))
         if record['params'] != params:
@@ -163,8 +117,19 @@ def run_canonical_job(job, *, extra_prompt=None, cancel_event=None, execution_id
         # write (file and directory) waits in a worker, and still completes before the next step.
         await asyncio.to_thread(write_journal)
 
+    def gate(prepared_now):
+        early, prepared = prepared_now
+        if early is None:
+            record['prepared'] = prepared
+        return early
+
     async def observe(call):
         nonlocal attempted
+        if booked is not None:
+            state = await call('recover', params)
+            if state['status'] == 'missing':
+                return tuple(record.get('refusal') or booked)
+            return await poll(call, {'session_id': state['session_id'], 'admission_id': state['admission_id']})
         attempted = True
         await save()
         try:
@@ -190,6 +155,9 @@ def run_canonical_job(job, *, extra_prompt=None, cancel_event=None, execution_id
                 raise
         record['receipt'] = receipt
         await save()
+        return await poll(call, receipt)
+
+    async def poll(call, receipt):
         delay, progress = .1, None
         while True:
             if cancel_event is not None and cancel_event.is_set():
@@ -204,6 +172,8 @@ def run_canonical_job(job, *, extra_prompt=None, cancel_event=None, execution_id
                 await asyncio.to_thread(touch_execution_progress, request_id)
             if state['status'] == 'terminal':
                 job.update(state.get('job_flags') or {})
+                # The run's own session holds its answer; delivery names it (see _deliver_result).
+                job['_run_session_id'] = receipt.get('session_id')
                 return tuple(state['result'])
             if state['status'] == 'unknown':
                 raise CronExecutionUnknown('unknown_execution: cron admission was not replayed')
@@ -212,7 +182,24 @@ def run_canonical_job(job, *, extra_prompt=None, cancel_event=None, execution_id
 
     async def remote():
         async with connect_gateway() as client:
-            return await observe(lambda op, data: client.rpc('cron.' + op, **data))
+            async def call(op, data):
+                return await client.rpc('cron.' + op, **data)
+            if pregate is not None and not attempted and booked is None:
+                # Negotiated on the connection that will receive the submission: an owner that does
+                # not affirm it reads forwarded output would run the gates again, so it gets none.
+                # A fresh nonce in a marker beside this journal; an owner that echoes it reads this journal.
+                marker, nonce = journal.with_suffix('.pregate'), uuid.uuid4().hex
+                marker.parent.mkdir(parents=True, exist_ok=True)
+                marker.write_text(nonce, encoding='utf-8')
+                try:
+                    probe = await call('recover', params)
+                finally:
+                    marker.unlink(missing_ok=True)
+                if probe.get('status') == 'missing' and probe.get('consumes_prepared') == nonce:
+                    early = gate(await asyncio.to_thread(pregate))
+                    if early is not None:
+                        return tuple(early)
+            return await observe(call)
 
     try:
         if owner is not None:
@@ -223,6 +210,10 @@ def run_canonical_job(job, *, extra_prompt=None, cancel_event=None, execution_id
                 current = None
             if current is loop:
                 raise RuntimeError('cron synchronous execution must run off the owner event loop')
+            if pregate is not None and not attempted and booked is None:
+                early = gate(pregate())  # this process's own owner reads forwarded output
+                if early is not None:
+                    return tuple(early)
             return asyncio.run_coroutine_threadsafe(
                 observe(lambda op, data: operation(authority, op, data)), loop).result()
         return _run_sync(remote)
@@ -231,6 +222,25 @@ def run_canonical_job(job, *, extra_prompt=None, cancel_event=None, execution_id
             raise CronExecutionUnknown(f'Cron execution unverified; reconcile {journal}: {exc}') from exc
         error = f'{error_type_name(exc)}: {exc}'
         return False, f'# Cron Job: {job["id"]} (FAILED)\n\n{error}\n', '', error
+
+def _retire_deleted_job(state, params, journal):
+    """Retire the admission of a job deleted before its receipt was recovered, publishing nothing.
+
+    The live tail refuses a deleted job's output and delivery through its fire-claim fence, and
+    lets them through only for a run that removed its own record (``self_removal_delivery_allowed``,
+    a marker local to that run). Recovery fences on no claim and is never that run, so a missing
+    record means the operator deleted the job: saving would re-create the output directory
+    ``remove_job`` deleted and delivering would announce a job that no longer exists."""
+    from cron.executions import recover_receipted_execution
+    from cron.jobs import get_job
+    if state['status'] not in {'missing', 'terminal'} or get_job(params['job_id']) is not None:
+        return False
+    if state['status'] == 'terminal':
+        recover_receipted_execution(params['request_id'], params['job_id'], success=False,
+                                    error='Cron job removed before its result was recovered')
+    journal.unlink(missing_ok=True)
+    return True
+
 
 def reconcile_pending(*, allow_connect=True):
     """Observe prepared fires; never submit missing or interrupted work.
@@ -244,7 +254,7 @@ def reconcile_pending(*, allow_connect=True):
     from cron.executions import FIRER_FINISHED_STATES, execution_owner_live, get_execution
     from cron.jobs import get_job, pause_job
     from cron.scheduler import (_RunDelivery, _FireOwnership, _apply_agent_failure_marker,
-                                _save_compose_deliver)
+                                _fire_secret_scope, _save_compose_deliver)
     from cron.scheduler_bookkeeping import fail_empty_response, finish_completed_run
     from utils import atomic_json_write
     import logging
@@ -280,14 +290,13 @@ def reconcile_pending(*, allow_connect=True):
                 if owner is not None:
                     state = asyncio.run_coroutine_threadsafe(observe(), owner[1]).result(timeout=20)
                 else:
-                    state = _run_sync(observe)
+                    state = asyncio.run(observe())
+            if _retire_deleted_job(state, params, journal):
+                continue
             if state['status'] == 'missing':
                 # The owner holds no admission for this fire: a definite non-admission, booked as
                 # the same failed run the in-submit refusal books. Only ``unknown`` pauses.
                 current = get_job(params['job_id'])
-                if current is None:
-                    journal.unlink(missing_ok=True)
-                    continue
                 error = 'Cron admission missing: the owner never admitted this fire'
                 state = {'status': 'terminal', 'job': current,
                          'result': [False, f'# Cron Job: {params["job_id"]} (FAILED)\n\n{error}\n', '', error]}
@@ -300,6 +309,7 @@ def reconcile_pending(*, allow_connect=True):
             success, output, answer, error = state['result']
             job = dict(state['job'], **(state.get('job_flags') or {}))
             job['execution_id'] = params['request_id']
+            job['_run_session_id'] = state.get('session_id')
             # The same result verdicts as the ordinary tail: an agent-declared [CRON_FAILURE] and a
             # blank answer are failures, whichever process books them.
             success, error, declared = _apply_agent_failure_marker(job, success, error, answer)
@@ -307,9 +317,14 @@ def reconcile_pending(*, allow_connect=True):
             # The canonical receipt supplies the result; a dead scheduler's fire claim does not
             # authorize replay and must not prevent finishing its durable bookkeeping.
             fence = _FireOwnership(dict(job, fire_claim=None))
-            _save_compose_deliver(delivery, fence, answer, output, adapters=None, loop=None,
-                                 verbose=False, execution_token=None)
-            fail_empty_response(delivery, answer)
+            # The fire body resolves delivery inside the firing profile's secret scope
+            # (_install_fire_secret_scope); recovery runs on the tick path, which installs none, so
+            # the recovery tail must bind the same scope itself: the delivery lookup reads
+            # <PLATFORM>_HOME_CHANNEL through get_secret and fails closed under multiplexing (#151918).
+            with _fire_secret_scope():
+                _save_compose_deliver(delivery, fence, answer, output, adapters=None, loop=None,
+                                     verbose=False, execution_token=None)
+                fail_empty_response(delivery, answer)
             if finish_completed_run(delivery, None, params['request_id'], recovered=True):
                 _lift_pause(params['job_id'], record.get('pause_recorded'))
         except Exception:

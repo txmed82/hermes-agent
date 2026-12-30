@@ -2,9 +2,9 @@ import { BrowserWindow, ipcMain, Notification } from 'electron'
 
 import { createEventDeduper } from './event-dedupe'
 import { resolveNotificationAction } from './notification-actions'
-import { createLinuxNotifications } from './notification-linux'
-import { createNotificationRegistry, type NotificationOrigin } from './notification-registry'
-import { DISMISSIBLE_NOTIFICATION_KINDS, type HermesNotification, type NotificationDismissal } from './notification-types'
+import type { createLinuxNotifications } from './notification-linux'
+import { createNotificationRegistry } from './notification-registry'
+import type { HermesNotification } from './notification-types'
 
 interface NotificationHost {
   getMainWindow: () => BrowserWindow | null
@@ -69,9 +69,36 @@ export function registerNativeNotifications({
   const dedupeIntervalMs = 1000
   const isDuplicateNotification = createEventDeduper(dedupeIntervalMs)
   const deliveries = new Map<string, Promise<boolean>>()
-  const linux = platform === 'linux' ? createLinuxNotifications() : undefined
-  const notifications = createNotificationRegistry({ releaseOnClose: Boolean(linux) })
-  const supported = () => Boolean(linux) || Notification.isSupported()
+  const isLinux = platform === 'linux'
+  let linuxController: ReturnType<typeof createLinuxNotifications> | undefined
+  let linuxControllerPromise: Promise<ReturnType<typeof createLinuxNotifications>> | undefined
+  let disposed = false
+
+  const getLinuxNotifications = (): Promise<ReturnType<typeof createLinuxNotifications>> => {
+    if (!linuxControllerPromise) {
+      linuxControllerPromise = import('./notification-linux').then(
+        ({ createLinuxNotifications: create }) => {
+          const controller = create()
+          linuxController = controller
+
+          if (disposed) {
+            controller.dispose()
+          }
+
+          return controller
+        },
+        error => {
+          linuxControllerPromise = undefined
+          throw error
+        }
+      )
+    }
+
+    return linuxControllerPromise
+  }
+
+  const notifications = createNotificationRegistry({ releaseOnClose: isLinux })
+  const supported = () => isLinux || Notification.isSupported()
 
   ipcMain.handle('hermes:notify', async (event, payload: HermesNotification) => {
     // The source renderer owns runtime bindings and plugin callbacks.
@@ -82,10 +109,15 @@ export function registerNativeNotifications({
       return false
     }
 
-    // Peer renderers share one OS notification for the same event.
-    const key = `${payload?.kind ?? ''}:${payload?.sessionId ?? payload?.tag ?? ''}`
+    // Peer renderers share one OS notification for the same event, or for every
+    // event that names the same coalesce key (one full disk, N failing chats).
+    const key = payload?.coalesceKey || `${payload?.kind ?? ''}:${payload?.sessionId ?? payload?.tag ?? ''}`
+    const dedupeTtlMs =
+      typeof payload?.coalesceTtlMs === 'number' && payload.coalesceTtlMs > 0
+        ? payload.coalesceTtlMs
+        : dedupeIntervalMs
 
-    if (isDuplicateNotification(key)) {
+    if (isDuplicateNotification(key, Date.now(), dedupeTtlMs)) {
       return deliveries.get(key) ?? false
     }
 
@@ -100,80 +132,77 @@ export function registerNativeNotifications({
       actions: actions.map(action => ({ type: 'button' as const, text: String(action?.text || '') }))
     }
 
-    const notification = linux ? linux.create(options) : new Notification(options)
+    // Register the shared delivery promise synchronously before any async import so
+    // concurrent peer renderers on the first Linux toast await the same outcome.
+    const delivery = (async () => {
+      const notification = isLinux ? (await getLinuxNotifications()).create(options) : new Notification(options)
 
-    notification.on('click', () => {
-      const window = targetWindow()
+      notification.on('click', () => {
+        const window = targetWindow()
 
-      if (!window || window.isDestroyed()) {
-        return
-      }
-
-      focusWindow(window)
-
-      const focusSessionId = payload?.focusSessionId || payload?.sessionId
-
-      if (focusSessionId) {
-        window.webContents.send('hermes:focus-session', focusSessionId)
-      }
-
-      if (payload?.activate || payload?.notifyId) {
-        window.webContents.send('hermes:notification-activate', {
-          activate: payload?.activate,
-          notifyId: window === sourceWindow ? payload?.notifyId : undefined,
-          tag: payload?.tag
-        })
-      }
-    })
-    notification.on('action', (actionEvent, index) => {
-      const window = targetWindow()
-
-      if (!window || window.isDestroyed()) {
-        return
-      }
-
-      const action = resolveNotificationAction(actions, actionEvent, index)
-
-      if (!action?.id) {
-        return
-      }
-
-      if (payload?.sessionId && !payload?.notifyId && !payload?.activate) {
-        // Runtime actions belong to the source renderer, never the fallback.
-        if (window !== sourceWindow) {
+        if (!window || window.isDestroyed()) {
           return
         }
 
-        window.webContents.send('hermes:notification-action', { sessionId: payload.sessionId, actionId: action.id })
+        focusWindow(window)
 
-        return
-      }
+        const focusSessionId = payload?.focusSessionId || payload?.sessionId
 
-      focusWindow(window)
-      window.webContents.send('hermes:notification-activate', {
-        actionId: action.id,
-        activate: action.activate || payload?.activate,
-        notifyId: window === sourceWindow ? payload?.notifyId : undefined,
-        tag: payload?.tag
-      })
-    })
-
-    // Only a notification that names its stored session can be closed for it later.
-    const origin: NotificationOrigin | undefined = payload?.focusSessionId
-      ? {
-          kind: payload.kind ?? '',
-          rowId: isRowId(payload.rowId) ? payload.rowId : null,
-          storedSessionId: payload.focusSessionId
+        if (focusSessionId) {
+          window.webContents.send('hermes:focus-session', focusSessionId)
         }
-      : undefined
 
-    notifications.retain(notification, origin)
+        if (payload?.activate || payload?.notifyId) {
+          window.webContents.send('hermes:notification-activate', {
+            activate: payload?.activate,
+            notifyId: window === sourceWindow ? payload?.notifyId : undefined,
+            tag: payload?.tag
+          })
+        }
+      })
+      notification.on('action', (actionEvent, index) => {
+        const window = targetWindow()
 
-    // The toast is transient; flash the taskbar/dock entry until the window is focused.
-    requestAttention(targetWindow())
+        if (!window || window.isDestroyed()) {
+          return
+        }
 
-    // Peers share the actual outcome, including pending/failed Linux delivery.
-    const delivery = Promise.resolve(notification.show()).then(result => result !== false)
+        const action = resolveNotificationAction(actions, actionEvent, index)
+
+        if (!action?.id) {
+          return
+        }
+
+        if (payload?.sessionId && !payload?.notifyId && !payload?.activate) {
+          // Runtime actions belong to the source renderer, never the fallback.
+          if (window !== sourceWindow) {
+            return
+          }
+
+          window.webContents.send('hermes:notification-action', { sessionId: payload.sessionId, actionId: action.id })
+
+          return
+        }
+
+        focusWindow(window)
+        window.webContents.send('hermes:notification-activate', {
+          actionId: action.id,
+          activate: action.activate || payload?.activate,
+          notifyId: window === sourceWindow ? payload?.notifyId : undefined,
+          tag: payload?.tag
+        })
+      })
+      notifications.retain(notification)
+
+      // The toast is transient; flash the taskbar/dock entry until the window is focused.
+      requestAttention(targetWindow())
+
+      // Peers share the actual outcome, including pending/failed Linux delivery.
+      const result = await Promise.resolve(notification.show())
+
+      return result !== false
+    })()
+
     deliveries.set(key, delivery)
 
     if (origin) {
@@ -184,18 +213,18 @@ export function registerNativeNotifications({
       if (deliveries.get(key) === delivery) {
         deliveries.delete(key)
       }
-    }, dedupeIntervalMs).unref()
+    }, dedupeTtlMs).unref()
 
     return delivery
   })
   // Read-only, so the renderer can tell ahead of time whether `hermes:notify` could show anything.
   // Linux asks the session bus for a notification service each time it is asked.
-  ipcMain.handle('hermes:notify:supported', () => (linux ? linux.available() : supported()))
-  ipcMain.handle('hermes:notify:dismiss', (_event, request: unknown) => {
-    const matches = dismissalMatch(request)
+  ipcMain.handle('hermes:notify:supported', () => (isLinux ? getLinuxNotifications().then(linux => linux.available()) : supported()))
 
-    return matches ? notifications.dismiss(matches) : 0
-  })
-
-  return { dispose: () => linux?.dispose() }
+  return {
+    dispose: () => {
+      disposed = true
+      linuxController?.dispose()
+    }
+  }
 }

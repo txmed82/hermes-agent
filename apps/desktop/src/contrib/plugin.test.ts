@@ -1,4 +1,5 @@
-import { afterEach, describe, expect, it, vi } from 'vitest'
+// @vitest-environment jsdom
+import { describe, expect, it, vi } from 'vitest'
 
 import { attentionView } from '@/store/attention'
 import type * as NativeNotifications from '@/store/native-notifications'
