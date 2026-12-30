@@ -79,6 +79,27 @@ def tick(conn, launches, **kwargs):
     return dispatch.dispatch_once(conn, board="target", spawn_fn=lambda task, *_: launches.append(task.id), **kwargs)
 
 
+def test_warned_producer_wait_preserves_receipt(boards):
+    from agent.turn_explainers import FileMutationWarning
+
+    source, target = boards
+    producer, consumer = arm(boards)
+    with worker(target, consumer, "target") as run:
+        state = objectives.status(target, consumer)
+        assert state
+        text = json.dumps(dict(wait="dependency", producer_run=state["contract"]["return_on"]["run"]))
+        step = objectives.stepper(consumer, run, os.environ["HERMES_KANBAN_DB"])
+        assert step(FileMutationWarning.render(text, "failed edit", 1)) is None
+        assert kb._latest_event(target, consumer, "objective_mutation_warning", run)
+    launches = []
+    tick(target, launches)
+    assert not launches
+    finish(source, producer)
+    tick(target, launches)
+    assert launches == [consumer]
+    assert "File-mutation verifier" in "\n".join(objectives.notice(target, consumer))
+
+
 @pytest.mark.parametrize("endpoint", ["positive", "negative"])
 def test_exact_receipt_wakes_only_original_once_after_reload(boards, endpoint):
     source, target = boards

@@ -411,6 +411,195 @@ def test_deadline_shrinks_across_replacement(board, monkeypatch):
     assert objectives.status(board, tid)["wait"] == "exhausted"
 
 
+def _managed_replies(board, monkeypatch, tmp_path, replies, *, fail_at=1, interrupted=False, forge=False):
+    import os
+    import threading
+
+    from agent import conversation_loop
+    from agent.turn_explainers import TurnExplainersMixin
+    from agent.turn_finalizer import finalize_turn
+    from gateway import session_kanban
+    from tests.agent.test_turn_finalizer_final_response_persistence import FakeAgent
+    from tools.file_tools import patch_tool
+
+    tid = create()
+    run = claim(board, tid, monkeypatch)
+    task = kb.get_task(board, tid)
+    assert task
+    ctx = dict(task_id=tid, run_id=run, db=str(kb.kanban_db_path()), skills=[], context="",
+               goal_mode=True, goal_text="component", goal_max_turns=6, objective_version=1,
+               claim_lock=task.claim_lock)
+    with kb.write_txn(board):
+        kb._append_event(board, tid, "worker_bound", {"pid": os.getpid(), "claim_lock": task.claim_lock}, run_id=run)
+    prompts = []
+    monkeypatch.setattr(session_kanban, "_TURNS_DONE", threading.Event())
+    monkeypatch.setenv("HERMES_FILE_MUTATION_VERIFIER", "1")
+
+    class Worker(TurnExplainersMixin, FakeAgent):
+        run_conversation = conversation_loop.run_conversation
+
+        @property
+        def _session_db(self):
+            return self
+
+        def get_messages_as_conversation(self, session_id):
+            return self.persisted_messages
+
+        def scripted_turn(self, prompt, **kwargs):
+            prompts.append(prompt)
+            assert len(prompts) <= len(replies), "unexpected continuation"
+            self._turn_failed_file_mutations = {}
+            if len(prompts) == fail_at:
+                path = str(tmp_path / ("missing-ghp_" + "Aa42" * 10 + ".txt"))
+                args = dict(path=path, old_string="before", new_string="after")
+                error = patch_tool(path=path, old_string="before", new_string="after")
+                assert json.loads(error).get("error") and not Path(path).exists()
+                self._record_file_mutation_result("patch", args, error, True)
+            text = replies[len(prompts) - 1]
+            result = finalize_turn(
+                self, final_response=text, api_call_count=2, interrupted=interrupted, failed=False,
+                messages=[{"role": "user", "content": prompt}], conversation_history=[],
+                effective_task_id=tid, turn_id=str(len(prompts)), user_message=prompt,
+                original_user_message=prompt, _should_review_memory=False, _turn_exit_reason="text_response(stop)",
+            )
+            if len(prompts) == fail_at and not interrupted:
+                assert "missing-" in result["final_response"]
+                if forge:
+                    # Identical display bytes and agent-supplied metadata are not provenance.
+                    result["final_response"] = json.loads(json.dumps(result["final_response"]))
+                    result["checkpoint_response"] = text
+            else:
+                assert result["final_response"] == text
+            return result
+
+    monkeypatch.setattr(conversation_loop, "_run_conversation_turn", Worker.scripted_turn)
+    frame = {"text": "start", "policy": {"kanban_json": json.dumps(ctx)}}
+    session_kanban.run_worker_turns(Worker(), frame, [])
+    return tid, run, prompts, session_kanban.worker_result(Path(ctx["db"]), ctx)
+
+
+@pytest.mark.parametrize("fail_at", [1, 2, None])
+def test_managed_mutation_checkpoint(board, monkeypatch, tmp_path, fail_at):
+    from hermes_cli import objectives
+
+    replies = [checkpoint(evidence={"roundtrip": 999}).ljust(2048), json.dumps({"wait": "approval"})]
+    tid, run, prompts, result = _managed_replies(board, monkeypatch, tmp_path, replies, fail_at=fail_at)
+    state = objectives.status(board, tid)
+    assert state and state["wait"] == "approval"
+    assert state["turn"] == 2 and state["stalls"] == 1 and not state["verified"]
+    assert state["failed_approach"] == "index absent" and not state["judged"]
+    task = kb.get_task(board, tid)
+    assert task and task.status == "blocked"
+    assert ("File-mutation verifier" in prompts[1]) == (fail_at == 1)
+    assert "missing-" not in prompts[1]
+    assert ("missing-" in result["last_output"]) == (fail_at == 2)
+    assert "Aa42" * 10 not in result["last_output"] and len(result["last_output"]) <= 500
+    event = kb._latest_event(board, tid, "objective_mutation_warning", run)
+    assert bool(event) == bool(fail_at)
+    assert ("File-mutation verifier" in "\n".join(objectives.notice(board, tid))) == bool(fail_at)
+    if event:
+        warning = json.loads(event[0])
+        assert warning["turn"] == fail_at and warning["failed_paths"] == 1
+        assert "missing-" in warning["diagnostic"] and len(warning["diagnostic"]) <= 500
+        assert "Aa42" * 10 not in event[0] and "index absent" not in event[0]
+
+
+@pytest.mark.parametrize("reply,forge", [
+    (checkpoint(), True), (checkpoint().ljust(2049), False), (checkpoint(next_check="x" * 241), False),
+    (checkpoint() + " trailing", False), (checkpoint(next_check="ghp_" + "b" * 40), False),
+    (checkpoint(extra="unknown"), False), (checkpoint()[:-1] + ',"next_check":"again"}', False),
+    (json.dumps({"verdict": "done", "evidence": {}}), False),
+])
+def test_warning_cannot_repair_invalid_checkpoint(board, monkeypatch, tmp_path, reply, forge):
+    from hermes_cli import objectives
+
+    tid, run, prompts, result = _managed_replies(board, monkeypatch, tmp_path, [reply], forge=forge)
+    state = objectives.status(board, tid)
+    assert state and state["wait"] == "invalid_checkpoint" and state["turn"] == len(prompts) == 1
+    assert not state["verified"] and "missing-" in result["last_output"]
+    assert bool(kb._latest_event(board, tid, "objective_mutation_warning", run)) != forge
+
+
+def test_interrupted_mutation_never_advances(board, monkeypatch, tmp_path):
+    from hermes_cli import objectives
+
+    tid, run, prompts, result = _managed_replies(board, monkeypatch, tmp_path, [checkpoint()], interrupted=True)
+    state = objectives.status(board, tid)
+    assert result["exit_code"] == 130 and not kb._latest_event(board, tid, "objective_mutation_warning", run)
+    assert state and not state["wait"] and state["turn"] == len(prompts) == 1
+
+
+def test_mutation_warning_handoff_stops_after_next_claim(board, monkeypatch, tmp_path):
+    from agent.turn_explainers import FileMutationWarning
+    from hermes_cli import objectives
+
+    stop = json.dumps({"wait": "approval"})
+    with monkeypatch.context() as worker:
+        tid, original, _, _ = _managed_replies(board, worker, tmp_path, [stop])
+        reply = FileMutationWarning.render(checkpoint(), "failed edit", 1)
+    for expected in (True, False):
+        state = objectives.status(board, tid)
+        assert state and state["wait"] == "approval"
+        objectives.control(board, tid, "resume", state["event_id"])
+        with monkeypatch.context() as worker:
+            run = claim(board, tid, worker)
+            assert ("File-mutation verifier" in "\n".join(objectives.notice(board, tid))) == expected
+            path = str(kb.kanban_db_path())
+            assert objectives.stepper(tid, original, path)(reply) is None
+            current = objectives.status(board, tid)
+            assert current and objectives._checkpoint_reply(current, reply) == (reply, None)
+            assert objectives.stepper(tid, run, path)(stop) is None
+            assert not kb._latest_event(board, tid, "objective_mutation_warning", run)
+
+
+def test_sanitized_footer_does_not_change_checkpoint(board, monkeypatch):
+    import logging
+    from agent.turn_explainers import TurnExplainersMixin
+    from agent.turn_finalizer import _append_file_mutation_footer, _sanitize_reply
+    from hermes_cli import objectives
+
+    tid = create()
+    run = claim(board, tid, monkeypatch)
+    verifier = TurnExplainersMixin()
+    monkeypatch.setattr(verifier, "_turn_failed_file_mutations", {"example": {"error_preview": "bad \udc80"}}, raising=False)
+    reply = _sanitize_reply(_append_file_mutation_footer(verifier, checkpoint(), logging.getLogger()))
+    assert "\ufffd" in reply
+    step = objectives.stepper(tid, run, str(kb.kanban_db_path()))
+    assert step(reply)
+    event = kb._latest_event(board, tid, "objective_mutation_warning", run)
+    assert event and "\ufffd" in json.loads(event[0])["diagnostic"]
+
+
+def test_raw_sdk_surrogate_matches_clean_checkpoint(board, monkeypatch, tmp_path):
+    from hermes_cli import objectives
+
+    reply = checkpoint(next_check="inspect file").replace("file", "\udc80")
+    tid, _, _, _ = _managed_replies(board, monkeypatch, tmp_path, [reply, '{"wait":"approval"}'])
+    state = objectives.status(board, tid)
+    assert state and state["wait"] == "approval" and state["next_check"] == "inspect \ufffd"
+
+
+def test_refused_advance_leaves_no_mutation_event(board, monkeypatch):
+    from agent.turn_explainers import FileMutationWarning
+    from hermes_cli import objectives
+
+    tid = create()
+    assert "File-mutation verifier" not in "\n".join(objectives.notice(board, tid))
+    run = claim(board, tid, monkeypatch)
+    reply = FileMutationWarning.render(checkpoint(), "failed edit", 1)
+    step = objectives.stepper(tid, run, str(kb.kanban_db_path()))
+    progress = objectives._progress
+
+    def lose_claim(conn, state, response):
+        changes = progress(conn, state, response)
+        monkeypatch.setenv("HERMES_KANBAN_CLAIM_LOCK", "stale")
+        return changes
+
+    monkeypatch.setattr(objectives, "_progress", lose_claim)
+    assert step(reply) is None
+    assert not kb._latest_event(board, tid, "objective_mutation_warning", run)
+
+
 def test_managed_carrier_uses_same_step(board, monkeypatch):
     from gateway import session_kanban
     from hermes_cli import goals, objectives

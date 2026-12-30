@@ -108,6 +108,38 @@ def _display_flag_enabled(agent, *, env_var: str, config_key: str, cache_attr: s
         return True
 
 
+class FileMutationWarning(str):
+    """Worker display text carrying the exact pre-footer reply in process only.
+
+    A JSON round trip or any rewrite yields plain text, never an instruction
+    to trust a field, parse a prefix or recover content from the transcript.
+    """
+
+    __slots__ = ("failed_paths", "footer", "owner", "reply")
+    owner: tuple[str, str]
+    reply: str
+    footer: str
+    failed_paths: int
+
+    @classmethod
+    def render(cls, reply: str, footer: str, failed_paths: int) -> str:
+        from agent.delegation_context import owned_kanban_task
+
+        # rstrip is presentation only. The full reply, including trailing
+        # whitespace, must count toward the same size limit as a clean turn.
+        display = reply.rstrip() + "\n\n" + footer
+        task = owned_kanban_task()
+        run = os.environ.get("HERMES_KANBAN_RUN_ID")
+        if not task or not run:
+            return display
+        warning = cls(display)
+        warning.owner = (task, run)
+        warning.reply = reply
+        warning.footer = footer
+        warning.failed_paths = failed_paths
+        return warning
+
+
 class TurnExplainersMixin:
     """File-mutation failure footer + turn-completion explainer (see module docstring)."""
 

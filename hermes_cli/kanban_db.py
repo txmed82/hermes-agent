@@ -3140,14 +3140,13 @@ def edit_task(
 def block_task(
     conn: sqlite3.Connection, task_id: str, *, reason: Optional[str] = None,
     kind: Optional[str] = None, expected_run_id: Optional[int] = None,
-    objective_return: Optional[int] = None,
+    objective_return: Optional[int] = None, objective_warning: Optional[str] = None,
 ) -> bool:
     """``running``/``ready`` -> ``blocked`` (or ``todo`` / ``triage``, see
     :func:`_route_block`). ``kind='dependency'`` with no incomplete parent is
     re-kinded to ``needs_input`` (sticky) so ``recompute_ready`` cannot
-    promote it into a context-free respawn. ``transient`` still counts
-    toward the loop breaker so a forever-flaky task escalates. True on any
-    transition.
+    promote it into a context-free respawn. ``transient`` counts toward
+    the loop breaker. True on any transition.
 
     An already-``blocked`` card that the failure breaker parked UNTYPED
     (``block_kind IS NULL``, no live run) is classified in place when *kind*
@@ -3235,7 +3234,8 @@ def block_task(
             conn, task_id, outcome="blocked", status="blocked", summary=reason, synthesize=bool(reason),
         )
         from hermes_cli import objectives
-        objectives.stopped(conn, task_id, "dependency" if requested_kind == "dependency" else "needs_input")
+        objectives.stopped(conn, task_id, "dependency" if requested_kind == "dependency" else "needs_input",
+                           warning=objective_warning)
         _append_event(conn, task_id, event_kind, payload, run_id=run_id)
         if grant:
             from hermes_cli import objective_returns

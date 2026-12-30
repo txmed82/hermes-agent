@@ -15,6 +15,7 @@ from typing import Any, Callable, List, Optional, Tuple
 from agent.codex_responses_adapter import _summarize_user_message_for_log
 from agent.delegation_context import is_dispatcher_owned_worker_context
 from agent.interrupt_control import interrupted_during_api_call_reason
+from agent.turn_explainers import FileMutationWarning
 from agent.turn_failure_copy import exit_reason_failure, stamp_failure
 from agent.context_compressor import _DB_PERSISTED_MARKER
 from session_rules.turns import flatten_message_text
@@ -442,6 +443,15 @@ def _log_turn_exit(agent, messages, final_response, api_call_count, _turn_exit_r
         logger.info(_diag_msg, *_diag_args)
 
 
+def _sanitize_reply(text: str) -> str:
+    sanitized = _sanitize_surrogates(text)
+    # A regex no-op can flatten an annotated str. Preserve provenance only
+    # when the displayed text survived unchanged, never across a rewrite.
+    if isinstance(text, FileMutationWarning) and sanitized == text:
+        return text
+    return sanitized
+
+
 def _append_file_mutation_footer(agent, final_response, logger):
     """Append the verifier advisory when ``write_file`` / ``patch`` calls failed and were
     never superseded by a successful write to the same path (surfaces over-claiming)."""
@@ -458,7 +468,11 @@ def _append_file_mutation_footer(agent, final_response, logger):
             _failed = agent._file_mutations_still_failed(_failed)
             footer = agent._format_file_mutation_failure_footer(_failed)
             if footer:
-                final_response = final_response.rstrip() + "\n\n" + footer
+                # The same Unicode repair as a clean reply, applied before
+                # composition so neither SDK text nor a filename loses the boundary.
+                final_response = FileMutationWarning.render(
+                    _sanitize_surrogates(final_response), _sanitize_surrogates(footer), len(_failed),
+                )
     except Exception as _ver_err:
         logger.debug("file-mutation verifier footer failed: %s", _ver_err)
     return final_response
@@ -869,7 +883,7 @@ def finalize_turn(
     # envelope encodes — on every provider (Ollama, NVIDIA NIM, …). Scrub once here, where model text leaves
     # the conversation loop, so every delivery surface receives valid Unicode.
     if isinstance(final_response, str):
-        final_response = _sanitize_surrogates(final_response)
+        final_response = _sanitize_reply(final_response)
 
     result = {
         "final_response": final_response,

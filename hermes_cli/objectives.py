@@ -222,11 +222,12 @@ def claimed(conn, tid, run_id):
               attachment_floor=floor)
 
 
-def stopped(conn, tid, wait):
+def stopped(conn, tid, wait, *, warning=None):
     state = status(conn, tid)
     if state:
         if not state["remaining_seconds"]:
             wait = "exhausted"
+        _record_mutation_warning(conn, state, warning)
         _save(conn, state, wait=state["wait"] or wait)
 
 
@@ -505,7 +506,7 @@ def _progress(conn, state, response):
     return dict(changes, **plan)
 
 
-def _commit_step(conn, state, changes, *, reserve):
+def _commit_step(conn, state, changes, *, reserve, warning=None):
     tid, run = state["task_id"], state["run_id"]
     with write_txn(conn):
         current = live(conn, tid, run)
@@ -513,16 +514,17 @@ def _commit_step(conn, state, changes, *, reserve):
             return None
         if reserve and not changes.get("wait"):
             changes.update(turn=current["turn"] + 1, judged=False)
+        _record_mutation_warning(conn, current, warning)
         _save(conn, current, **changes)
         return status(conn, tid)
 
 
-def _advance(conn, state, response):
+def _advance(conn, state, response, *, warning=None):
     changes = _progress(conn, state, response)
     if not changes.get("challenged"):
-        return _commit_step(conn, state, changes, reserve=True)
+        return _commit_step(conn, state, changes, reserve=True, warning=warning)
     # Charge the single challenge before leaving SQLite, even across crashes.
-    pending = _commit_step(conn, state, changes, reserve=False)
+    pending = _commit_step(conn, state, changes, reserve=False, warning=warning)
     if not pending:
         return None
     reply = _ask(pending, _CHALLENGE, failed_approach=pending["failed_approach"],
@@ -572,19 +574,48 @@ def _stop_reason(wait, state, response=None):
     return reason
 
 
+_MUTATION_WARNING = ("File-mutation verifier: a previous edit failed. Do not count it as applied. "
+                     "See the objective_mutation_warning event and check the file read-only.")
+
+
+def _checkpoint_reply(state, response):
+    from agent.turn_explainers import FileMutationWarning
+
+    if isinstance(response, FileMutationWarning) and response.owner == (state["task_id"], str(state["run_id"])):
+        return response.reply, response
+    return response, None
+
+
+def _record_mutation_warning(conn, state, warning):
+    """Called inside the accepted step or verified dependency transaction.
+
+    Stops (including invalid_checkpoint) consume a state transition too.
+    Only the host footer is recorded, redacted before bounding like worker_result.
+    """
+    if warning is None:
+        return
+    _, bound = _checkpoint_reply(state, warning)
+    if bound is not None:
+        kb._append_event(conn, state["task_id"], "objective_mutation_warning",
+                         {"turn": state["turn"], "failed_paths": bound.failed_paths,
+                          "diagnostic": kb.redact_review_value(bound.footer)[:500]}, run_id=state["run_id"])
+
+
 def stepper(tid, run, db_path):
     def step(response):
         if not db_path or not run or not Path(db_path).is_file():
             return None
         with connect_closing(Path(db_path)) as conn:
+            warning = None
             state = live(conn, tid, run)
             if state:
+                response, warning = _checkpoint_reply(state, response)
                 condition = state["contract"].get("return_on", {})
                 if condition.get("kind") == "verified_producer" and _requests_return(response, condition):
                     kb.block_task(conn, tid, reason="objective: verified producer required", kind="dependency",
-                                  expected_run_id=run, objective_return=state["event_id"])
+                                  expected_run_id=run, objective_return=state["event_id"], objective_warning=warning)
                     return None
-                state = _advance(conn, state, response)
+                state = _advance(conn, state, response, warning=warning)
             if not state or state["wait"] or not state["remaining_seconds"]:
                 current = status(conn, tid)
                 if current and current["run_id"] == run:
@@ -594,7 +625,8 @@ def stepper(tid, run, db_path):
                         kb.block_task(conn, tid, reason=_stop_reason(wait, current, rejected),
                                       kind="needs_input", expected_run_id=run)
                 return None
-            return ("Test this hypothesis within the original constraints, read only. No retry of uncertain writes. "
+            prefix = _MUTATION_WARNING + "\n" if warning is not None else ""
+            return (prefix + "Test this hypothesis within the original constraints, read only. No retry of uncertain writes. "
                     f"Complete with fresh evidence or return another checkpoint as JSON only. {CHECKPOINT_LIMITS} "
                     + json.dumps({k: state[k] for k in ("hypothesis", "next_check", "remaining_turns", "remaining_seconds")}))
     return step
@@ -602,8 +634,18 @@ def stepper(tid, run, db_path):
 
 def notice(conn, tid):
     state = status(conn, tid)
+    if not state:
+        raise ValueError("objective: no such objective")
     condition = state["contract"].get("return_on", {})
     instructions = []
+    # Carry a diagnostic to the next claimant, not to every future attempt.
+    warning = conn.execute(
+        "SELECT run_id FROM task_events WHERE task_id=? AND kind='objective_mutation_warning' "
+        "AND run_id IN (SELECT id FROM task_runs WHERE task_id=? ORDER BY started_at DESC, id DESC LIMIT 2) "
+        "ORDER BY id DESC LIMIT 1", (tid, tid),
+    ).fetchone()
+    if warning:
+        instructions.append(f"Run {warning[0]}: {_MUTATION_WARNING}")
     if state["contract"].get("lane") == "build" and state["attempt_sha256"]:
         instructions.append("Use the exact same-repository branch objective/" + state["attempt_sha256"] +
                             ". Require the approved merge gate; submit metadata.published_pr on the merged change.")
