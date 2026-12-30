@@ -174,6 +174,19 @@ def test_the_vault_attach_leaves_the_frame_routing_table_alone(env):
         assert all(f.cdp_session_id != vault_sid for f in sup._frames.values())
 
 
+def test_a_navigation_on_the_vault_session_is_counted_but_not_routed(env):
+    """The vault's card-frame session reports the frame's documents (counted for the keystroke check)
+    but never becomes the session ``browser_cdp(frame_id=)`` routes the frame through."""
+    sup, cdp = env
+    _checkout(cdp)
+    sup.child_frames(sup.current_page_session(), SHOP, (STRIPE,))
+    vault_sid = next(s for s, t in cdp.sessions.items() if t == "O1")
+    _navigated(sup, cdp, vault_sid, {"id": "O1", "url": STRIPE + "/next", "securityOrigin": STRIPE, "parentId": "main"})
+    with sup._state_lock:
+        assert sup._frame_navs["O1"] == 1
+        assert all(f.cdp_session_id != vault_sid for f in sup._frames.values())
+
+
 def test_frame_scripts_go_to_the_frame(env):
     sup, cdp = env
     _checkout(cdp)
