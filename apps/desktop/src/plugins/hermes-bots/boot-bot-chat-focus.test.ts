@@ -186,6 +186,30 @@ describe('boot restore of the selected bot’s Bot Chat', () => {
     expect(actions.restoreSelectedBotChatFocus(personal)).toBe('bot-chat-tip')
   })
 
+  it('a retry stands down when the user moved off the thread the launch restore landed on', async () => {
+    const { actions } = await load({})
+    hostMock.focusOpenWorkspaceSession = vi.fn().mockReturnValue(null)
+
+    expect(actions.restoreSelectedBotChatFocus(personal)).toBeNull()
+    // A tab click onto another chat (or another bot's tab): opens nothing.
+    ;(hostMock.state.focusedStoredSessionId as ReturnType<typeof atom<null | string>>).set('seldinger-bot-chat')
+    hostMock.focusOpenWorkspaceSession = vi.fn().mockReturnValue('bot-chat-tip')
+
+    expect(actions.restoreSelectedBotChatFocus(personal)).toBeNull()
+    expect(hostMock.focusOpenWorkspaceSession).not.toHaveBeenCalled()
+  })
+
+  it('settles at once on a shell that cannot front an open tab', async () => {
+    const { actions } = await load({})
+    // @ts-expect-error older shell
+    delete hostMock.focusOpenWorkspaceSession
+
+    expect(actions.restoreSelectedBotChatFocus(personal)).toBeNull()
+    hostMock.focusOpenWorkspaceSession = vi.fn().mockReturnValue('bot-chat-tip')
+    expect(actions.restoreSelectedBotChatFocus(personal)).toBeNull()
+    expect(hostMock.focusOpenWorkspaceSession).not.toHaveBeenCalled()
+  })
+
   it('a retry stands down once the user opened a chat in between', async () => {
     const { actions } = await load({})
     hostMock.focusOpenWorkspaceSession = vi.fn().mockReturnValue(null)

@@ -215,6 +215,11 @@ function focusExistingBotTab(bot: RosterRow): null | { registryId: string; store
 }
 
 let bootBotChatFocusSettled = false
+// The first real chat a retry saw on screen. The launch restore moves focus
+// once, from nothing onto the remembered thread; a later move off that thread
+// is the user reading something else (a tab click opens nothing, so it never
+// bumps the user-open revision).
+let bootBotChatFocusBaseline: null | string = null
 // Stamped by the first roster answer, not at import: a slow wake/reconnect can
 // take longer than the window before any roster answer is possible.
 let bootBotChatFocusStartedAt: null | number = null
@@ -229,6 +234,7 @@ export const BOOT_BOT_CHAT_FOCUS_WINDOW_MS = 60_000
 export function resetBootBotChatFocus(now: null | number = null): void {
   bootBotChatFocusSettled = false
   bootBotChatFocusStartedAt = now
+  bootBotChatFocusBaseline = null
 }
 
 /** After a relaunch, put the selected bot's Bot Chat back on screen when the
@@ -259,14 +265,23 @@ export function restoreSelectedBotChatFocus(bot: null | RosterRow | undefined, n
   const canonicalIds = [bot?.canonical_session?.id, bot?.canonical_session?.resolved_id].filter(Boolean).map(String)
   const focused = String(host.state.focusedStoredSessionId?.get?.() || '')
 
-  // The user already chose a chat in this window (any open door): the screen
-  // is theirs. A bare change of the focused id is NOT that signal: the launch
-  // restore itself moves focus (route resume, tile re-dock) onto the very
-  // thread this exists to move off.
-  const userChose = typeof host.userOpenedSessionSinceLaunch === 'function' && host.userOpenedSessionSinceLaunch()
+  // The user already chose a chat in this window (any open door), or moved
+  // focus off the first real chat a retry saw. The launch restore's own move
+  // (nothing -> the remembered thread) only sets that baseline, since that
+  // thread is the one this exists to move off.
+  const movedOffBaseline = Boolean(focused && bootBotChatFocusBaseline && focused !== bootBotChatFocusBaseline)
+
+  if (focused && !bootBotChatFocusBaseline) {
+    bootBotChatFocusBaseline = focused
+  }
+
+  const userChose =
+    (typeof host.userOpenedSessionSinceLaunch === 'function' && host.userOpenedSessionSinceLaunch()) ||
+    movedOffBaseline
 
   if (
     userChose ||
+    typeof host.focusOpenWorkspaceSession !== 'function' ||
     !bot ||
     !$botsPaneVisible.get() ||
     $pendingBotOpen.get() ||
