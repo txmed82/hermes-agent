@@ -189,7 +189,7 @@ async def note_if_unviewed(authority, ref, row):
         # A Stop holds every automation producer, not only the completion kinds that are noted
         # when nobody watches: a cron relay, a route wake or an internal note is noted too.
         descriptor = _row_descriptor(row) or {'identity': str(row.get('request_id') or '')}
-    if live is not None and live.stop_parked and not held:
+    if live is not None and getattr(live, 'stop_parked', None) and not held:
         # The texts a Stop cancelled land as notes before this (the user's next) turn runs.
         await flush_parked_notes(authority, ref, live)
     if live is not None and (watched(live) or (descriptor is None and 'local_automation_v1' not in row['payload'])):

@@ -301,13 +301,13 @@ def test_app_surface_is_admitted_and_notes_only_terminal_platform_agents():
     assert committed == {'surface': 'app'} and restore_surface(committed) == committed
     with pytest.raises(RuntimeStoreError, match='invalid_params'):
         admit_surface({'surface': 'app', 'voice_context': 'User: smuggled'})
-    assert surface_note(committed, set(), 'tui') == APP_SURFACE_NOTE
-    assert surface_note(committed, set(), 'cli') == APP_SURFACE_NOTE
+    assert surface_note(committed, set(), platform='tui') == APP_SURFACE_NOTE
+    assert surface_note(committed, set(), platform='cli') == APP_SURFACE_NOTE
     for platform in ('desktop', 'telegram', None):
-        assert surface_note(committed, set(), platform) == '', platform
+        assert surface_note(committed, set(), platform=platform) == '', platform
     assert 'MEDIA:/absolute/path' in APP_SURFACE_NOTE
     spoken = admit_surface({'surface': 'app', 'voice_turn': True})['surface_v1']
-    assert surface_note(spoken, set(), 'tui') == '', 'a spoken reply is never rendered as a card'
+    assert surface_note(spoken, set(), platform='tui') == '', 'a spoken reply is never rendered as a card'
 
 
 def test_app_surface_survives_the_managed_worker_boundary():

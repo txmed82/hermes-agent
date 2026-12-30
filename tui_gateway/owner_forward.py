@@ -160,7 +160,8 @@ class _Relay:
             # A mid-turn prompt goes into the owner's RUNNING turn (session.steer / session.redirect,
             # the same call the TUI and Desktop make) instead of waiting behind it in the FIFO. The
             # owner's busy mode is authoritative (its session override wins over the profile default).
-            verb = await self._verb_for(client, target)
+            # Only a running turn can take a correction: an idle owner needs no busy-mode read.
+            verb = await self._verb_for(client, target) if attached.get("running") is True else None
             corrected = await self._correct(client, target, attached, verb)
             if corrected is not None:
                 self.admitted.set_result(corrected)

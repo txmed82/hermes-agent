@@ -27,7 +27,8 @@ def dead_oauth_plugin_provider(monkeypatch):
 def test_empty_pool_raises_instead_of_resolving_openrouter(dead_oauth_plugin_provider):
     with pytest.raises(AuthError, match="No usable credentials for provider 'fixture-ultra'") as exc_info:
         rp.resolve_runtime_provider(requested=ULTRA, target_model="neon")
-    assert exc_info.value.code == "no_usable_credentials"
+    # Upstream v1.1.2 refuses an unresolved selected provider itself (_require_selected_provider).
+    assert exc_info.value.code == "missing_credentials"
     assert exc_info.value.provider == ULTRA
 
 
@@ -44,7 +45,7 @@ def test_empty_pool_walks_the_configured_chain_not_openrouter(dead_oauth_plugin_
 
 
 def test_empty_pool_without_a_chain_fails_with_the_clear_error(dead_oauth_plugin_provider):
-    with pytest.raises(AuthError, match="does not reroute this request to another provider"):
+    with pytest.raises(AuthError, match="No usable credentials for provider 'fixture-ultra'"):
         rp.resolve_runtime_with_fallback({"model": {"provider": ULTRA}}, requested=ULTRA, target_model="neon")
 
 
