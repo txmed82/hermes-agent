@@ -549,13 +549,36 @@ const treeGroupOfEvent = (event: Event): null | string => {
  *  `[data-tree-group]` under each pointerdown / focusin so ⌘W knows which
  *  zone's tab to close even when nothing is DOM-focused, and the one under the
  *  pointer so the tab verbs follow the mouse. */
+// Real input since the window launched (a pointer press or a key), as opposed
+// to focus moves the app makes on its own (resume, reveal, tile re-dock). A
+// launch-time restore may act only before the person has done anything.
+let userGestureCount = 0
+
+/** Has the person pressed a pointer or a key in this window since launch? */
+export function userGesturedSinceLaunch(): boolean {
+  return userGestureCount > 0
+}
+
+/** Test-only: forget recorded input. */
+export function resetUserGesturesForTests(): void {
+  userGestureCount = 0
+}
+
 export function trackActiveTreeGroup(): () => void {
   const trackActive = (event: Event) => {
+    if (event.type === 'pointerdown') {
+      userGestureCount += 1
+    }
+
     const groupId = treeGroupOfEvent(event)
 
     if (groupId) {
       noteActiveTreeGroup(groupId)
     }
+  }
+
+  const trackKey = () => {
+    userGestureCount += 1
   }
 
   // `pointerover` fires on every element boundary crossing (not every mouse
@@ -566,6 +589,7 @@ export function trackActiveTreeGroup(): () => void {
 
   window.addEventListener('pointerdown', trackActive, true)
   window.addEventListener('focusin', trackActive, true)
+  window.addEventListener('keydown', trackKey, true)
   window.addEventListener('pointerover', trackHover, true)
   document.documentElement.addEventListener('pointerleave', clearHover)
   window.addEventListener('blur', clearHover)
@@ -573,6 +597,7 @@ export function trackActiveTreeGroup(): () => void {
   return () => {
     window.removeEventListener('pointerdown', trackActive, true)
     window.removeEventListener('focusin', trackActive, true)
+    window.removeEventListener('keydown', trackKey, true)
     window.removeEventListener('pointerover', trackHover, true)
     document.documentElement.removeEventListener('pointerleave', clearHover)
     window.removeEventListener('blur', clearHover)

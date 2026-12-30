@@ -89,6 +89,7 @@ import { $sessionsWaitingOnCard, sessionNeedsInput } from './session-card-wait'
 import { secondaryProfileOwnerForEvent } from './session-event-provenance'
 import { $focusedStoredSessionId, TILE_PANE_PREFIX } from './session-focus'
 import { turnHasReply, withNoReplyNotice } from './session-no-reply'
+import { currentUserSessionOpen } from './session-open-intent'
 import { assertSessionOwnerResolved } from './session-owner-resolution'
 import {
   isSessionOwnerRoute,
@@ -2972,12 +2973,14 @@ export const $focusedWorkspaceCwd = computed(
   }
 )
 
-/** A PRIMARY navigation (sidebar resume, route change, new chat) homes focus to
- *  the workspace — UNLESS the selected id is already an open TILE, where
+/** A PRIMARY navigation (sidebar resume, route change) homes focus to the
+ *  workspace — UNLESS the selected id is already an open TILE, where
  *  `focusOpenSession` owns the move and homing would yank every stacked tile
- *  behind the workspace (A+B "disappear" when switching to C). */
+ *  behind the workspace (A+B "disappear" when switching to C). A null
+ *  selection never homes: resets clear it too, and a deliberate new chat
+ *  fronts the workspace itself (startFreshSessionDraft). */
 export const selectionHomesToWorkspace = (selected: null | string, tiles: readonly SessionTile[]): boolean =>
-  !(selected && tiles.some(t => t.storedSessionId === selected))
+  Boolean(selected) && !tiles.some(t => t.storedSessionId === selected)
 
 // Statusbar timer: stamp "focused since" for non-primary tiles so they share
 // the primary's contract instead of the row's durable started_at (#103123).
@@ -3021,13 +3024,70 @@ export function markSelectionRestore() {
   selectionRestoreInFlight = true
 }
 
+// A reset edge is not a navigation. A gateway/profile switch or a reconnect
+// clears the primary selection (gateway-switch.ts, connections.ts) and the
+// resume then puts the SAME chat back. Homing on either edge fronted the
+// workspace over the tab the user was typing in: with a Bot Chat tile focused,
+// main (an ordinary thread) silently took the screen, so the next message went
+// to that thread while the Bots roster still pointed at the bot. A null edge
+// therefore never homes (a deliberate new chat fronts the workspace itself in
+// startFreshSessionDraft), and the selection it reset is remembered so the
+// rebind that follows is recognized and skipped too. A move to a DIFFERENT
+// chat after the reset is a real navigation and still homes.
+let lastPrimarySelection: null | string = $selectedStoredSessionId.get()
+let selectionBeforeReset: null | string = null
+
+// The memory only bridges a reset and its rebind. Once the person opens a chat
+// (every door goes through openSession, which bumps the user-open revision) the
+// next selection is their own navigation, even when it names the chat the
+// reset cleared. Programmatic focus and layout changes (a reconnect re-docking
+// tiles, a resume fronting a pane) never bump it, so they cannot erase the
+// memory before the rebind arrives.
+let userOpenAtReset = currentUserSessionOpen()
+
+/** Does this selection change front the workspace tab? Pure: `beforeReset` is
+ *  the chat a preceding null edge cleared, if any. */
+export function selectionChangeHomes(
+  selected: null | string,
+  beforeReset: null | string,
+  tiles: readonly SessionTile[],
+  sameChat: (a: string, b: string) => boolean = (a, b) => a === b
+): boolean {
+  if (!selected) {
+    return false
+  }
+
+  if (beforeReset && sameChat(selected, beforeReset)) {
+    return false
+  }
+
+  return selectionHomesToWorkspace(selected, tiles)
+}
+
 // Homing also FRONTS the workspace tab: the resumed chat loads in the workspace
 // pane, so a zone parked on a tile tab must switch back or the click looks dead.
 $selectedStoredSessionId.listen(selected => {
   const restoring = selectionRestoreInFlight
   selectionRestoreInFlight = false
+  const previous = lastPrimarySelection
+  lastPrimarySelection = selected
 
-  if (restoring || !selectionHomesToWorkspace(selected, $sessionTiles.get())) {
+  if (!selected) {
+    // Keep the FIRST chat a run of resets cleared: null → null is no new info.
+    if (!selectionBeforeReset && previous) {
+      selectionBeforeReset = previous
+      userOpenAtReset = currentUserSessionOpen()
+    }
+
+    return
+  }
+
+  const beforeReset = currentUserSessionOpen() === userOpenAtReset ? selectionBeforeReset : null
+  selectionBeforeReset = null
+
+  const sameChat = (a: string, b: string) => lineageAliases(a, $sessions.get()).includes(b)
+
+  if (restoring || !selectionChangeHomes(selected, beforeReset, $sessionTiles.get(), sameChat)) {
     return
   }
 
