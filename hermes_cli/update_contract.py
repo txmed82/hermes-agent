@@ -30,8 +30,8 @@ LAUNCHER_ENVIRONMENT_UPDATE_MESSAGE = (
 # fork keeps them on ``colin/live-base-<version>``). ``hermes update`` would switch it to the upstream
 # release commit (the stable channel detaches onto it) and leave every local commit behind, so it refuses:
 # such a checkout moves only by merging upstream into the live-base branch through a reviewed PR and
-# deploying that merge. ``updates.managed_branch_prefixes`` replaces the list ([] turns the guard off);
-# HERMES_ALLOW_MANAGED_BRANCH_UPDATE=1 lets one deliberate run through.
+# deploying that merge. ``updates.managed_branch_prefixes`` in config.yaml replaces the list ([] turns
+# the guard off); docs: getting-started/updating.md "Checkouts that carry local commits".
 DEFAULT_MANAGED_BRANCH_PREFIXES = ("colin/live-base-",)
 MANAGED_BRANCH_UPDATE_COMMAND = (
     "python3 ~/.hermes/shared-skills/devops/shared-runtime-maintenance/scripts/deploy_live.py "
@@ -93,10 +93,6 @@ def managed_branch_refusal(project_root: Path) -> Optional[UpdateRefusal]:
 
     On such a branch, or detached while the repository has such a branch (an update already moved it
     off), the update would leave the local commits behind."""
-    import os
-
-    if os.environ.get("HERMES_ALLOW_MANAGED_BRANCH_UPDATE") == "1":
-        return None
     prefixes = _managed_branch_prefixes()
     git_dir = _git_dir(project_root) if prefixes else None
     if git_dir is None:

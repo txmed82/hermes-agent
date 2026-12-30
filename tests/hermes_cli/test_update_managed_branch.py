@@ -22,7 +22,6 @@ def _git(repo: Path, *args: str) -> str:
 
 @pytest.fixture
 def repo(tmp_path, monkeypatch):
-    monkeypatch.delenv("HERMES_ALLOW_MANAGED_BRANCH_UPDATE", raising=False)
     monkeypatch.setattr(update_contract, "_managed_branch_prefixes",
                         lambda: update_contract.DEFAULT_MANAGED_BRANCH_PREFIXES)
     root = tmp_path / "checkout"
@@ -70,11 +69,8 @@ def test_detached_without_a_live_base_branch_updates_as_before(repo):
     assert managed_branch_refusal(repo) is None
 
 
-def test_the_override_and_an_empty_prefix_list_let_an_update_through(repo, monkeypatch):
+def test_an_empty_prefix_list_lets_an_update_through(repo, monkeypatch):
     _git(repo, "checkout", "-q", "-b", "colin/live-base-v1.1.2")
-    monkeypatch.setenv("HERMES_ALLOW_MANAGED_BRANCH_UPDATE", "1")
-    assert managed_branch_refusal(repo) is None
-    monkeypatch.delenv("HERMES_ALLOW_MANAGED_BRANCH_UPDATE")
     monkeypatch.setattr(update_contract, "_managed_branch_prefixes", lambda: ())
     assert managed_branch_refusal(repo) is None
 

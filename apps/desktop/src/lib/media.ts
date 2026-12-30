@@ -634,7 +634,7 @@ export async function downloadGatewayMediaFile(
   }
 
   const owner = origin.owner ?? (session
-    ? { connectionId: session.connectionId ?? capabilityScoped().connectionId, profile: session.profile }
+    ? { connectionId: session.connectionId ?? capabilityScoped().connectionId, profile: session.profile ?? origin.profile ?? conn?.profile }
     : { connectionId: conn?.connectionId, profile: origin.profile ?? conn?.profile })
 
   return window.hermesDesktop.saveGatewayFile({

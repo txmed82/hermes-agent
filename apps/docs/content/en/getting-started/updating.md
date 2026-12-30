@@ -713,6 +713,17 @@ See [Nix Setup](./nix-setup.md) for more details.
 
 ---
 
+## Checkouts that carry local commits
+
+Some installs run a branch that carries their own reviewed commits on top of an upstream release. On such a checkout, `hermes update` refuses, and so does the Desktop **Update** button, because the update would switch the checkout to the upstream release commit and leave those commits behind. Move it the way it was built instead: merge the new upstream release into the branch through a reviewed PR, then deploy that merge.
+
+Checkouts on a branch whose name starts with `colin/live-base-`, or detached next to such a branch, are protected by default. Set the list in `config.yaml`:
+
+```yaml
+updates:
+  managed_branch_prefixes: ["ops/live-"]   # [] turns the guard off
+```
+
 ## Uninstalling
 
 ```bash

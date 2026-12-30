@@ -476,12 +476,14 @@ def begin_iteration(
 def _rebuilt_restart_limit(agent: Any, max_retries: int) -> int:
     """Back-to-back rebuilt restarts allowed before the turn stops. Each fallback activation is
     one restart, so the bound must let the walk reach every configured chain entry: a run never
-    ends on a provider error while an entry remains. A cron run's recovery ladder re-walks the
-    chain once per cycle (agent/turn_recovery_autorecover.py), so it gets one walk per cycle.
+    ends on a provider error while an entry remains. An unattended run's recovery ladder (cron among
+    them) re-walks the chain once per cycle (agent/turn_recovery_autorecover.py), so it gets one walk
+    per cycle.
     Still finite: the chain and the ladder are both bounded."""
     chain = len(getattr(agent, "_fallback_chain", None) or ())
     walks = 1
-    if str(getattr(agent, "platform", "") or "").lower() == "cron":
+    from agent.turn_recovery_autorecover import _is_unattended_run
+    if _is_unattended_run(agent):  # the same runs whose recovery ladder rewinds the chain each cycle
         walks += max(int(getattr(agent, "_auto_recovery_cycles", 0) or 0), 0)
     return max_retries + chain * walks
 

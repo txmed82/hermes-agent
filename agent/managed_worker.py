@@ -576,6 +576,8 @@ def execute(frame, channel, controls_in=None):
             options['kanban'] = kanban
     if controls is None:
         controls = WorkerControls(channel, frame['route'], controls_in, **options)
+    elif 'kanban' in options:
+        controls.kanban = options['kanban']  # a detached worker built its controls before the policy arrived
     register_gateway_notify(frame['route'], controls.approval)
     agent = None
     turn_done = threading.Event()  # ends forward_activity
