@@ -822,6 +822,8 @@ __ROOTS__
       if (found.length) break;
     }
   }
+  // A look again (the button was still disabled) re-stamps: only the button found now carries the stamp.
+  find("[" + slot + '="submit"]').forEach((b) => b.removeAttribute(slot));
   if (found.length !== 1) return { __proto__: null, found: false };
   const pick = found[0];
   pick.setAttribute(slot, "submit");

@@ -617,3 +617,17 @@ def test_a_short_code_keeps_a_label_that_does_not_carry_it():
     sup = _Sup([], [{"frame_id": "P1", "origin": PAYMENTS, "oopif": True}])
     out = json.loads(_enter(sup, answer="42"))
     assert out["submit_button"] == "Verify" and "result_text" not in out
+
+
+def test_a_code_typed_with_any_grouping_is_entered_as_its_characters():
+    sup = _Sup([], [{"frame_id": "P1", "origin": PAYMENTS, "oopif": True}])
+    out = json.loads(_enter(sup, answer=" 604.217 ", submit=False))
+    assert out["success"] is True and sup.frame_typed == [("P1", CODE)]
+
+
+def test_each_look_for_the_submit_button_clears_the_stamp_of_the_last_one():
+    from agent.vault_login_classifier import build_code_submit_js
+
+    js = build_code_submit_js([{"index": 0}], "n1", expected_origin=PAYMENTS)
+    clear = js.index("forEach((b) => b.removeAttribute(slot))")
+    assert clear < js.index('pick.setAttribute(slot, "submit")')

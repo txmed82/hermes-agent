@@ -1075,7 +1075,8 @@ def _enter_code_into(backend: Any, handle: str, meta: Any, origin: str, task_id:
                                      "Save an authenticator key for this login so codes can be generated automatically.")})
     hint = f"The code box is in the {frame.origin.split('://', 1)[-1]} form on this page." if frame is not None else ""
     try:
-        code = (prompt(site, hint) or "").strip().replace(" ", "").replace("-", "")
+        # Codes are letters and digits; whatever the user grouped them with ("604 217", "604.217") goes.
+        code = re.sub(r"[^0-9A-Za-z]", "", prompt(site, hint) or "")
     except VaultPromptUnavailable:
         return _prompt_unavailable("one-time-code", "enter the code on the page themselves, or save an "
                                                     "authenticator key for this login")
