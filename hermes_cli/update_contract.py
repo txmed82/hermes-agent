@@ -33,10 +33,11 @@ LAUNCHER_ENVIRONMENT_UPDATE_MESSAGE = (
 # deploying that merge. ``updates.managed_branch_prefixes`` in config.yaml replaces the list ([] turns
 # the guard off); docs: getting-started/updating.md "Checkouts that carry local commits".
 DEFAULT_MANAGED_BRANCH_PREFIXES = ("colin/live-base-",)
-MANAGED_BRANCH_UPDATE_COMMAND = (
-    "python3 ~/.hermes/shared-skills/devops/shared-runtime-maintenance/scripts/deploy_live.py "
-    "--exclude-session <session id>"
-)
+def _managed_branch_update_command() -> str:
+    from hermes_constants import display_hermes_home
+
+    return (f"python3 {display_hermes_home()}/shared-skills/devops/shared-runtime-maintenance/scripts/deploy_live.py "
+            "--exclude-session <session id>")
 
 
 def _managed_branch_prefixes() -> tuple[str, ...]:
@@ -108,13 +109,14 @@ def managed_branch_refusal(project_root: Path) -> Optional[UpdateRefusal]:
         if not managed:
             return None
         where = f"detached while its live-base branch {managed[-1]} holds the local commits"
+    command = _managed_branch_update_command()
     message = (
         f"✗ This checkout is {where}.\n"
         "  `hermes update` would switch it to the upstream release and leave the local commits behind.\n"
         "  Merge the upstream release into the live-base branch through a reviewed PR, then deploy it with:\n"
-        f"    {MANAGED_BRANCH_UPDATE_COMMAND}"
+        f"    {command}"
     )
-    return UpdateRefusal("managed-branch", message, MANAGED_BRANCH_UPDATE_COMMAND)
+    return UpdateRefusal("managed-branch", message, command)
 
 
 def is_commit_build(project_root: Path) -> bool:
@@ -184,13 +186,6 @@ def evaluate_update_admission(project_root: Path) -> Optional[UpdateRefusal]:
     if is_commit_build(project_root):
         return UpdateRefusal("commit-build", COMMIT_BUILD_UPDATE_MESSAGE, "")
 
-    try:
-        refusal = managed_branch_refusal(project_root)
-        if refusal is not None:
-            return refusal
-    except Exception as exc:
-        logger.debug("Managed-branch admission check failed: %s", exc)
-
     # Layer 1: baked provenance marker — authoritative when present.
     try:
         from hermes_cli.image_provenance import read_image_provenance
@@ -209,6 +204,14 @@ def evaluate_update_admission(project_root: Path) -> Optional[UpdateRefusal]:
             return _refusal("image-marker", provenance.manager)
     except Exception as exc:
         logger.debug("Image provenance check failed (using heuristics): %s", exc)
+
+    # After the image marker (authoritative for image installs): a reviewed live-base source checkout.
+    try:
+        refusal = managed_branch_refusal(project_root)
+        if refusal is not None:
+            return refusal
+    except Exception as exc:
+        logger.debug("Managed-branch admission check failed: %s", exc)
 
     # Layer 2: install stamp / steward classification. A sealed tree (no
     # ``.git``) belongs to a steward — the desktop app bundle, a Docker
