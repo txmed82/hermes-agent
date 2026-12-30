@@ -38,9 +38,15 @@ def test_a_separate_year_field_gets_the_year_in_its_own_form(year_field, expecte
     assert _values(controls)["cc-exp-year"] == expected
 
 
-def test_a_two_digit_saved_year_fills_a_four_digit_field():
-    controls = [_control(0, "cc-exp-month"), _control(1, "cc-exp-year", label="YYYY")]
+@pytest.mark.parametrize("year_field", [{"label": "YYYY"}, {"max_length": 4}, {"label": "Expiration year", "max_length": 4}])
+def test_a_two_digit_saved_year_fills_a_four_digit_field(year_field):
+    controls = [_control(0, "cc-exp-month"), _control(1, "cc-exp-year", **year_field)]
     assert _values(controls, {**CARD, "exp_year": "29"})["cc-exp-year"] == "2029"
+
+
+def test_a_year_field_that_says_nothing_keeps_a_two_digit_saved_year():
+    controls = [_control(0, "cc-exp-month"), _control(1, "cc-exp-year")]
+    assert _values(controls, {**CARD, "exp_year": "29"})["cc-exp-year"] == "29"
 
 
 @pytest.mark.parametrize("month_field, expected", [
@@ -59,6 +65,8 @@ def test_a_month_field_gets_the_padded_month_when_it_asks(month_field, expected)
     ({"label": "MM/YYYY", "max_length": 5}, "07/29"),           # no room for four digits
     ({"max_length": 4}, "0729"),                                 # no room for the separator
     ({"label": "MMYY"}, "0729"),
+    ({"label": "MMYYYY"}, "072029"),
+    ({"label": "MMYYYY", "max_length": 6}, "072029"),
 ])
 def test_a_combined_field_gets_month_and_year_in_its_form(field, expected):
     controls = [_control(0, "cc-number"), _control(1, "cc-exp", **field)]

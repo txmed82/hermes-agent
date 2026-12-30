@@ -25,6 +25,8 @@ class _FakeCDP:
         self.attaches = 0
         self.url = ""
         self.before_evaluate_reply: list[dict] = []  # CDP events sent ahead of the next evaluate's reply
+        self.frame_tree: dict = {"frame": {"id": "main", "securityOrigin": "https://example.com"}}
+        self.iframes: list[dict] = []  # out-of-process frame targets (Target.getTargets, type iframe)
         self.loop = asyncio.new_event_loop()
         ready = threading.Event()
         threading.Thread(target=self._serve, args=(ready,), daemon=True).start()
@@ -42,7 +44,7 @@ class _FakeCDP:
         self.loop.run_until_complete(main())
 
     def _targets(self, msg: dict) -> dict:
-        return {"targetInfos": [{"targetId": "T1", "type": "page", "url": "https://example.com/login"}]}
+        return {"targetInfos": [{"targetId": "T1", "type": "page", "url": "https://example.com/login"}, *self.iframes]}
 
     def _attach(self, msg: dict) -> dict:
         self.attaches += 1
@@ -63,7 +65,8 @@ class _FakeCDP:
     async def _handle(self, ws) -> None:
         self.ws = ws
         handlers = {"Target.getTargets": self._targets, "Target.attachToTarget": self._attach,
-                    "Input.insertText": self._insert, "Runtime.evaluate": self._evaluate}
+                    "Input.insertText": self._insert, "Runtime.evaluate": self._evaluate,
+                    "Page.getFrameTree": lambda msg: {"frameTree": self.frame_tree}}
         async for raw in ws:
             msg = json.loads(raw)
             handler = handlers.get(msg["method"])
@@ -189,3 +192,31 @@ def test_focus_page_names_the_session_it_attached(supervisor):
     out = sup.focus_page("https://example.com")
     assert out["ok"] is True
     assert out["session_id"] == sup.current_page_session() != before
+
+
+def test_page_frames_lists_the_frames_of_this_page_in_and_out_of_its_process(supervisor):
+    """A frame inside a closed shadow root is invisible to page scripts but not to the browser. The
+    listing joins the page's own frame tree (same-process frames, every depth) with the out-of-process
+    frames that hang from one of them; a frame of another tab is not this page's."""
+    sup, cdp = supervisor
+    cdp.frame_tree = {"frame": {"id": "main", "securityOrigin": "https://pay.example"}, "childFrames": [
+        {"frame": {"id": "form", "securityOrigin": "https://pay.example"}, "childFrames": [
+            {"frame": {"id": "nested", "securityOrigin": "https://accounts.example"}}]}]}
+    cdp.iframes = [{"targetId": "X1", "type": "iframe", "url": "https://ads.test/slot", "parentFrameId": "form"},
+                   {"targetId": "X2", "type": "iframe", "url": "https://other.test/", "parentFrameId": "another-tab"}]
+    out = sup.page_frames(sup.current_page_session())
+    assert out["ok"] is True and out["main"] == "main"
+    assert sorted((f["id"], f["parent"], f["origin"], f["oopif"]) for f in out["frames"]) == [
+        ("X1", "form", "https://ads.test", True),
+        ("form", "main", "https://pay.example", False),
+        ("main", None, "https://pay.example", False),
+        ("nested", "form", "https://accounts.example", False),
+    ]
+
+
+def test_page_frames_refuses_a_session_the_supervisor_moved_off(supervisor):
+    sup, _cdp = supervisor
+    pinned = sup.current_page_session()
+    assert sup.focus_page("https://example.com")["ok"] is True
+    out = sup.page_frames(pinned)
+    assert out["ok"] is False and out["code"] == "session_changed"

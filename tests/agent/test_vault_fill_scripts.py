@@ -690,5 +690,47 @@ class TestInsertCommand:
         # (the fake value setter of HTMLInputElement.prototype writes the value the page reads back)
         assert self._write("null", insert=True) == {"w": {"filled": 1}, "calls": [], "value": "4111111111111111"}
 
+    def test_a_select_handler_that_moves_the_focus_gets_the_setter(self):
+        """Selecting the field's text runs page code (a select listener) that can move the focus; the
+        command would then type into whatever took it."""
+        fills = [{"index": 0, "token": "cc-number", "value": "4111111111111111"}]
+        page = self._PAGE.replace("FOCUS", "num").replace("num.select = () => {};", "num.select = () => { doc.activeElement = null; };")
+        expr = ("(() => { const w = " + build_fill_js(fills, expected_origin=ORIGIN, nonce=NONCE, insert=True)
+                + "; return { w, calls: doc.calls, value: num.value }; })()")
+        assert json.loads(_node(page, expr)) == {"w": {"filled": 1}, "calls": [], "value": "4111111111111111"}
+
     def test_without_insert_the_setter_writes_as_before(self):
         assert self._write("num", insert=False) == {"w": {"filled": 1}, "calls": [], "value": "4111111111111111"}
+
+
+class TestCardFrameProbe:
+    """The card's frame probe (``_FOREIGN_FRAME_PROBE``), run on the fake DOM: it counts every frame
+    element the scripts can see and flags a rendered one they cannot see into."""
+
+    @staticmethod
+    def _probe(setup: str) -> dict:
+        from tools.browser_vault_tool import _FOREIGN_FRAME_PROBE
+        return _run(setup, _FOREIGN_FRAME_PROBE)
+
+    def test_google_payments_shape_is_clear(self):
+        """The card form in a same-origin frame, a hidden accounts frame beside it."""
+        setup = """
+          const inner = frame(document, "https://example.com");
+          frame(document, "https://accounts.example.net", { readable: false, rendered: false });
+        """
+        assert self._probe(setup) == {"risky": False, "seen": 2}
+
+    @pytest.mark.parametrize("where", ["document", "inner", "shadowHost(document).shadowRoot"])
+    def test_a_rendered_frame_it_cannot_see_into_is_flagged(self, where):
+        setup = """
+          const inner = frame(document, "https://example.com");
+          frame(WHERE, "https://ads.example.net", { readable: false });
+        """.replace("WHERE", where)
+        assert self._probe(setup) == {"risky": True, "seen": 2}
+
+    @pytest.mark.parametrize("tag", ["object", "embed", "fencedframe"])
+    def test_a_rendered_object_embed_or_fenced_frame_is_flagged(self, tag):
+        setup = f"""
+          const o = add(document, "{tag}"); o.getClientRects = () => [1];
+        """
+        assert self._probe(setup) == {"risky": True, "seen": 1}

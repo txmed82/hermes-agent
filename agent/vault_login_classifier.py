@@ -215,8 +215,8 @@ def _format_expiry(token: str, control: LoginControl, month: str, year: str) -> 
     "too far into the future". A field that says ``YYYY`` gets four digits. A month box that holds two
     characters, says ``MM`` or is a ``<select>`` gets the zero-padded month (``07``, which also names
     an option ``7``). A combined field gets ``MM/YY``, ``MM/YYYY`` when it says ``YYYY`` (and has room),
-    or ``MMYY`` when it holds four characters or says ``MMYY``. A field that says nothing gets the
-    year as saved, as before.
+    ``MMYYYY`` when it says so, or ``MMYY`` when it holds four characters or says ``MMYY``. A year field
+    that says nothing gets the year as saved, as before, or four digits when it holds exactly four.
     """
     words = _expiry_words(control)
     limit = control.max_length
@@ -235,8 +235,10 @@ def _format_expiry(token: str, control: LoginControl, month: str, year: str) -> 
             return y4
         if "yy" in words or "mmyy" in words:
             return y2
-        return year
+        return y4 if limit == 4 else year
     # cc-exp
+    if "mmyyyy" in words and (limit is None or limit >= 6):
+        return m2 + y4
     if limit == 4 or "mmyy" in words:
         return m2 + y2
     if ("yyyy" in words or "mmyyyy" in words) and (limit is None or limit >= 7):
@@ -304,9 +306,10 @@ def build_otp_fills(otp_controls: list[ClassifiedLoginControl], code: str) -> li
 # card field. A checkout fill (``frames=True``) therefore also walks into a child frame whose own
 # origin is exactly the page's (``location`` is unforgeable, so a frame cannot claim another origin),
 # and only into such a frame: a cross-origin frame's document is out of reach, and a frame on the same
-# site under another origin (a subdomain) is not walked either. Each script asserts the TOP page's
-# origin first (``_ORIGIN_GUARD_JS``), so every frame walked is on the bound origin and inside the bound
-# page. A login never walks frames.
+# site under another origin (a subdomain) is not walked either. Each script that carries a value or
+# decides where one is typed asserts the TOP page's origin first (``_ORIGIN_GUARD_JS``), so every frame
+# it walks is on the bound origin and inside the bound page (inspection and stamp removal carry no
+# value). A login never walks frames.
 _SAME_ORIGIN_DOCUMENT_JS = """  const sameOriginDocument = (e) => {
     if (e.tagName !== "IFRAME" && e.tagName !== "FRAME") return null;
     try {
@@ -494,7 +497,10 @@ __OPTION_MATCH__
       const holder = el.getRootNode ? el.getRootNode() : doc;
       let inserted = false;
       if (insert && el.tagName === "INPUT" && doc && typeof doc.execCommand === "function" && holder.activeElement === el) {
-        try { el.select(); inserted = doc.execCommand("insertText", false, f.value) && el.value.length > 0; } catch (e) { inserted = false; }
+        try {
+          el.select();  // a select handler can move the focus: check again right before the command
+          inserted = holder.activeElement === el && doc.execCommand("insertText", false, f.value) && el.value.length > 0;
+        } catch (e) { inserted = false; }
       }
       if (!inserted) {
         const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value");
@@ -569,9 +575,10 @@ def build_focus_js(fills: list[dict[str, Any]], nonce: str = "", *, expected_ori
 
     ``frames=True`` (a card fill, typed so the site's own validators register it): the field may sit
     in a same-origin child frame, and focus is followed into such frames as it is into shadow roots.
-    Only a frame that could take the focus refuses then: one on another origin (its document is out of
-    reach) that is rendered. A same-origin frame is walked instead (a frame inside it is checked the
-    same way), and a frame that is not rendered (``display: none``) cannot hold focus.
+    Only a frame that could take the focus refuses then: a rendered frame the script cannot see into
+    (another origin, ``<object>``, ``<embed>``, ``<fencedframe>``). A same-origin frame is searched instead
+    (a frame inside it is checked the same way), and a frame that is not rendered (``display: none``)
+    cannot hold focus.
     Returns (by value): ``{"focused": <index>}`` or
     ``{"refused": "focus_lost", "tag": <tag>, "found": <active tag or null>}`` /
     ``{"refused": "not_found"}`` / ``{"refused": "origin_changed"}`` /
@@ -609,12 +616,20 @@ __ROOTS__
   if (active !== el) return { __proto__: null, refused: "focus_lost", tag: el.tagName, found: active ? active.tagName : null };
   // A frame runs in its own process and can take focus between this check and the keystroke, which
   // Input.insertText then types into the frame's document: another origin. With frames, a same-origin
-  // frame is walked (its own frames are in ``roots``) and a frame with no box (display: none) cannot
-  // take focus; every other frame still refuses.
-  const frameTags = ["IFRAME", "FRAME", "OBJECT", "EMBED"];
+  // frame is searched the same way and a frame with no box (display: none) cannot take focus; every
+  // other frame still refuses. Walked afresh, after the focus call: a focus handler can add a frame.
+  // (A frame in a closed shadow root is out of every page script's sight: the card fill compares the
+  // browser's own frame listing with what the scripts see before each field, ``_card_frames_clear``.)
+  const frameTags = ["IFRAME", "FRAME", "OBJECT", "EMBED", "FENCEDFRAME"];
   const rendered = (e) => typeof e.getClientRects !== "function" || e.getClientRects().length !== 0;
-  const mayTakeFocus = (e) => frameTags.includes(e.tagName) && !(frames && (sameOriginDocument(e) || !rendered(e)));
-  if (find("*").some(mayTakeFocus)) return { __proto__: null, refused: "frame_on_page" };
+  const mayTakeFocus = (r) => Array.from(r.querySelectorAll("*")).some((e) => {
+    if (e.shadowRoot && mayTakeFocus(e.shadowRoot)) return true;
+    if (!frameTags.includes(e.tagName)) return false;
+    if (!frames) return true;
+    const inner = sameOriginDocument(e);
+    return inner ? mayTakeFocus(inner) : rendered(e);
+  });
+  if (mayTakeFocus(document)) return { __proto__: null, refused: "frame_on_page" };
   return { __proto__: null, focused: f.index };
 })()"""
 

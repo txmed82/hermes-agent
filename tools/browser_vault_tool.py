@@ -388,8 +388,9 @@ _TAB_PROBES = {
 }
 # Input.insertText types into whatever holds focus, and a frame on the page (another origin, its own
 # process) can take focus between the focus check and the keystroke. Such a page gets the JS write,
-# which addresses the stamped control itself; the focus check refuses a frame that appears later. A
-# hidden frame counts too: refusing the keystroke there costs nothing.
+# which addresses the stamped control itself; the focus check refuses a frame that appears later. For a
+# login a hidden frame counts too: refusing the keystroke there costs nothing. (A card has its own rule,
+# ``_FOREIGN_FRAME_PROBE``.)
 _FRAME_PROBE = _deep_probe("iframe, frame, object, embed", rendered=False)
 # A card is typed (Input.insertText) so the site's own validators register it: Google Payments keeps a
 # value set by script out of its form. Its card form sits in a same-origin child frame, and the page
@@ -398,14 +399,59 @@ _FRAME_PROBE = _deep_probe("iframe, frame, object, embed", rendered=False)
 # one the fill cannot see into (another origin, an <object> or <embed>) that is rendered. Same-origin
 # frames are searched the same way, and a frame with no box (display: none) cannot hold focus. The
 # focus check before every key (``build_focus_js(frames=True)``) applies the same rule.
+# The probe also counts every frame element it saw, for ``_card_frames_clear`` to compare with the
+# browser's own listing: a frame inside a closed shadow root is invisible to every page script.
 _FOREIGN_FRAME_PROBE = (
-    "(() => { const tags = ['IFRAME', 'FRAME', 'OBJECT', 'EMBED']; "
+    "(() => { const tags = ['IFRAME', 'FRAME', 'OBJECT', 'EMBED', 'FENCEDFRAME']; let seen = 0, risky = false; "
     "const same = (e) => { if (e.tagName !== 'IFRAME' && e.tagName !== 'FRAME') return null; try { "
     "return e.contentWindow.location.origin === window.location.origin ? e.contentDocument : null; } "
     "catch (_) { return null; } }; "
-    "const w = (r) => Array.from(r.querySelectorAll('*')).some((e) => (e.shadowRoot && w(e.shadowRoot)) || "
-    "(tags.includes(e.tagName) && (same(e) ? w(same(e)) : e.getClientRects().length !== 0))); "
-    "return w(document); })()")
+    "const w = (r) => { for (const e of r.querySelectorAll('*')) { if (e.shadowRoot) w(e.shadowRoot); "
+    "if (!tags.includes(e.tagName)) continue; seen += 1; const inner = same(e); "
+    "if (inner) w(inner); else if (e.getClientRects().length !== 0) risky = true; } }; "
+    "w(document); return { __proto__: null, risky, seen }; })()")
+
+
+def _card_frames_clear(task_id: str, page_origin: str) -> bool:
+    """True when a card may be typed on the pinned page: no rendered frame the page scripts cannot see
+    into, and no frame the scripts cannot see at all.
+
+    The second half is the browser's word, not the page's: a frame inside a closed shadow root is out
+    of every page script's sight but in the browser's listing (``CDPSupervisor.page_frames``). Every
+    frame the browser lists under the top frame or under a same-origin frame of the bound origin (the
+    parts of the page the scripts walk) must be one the probe counted; more listed than counted means
+    a frame hides from the scripts, and the card is not typed. Any doubt (no supervisor, no listing, an
+    unreadable answer) is a no: the card then goes by the in-page write, which no frame can race.
+    """
+    pin = _fill_pin.get()
+    session = pin.session if pin is not None else None
+    supervisor = _ensure_supervisor(task_id)
+    listing = getattr(supervisor, "page_frames", None)
+    if not session or not callable(listing):
+        return False
+    probe = _parse_json_result(_eval_js(task_id, _FOREIGN_FRAME_PROBE).get("result"))
+    if not isinstance(probe, dict) or probe.get("risky") is not False or not isinstance(probe.get("seen"), int):
+        return False
+    listed = listing(session)
+    if not listed.get("ok") or not listed.get("main"):
+        return False
+    frames = [f for f in listed.get("frames") or [] if isinstance(f, dict)]
+
+    def same_origin(f: dict[str, Any]) -> bool:
+        try:
+            return normalize_origin(str(f.get("origin") or "")) == page_origin
+        except Exception:  # health: allow BLE001 -- an opaque or empty origin is not the bound one
+            return False
+
+    walked, grew = {listed["main"]}, True
+    while grew:  # the scripts walk same-origin frames of the bound origin under a walked frame
+        grew = False
+        for f in frames:
+            if f.get("id") not in walked and not f.get("oopif") and f.get("parent") in walked and same_origin(f):
+                walked.add(f["id"])
+                grew = True
+    expected = sum(1 for f in frames if f.get("parent") in walked)
+    return expected <= probe["seen"]
 
 
 def _focus_bound_origin(task_id: str, origins: str | tuple[str, ...], kind: str) -> Optional[_CheckedPage]:
@@ -755,8 +801,9 @@ def browser_vault_fill(handle: str, task_id: Optional[str] = None, *, with_ident
     The identifier is typed as trusted browser input: a normal input tool writes the value into
     the DOM without React/Vue/MUI accepting it, and the page then re-renders the field empty. The
     password goes by the guarded JS write on its stamped control (never a keystroke, which lands
-    wherever focus is). Both are read back. A card or address item goes by the same JS write:
-    the login identifier is the only value ever typed.
+    wherever focus is). Both are read back. A card's text fields are typed too (Google Payments keeps
+    a card written by script out of its form), when no frame that could take the focus is on the page;
+    otherwise, and for an address, the guarded JS write.
     Pass ``with_identifier=False`` to write the password only.
     The password is resolved server-side and never enters a result; the result reports only
     counts and metadata.
@@ -1037,6 +1084,10 @@ def _trusted_typing_fill(supervisor: Any, task_id: str, type_fills: list[dict[st
                       "typed key by key. Nothing is filled.")
 
     for f in type_fills:
+        # A card field is typed only while the browser still lists no frame the scripts cannot see.
+        if frames and not _card_frames_clear(task_id, page_origin):
+            return _abort("frame_on_page", "Refused: a frame that could take the focus is on the page; "
+                                           "nothing further was typed.")
         aborted = _type_field(f)
         if aborted:
             return aborted
@@ -1260,10 +1311,10 @@ def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, eff
     # The trusted path types into the SUPERVISOR's page: only use it when that page is the page the
     # inspection stamped (no plugin page backend in front of it), and only with no frame on the page
     # that could take the focus between the check and the key: for a login any frame at all, for a
-    # card a rendered frame the fill cannot see into (see ``_FOREIGN_FRAME_PROBE``).
-    frame_probe = _FOREIGN_FRAME_PROBE if meta.kind == "payment" else _FRAME_PROBE
+    # card a rendered frame the fill cannot see into or one hidden from its scripts (``_card_frames_clear``).
     trusted = (bool(callable(insert_text)) and page_backend is None
-               and _eval_js(effective_task_id, frame_probe).get("result") is not True)
+               and (_card_frames_clear(effective_task_id, page_origin) if meta.kind == "payment"
+                    else _eval_js(effective_task_id, _FRAME_PROBE).get("result") is not True))
     # Typed: a login's identifier and a card's text fields. The password goes by the guarded JS write,
     # which addresses the stamped control itself (Input.insertText lands wherever focus is when the
     # browser processes it, and a frame inside a closed shadow root, which no page script can see, can

@@ -444,16 +444,24 @@ def _fill_card(sup, tmp_path, *, secret=None):
 
 
 class _CardPage(_Supervisor):
-    """A card form; ``foreign_frame`` answers the card's frame probe (a rendered frame the fill cannot see into)."""
+    """A card form. ``foreign_frame``: the card's frame probe finds a rendered frame it cannot see into.
+    ``seen`` is how many frame elements the probe counted, ``frames`` what the browser lists under the top
+    frame ``F0`` (``page_frames``)."""
 
-    def __init__(self, controls, *, foreign_frame=False):
+    def __init__(self, controls, *, foreign_frame=False, seen=0, frames=()):
         super().__init__(controls)
-        self.foreign_frame = foreign_frame
+        self.foreign_frame, self.seen, self.frames = foreign_frame, seen, list(frames)
         self.events: list[tuple[str, Any]] = []
+
+    def page_frames(self, session_id, **kwargs):
+        if session_id != self.sid:
+            return {"ok": False, "error": "the page session changed since it was validated", "code": "session_changed"}
+        return {"ok": True, "main": "F0", "frames": [{"id": "F0", "parent": None, "origin": "https://example.com",
+                                                      "oopif": False}, *self.frames]}
 
     def _answer(self, expression):
         if "tags.includes(e.tagName)" in expression:  # _FOREIGN_FRAME_PROBE
-            return self.foreign_frame
+            return {"risky": self.foreign_frame, "seen": self.seen}
         if 'refused: "focus_lost"' in expression:
             self.events.append(("focus", int(expression.split('"index": ', 1)[1].split(",", 1)[0]),
                                 "const frames = true" in expression))
@@ -491,6 +499,63 @@ def test_a_rendered_frame_the_fill_cannot_see_into_keeps_the_card_off_the_keyboa
     assert sup.typed == []
     assert ("script-write", 2) in sup.events
     assert sup.insert_command is True  # still trusted input, through the browser's insertText command
+
+
+def test_a_frame_the_page_scripts_cannot_see_keeps_the_card_off_the_keyboard(tmp_path):
+    """A frame inside a closed shadow root is out of every page script's sight, so the probe cannot
+    vouch for it; the browser still lists it. More frames listed than the probe counted: not typed."""
+    hidden = {"id": "X1", "parent": "F0", "origin": "https://ads.example.net", "oopif": True}
+    sup = _CardPage(_CARD, seen=0, frames=[hidden])
+    out = _fill_card(sup, tmp_path)
+    assert out["success"] is True and out["typed"] is False, out
+    assert sup.typed == [] and sup.insert_command is True
+
+
+def test_frames_the_scripts_see_let_the_card_be_typed(tmp_path):
+    """Google's page: the card form in a same-origin frame (walked) and a hidden accounts frame. The
+    browser lists both, plus a frame inside the form frame; the probe counted all three."""
+    frames = [{"id": "form", "parent": "F0", "origin": "https://example.com", "oopif": False},
+              {"id": "acct", "parent": "F0", "origin": "https://accounts.example.com", "oopif": False},
+              {"id": "inner", "parent": "form", "origin": "https://accounts.example.com", "oopif": False},
+              # inside the accounts frame, which the scripts never walk: not theirs to count
+              {"id": "deep", "parent": "acct", "origin": "https://accounts.example.com", "oopif": False}]
+    sup = _CardPage(_CARD, seen=3, frames=frames)
+    out = _fill_card(sup, tmp_path)
+    assert out["success"] is True and out["typed"] is True and sup.typed == [CARD_NUMBER, CVC], out
+
+
+def test_a_hidden_frame_added_after_the_first_field_stops_the_typing(tmp_path):
+    """The listing is checked again before every field: the CVC is not typed once a frame appears."""
+    sup = _CardPage(_CARD)
+    real_insert = sup.insert_text
+
+    def insert(text, **kwargs):
+        sup.frames.append({"id": "X9", "parent": "F0", "origin": "https://ads.example.net", "oopif": True})
+        return real_insert(text, **kwargs)
+
+    sup.insert_text = insert
+    out = _fill_card(sup, tmp_path)
+    assert out["success"] is False and out["error_type"] == "frame_on_page", out
+    assert sup.typed == [CARD_NUMBER]
+    assert CARD_NUMBER not in json.dumps(out)
+
+
+def test_a_supervisor_that_cannot_list_frames_does_not_type_a_card(tmp_path):
+    sup = _CardPage(_CARD)
+    sup.page_frames = lambda *a, **k: {"ok": False, "error": "no frame tree"}
+    out = _fill_card(sup, tmp_path)
+    assert out["success"] is True and out["typed"] is False and sup.typed == [], out
+
+
+def test_a_login_keeps_every_script_off_frames_and_the_insert_command(tmp_path):
+    """Frames and the insert command are for a card. A login's scripts stay as they were."""
+    sup = _FramedPage(_LOGIN)
+    out = _fill(sup, tmp_path)
+    assert out["success"] is True, out
+    # (stamp removal always sweeps same-origin frames: it carries no value and removes only its own stamps)
+    flagged = [s for s in sup.scripts if "const frames = " in s and "unstamped" not in s]
+    assert flagged and all("const frames = false" in s for s in flagged)
+    assert all("const insert = false" in s for s in sup.scripts if "filled }" in s)
 
 
 def test_a_two_character_year_box_is_typed_two_digits(tmp_path):
