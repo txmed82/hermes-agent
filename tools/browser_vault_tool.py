@@ -278,7 +278,10 @@ def _eval_js(task_id: str, expression: str) -> dict[str, Any]:
     sup = supervisor.evaluate_runtime(expression, session_id=session, await_promise=False)
     if sup.get("ok"):
         return {"success": True, "result": sup.get("result")}
-    return {"success": False, "error": str(sup.get("error") or "evaluate failed")}
+    out = {"success": False, "error": str(sup.get("error") or "evaluate failed")}
+    if sup.get("code") == "session_changed":  # the supervisor moved off the checked page session
+        out["error_type"] = "supervisor_required"
+    return out
 
 
 def _ensure_supervisor(task_id: str):
@@ -1396,7 +1399,13 @@ def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, eff
         # The page's own inspection failing is the fill failing; a frame that cannot be inspected (it
         # navigated, its origin no longer matches) or holds no matching field is just not filled.
         if part["stage"] == "write" or (frame is None and part["stage"] == "inspect"):
-            return json.dumps(part["refusal"])
+            refusal = dict(part["refusal"])
+            if parts:  # an earlier part (the page, a frame) already holds its fields: say so
+                refusal["filled_fields"] = sum(p["landed"] for _f, p in parts)
+                refusal["fields"] = sorted(t for _f, p in parts for t in p["fields"])
+                refusal["error"] = (str(refusal.get("error") or "") + " The fields listed in `fields` were filled "
+                                    "before this; nothing further was written.").strip()
+            return json.dumps(refusal)
         skipped = skipped or part["refusal"]
     if not parts:
         return json.dumps(skipped)
@@ -1418,9 +1427,9 @@ def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, eff
     if meta.kind == "payment":
         # Typed as trusted input, or written by script (no CDP channel, or a frame that could take the
         # focus is on the page): a site that ignores a value written by script still shows it empty.
-        # Judged on the parts that hold the card itself (a ZIP box on the merchant page beside a card
-        # frame says nothing about how the card went in).
-        card_parts = [p for _f, p in parts if {"cc-number", "cc-csc"} & set(p["fields"])] or [p for _f, p in parts]
+        # Judged on the parts that hold a card field (a ZIP box on the merchant page beside a card frame
+        # says nothing about how the card went in).
+        card_parts = [p for _f, p in parts if any(t.startswith("cc-") for t in p["fields"])] or [p for _f, p in parts]
         typed_input = all(p["typed"] for p in card_parts)
         out["typed"] = typed_input
         if not typed_input:
@@ -1592,12 +1601,14 @@ def _card_frames(task_id: str, meta: Any, page_origin: str, nonce: str) -> Itera
     try:
         yield found
     finally:
-        for frame in found:
-            with _in_frame(frame):
-                _eval_js(task_id, build_unstamp_js(nonce))
-        release = getattr(supervisor, "release_child_frames", None)
-        if callable(lookup) and callable(release):
-            release(session)
+        try:
+            for frame in found:
+                with _in_frame(frame):
+                    _eval_js(task_id, build_unstamp_js(nonce))
+        finally:
+            release = getattr(supervisor, "release_child_frames", None)
+            if callable(lookup) and callable(release):
+                release(session)
 
 
 def _login_next(meta: Any, *, identifier_filled: bool) -> str:

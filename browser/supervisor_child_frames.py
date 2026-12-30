@@ -3,9 +3,9 @@
 A payment processor hosts its card fields in its own frame inside the merchant's page (Stripe
 Elements on ``https://js.stripe.com``), and Google Ads billing embeds the add-card form of
 ``https://payments.google.com``. The page's own scripts cannot see into such a frame, so the vault
-runs its frame scripts there through the browser: an out-of-process frame (OOPIF, another site) on a
-session this supervisor attaches to it, a cross-origin frame in the page's own process (same site,
-another origin) in an isolated world of that frame on the page session.
+runs its frame scripts there through the browser, in an isolated world of the frame: for an
+out-of-process frame (OOPIF, another site) on a session this supervisor attaches to it, for a
+cross-origin frame in the page's own process (same site, another origin) on the page session.
 
 Every frame is registered against the page session it was found on and the top-level document that
 session held then. Each later call names both and is refused once the supervisor moved to another
@@ -27,7 +27,9 @@ logger = logging.getLogger("browser.supervisor")
 # not a checkout this fill understands, and each attach costs a round trip.
 CHILD_FRAMES_MAX = 8
 
-# The isolated world the vault's scripts run in inside a cross-origin frame of the page's process.
+# The isolated world every vault script runs in inside a card frame, and the page-side focus check in
+# the frame's parent: the DOM is shared with the page's own scripts, its prototypes and globals are not,
+# so a page or frame script cannot patch what the vault's scripts call or read.
 _VAULT_WORLD = "hermes-vault"
 
 # Runs on the page (``Runtime.callFunctionOn`` with ``this`` = the frame's owner element): the top page is
@@ -64,8 +66,9 @@ class ChildFrame:
     origin: str
     page_session_id: str
     page_document: int  # the page session's top-level document count when it was found
+    context_id: int = 0  # the vault's isolated world in the frame (on ``session_id`` or the page session)
+    owner_context_id: int = 0  # the vault's isolated world in the frame's parent, for the focus check
     session_id: Optional[str] = None  # OOPIF: the session this supervisor attached to it
-    context_id: Optional[int] = None  # in the page's process: the vault's isolated world in it
 
 
 def runtime_value(response: Any) -> dict[str, Any]:
@@ -164,24 +167,52 @@ class ChildFrameMixin:
                     return _fail("the browser does not name the parent frame of its out-of-process frames")
                 origin = _origin_of(str(target.get("url") or ""))
                 if target["parentFrameId"] in walked and origin in wanted and target.get("targetId"):
-                    remote.append((target["targetId"], origin))
+                    remote.append((target["targetId"], target["parentFrameId"], origin))
             found: list[ChildFrame] = []
-            for fid, origin in local[:CHILD_FRAMES_MAX]:
-                world = await self._cdp("Page.createIsolatedWorld", {"frameId": fid, "worldName": _VAULT_WORLD},
-                                        session_id=session_id, timeout=timeout)
-                context = world.get("result", {}).get("executionContextId")
-                if isinstance(context, int):
-                    found.append(ChildFrame(fid, origin, session_id, document, context_id=context))
-            for tid, origin in remote[:max(0, CHILD_FRAMES_MAX - len(found))]:
-                self._frame_attach_pending.add(tid)
-                try:
-                    attach = await self._cdp("Target.attachToTarget", {"targetId": tid, "flatten": True}, timeout=timeout)
-                    sid = attach["result"]["sessionId"]
+            attached: list[str] = []
+            worlds: dict[str, int] = {}
+
+            async def world(frame_id: str, on: str) -> Optional[int]:
+                if (on, frame_id) not in worlds:
+                    made = await self._cdp("Page.createIsolatedWorld", {"frameId": frame_id, "worldName": _VAULT_WORLD},
+                                           session_id=on, timeout=timeout)
+                    context = made.get("result", {}).get("executionContextId")
+                    worlds[(on, frame_id)] = context if isinstance(context, int) and not isinstance(context, bool) else 0
+                return worlds[(on, frame_id)] or None
+
+            try:
+                for fid, origin in local[:CHILD_FRAMES_MAX]:
+                    context, owner = await world(fid, session_id), await world(nodes[fid][0], session_id)
+                    if context and owner:
+                        found.append(ChildFrame(fid, origin, session_id, document, context_id=context,
+                                                owner_context_id=owner))
+                for tid, parent, origin in remote[:max(0, CHILD_FRAMES_MAX - len(found))]:
+                    self._frame_attach_pending.add(tid)
+                    try:
+                        attach = await self._cdp("Target.attachToTarget", {"targetId": tid, "flatten": True},
+                                                 timeout=timeout)
+                        sid = attach["result"]["sessionId"]
+                        attached.append(sid)
+                        with self._state_lock:
+                            self._vault_frame_sessions.add(sid)
+                    finally:
+                        self._frame_attach_pending.discard(tid)
                     # Page events on this session count the frame's documents (``_frame_navs``).
                     await self._cdp("Page.enable", session_id=sid, timeout=timeout)
-                finally:
-                    self._frame_attach_pending.discard(tid)
-                found.append(ChildFrame(tid, origin, session_id, document, session_id=sid))
+                    own = (await self._cdp("Page.getFrameTree", session_id=sid, timeout=timeout)
+                           ).get("result", {}).get("frameTree") or {}
+                    # The frame the session holds must be the target that was attributed to the page: its
+                    # navigations are counted under that id.
+                    context = await world(tid, sid) if (own.get("frame") or {}).get("id") == tid else None
+                    owner = await world(parent, session_id)
+                    if context and owner:
+                        found.append(ChildFrame(tid, origin, session_id, document, context_id=context,
+                                                owner_context_id=owner, session_id=sid))
+            except BaseException:
+                await self._detach_sessions(attached, timeout=timeout)
+                raise
+            unused = [sid for sid in attached if sid not in {f.session_id for f in found}]
+            await self._detach_sessions(unused, timeout=timeout)
             with self._state_lock:
                 if self._page_session_id != session_id or self._documents.get(session_id, 0) != document:
                     moved = True
@@ -190,13 +221,15 @@ class ChildFrameMixin:
                     for frame in found:
                         self._child_frames[(session_id, frame.frame_id)] = frame
             if moved:
-                await self._detach_frames(found, timeout=timeout)
+                await self._detach_sessions([f.session_id for f in found if f.session_id], timeout=timeout)
                 return _fail(_SESSION_CHANGED, code="session_changed")
             return {"ok": True, "frames": [{"frame_id": f.frame_id, "origin": f.origin, "oopif": f.session_id is not None}
                                            for f in found]}
 
         try:
-            return _schedule(_find(), loop, timeout=timeout * (4 + 2 * CHILD_FRAMES_MAX) + 1)
+            # release + tree + targets, then per frame at most attach, enable, its tree and two worlds, and
+            # the detaches of a failed lookup: each call bounded by ``timeout``.
+            return _schedule(_find(), loop, timeout=timeout * (3 + 7 * CHILD_FRAMES_MAX) + 1)
         except Exception as exc:  # health: allow BLE001 -- the caller fills no frame on any failure
             return _err(exc)
 
@@ -219,15 +252,17 @@ class ChildFrameMixin:
     async def _release_child_frames(self, session_id: str, *, timeout: float) -> None:
         with self._state_lock:
             frames = [self._child_frames.pop(k) for k in [k for k in self._child_frames if k[0] == session_id]]
-        await self._detach_frames(frames, timeout=timeout)
+        await self._detach_sessions([f.session_id for f in frames if f.session_id], timeout=timeout)
 
-    async def _detach_frames(self, frames: list[ChildFrame], *, timeout: float) -> None:
-        for frame in frames:
-            if frame.session_id:
-                try:
-                    await self._cdp("Target.detachFromTarget", {"sessionId": frame.session_id}, timeout=timeout)
-                except Exception:  # health: allow BLE001 -- the frame may be gone already
-                    pass
+    async def _detach_sessions(self, sessions: list[str], *, timeout: float) -> None:
+        for sid in sessions:
+            try:
+                await self._cdp("Target.detachFromTarget", {"sessionId": sid}, timeout=timeout)
+            except Exception:  # health: allow BLE001 -- the frame may be gone already
+                pass
+            finally:
+                with self._state_lock:
+                    self._vault_frame_sessions.discard(sid)
 
     # ── pinned calls ──────────────────────────────────────────────────────────
 
@@ -270,13 +305,11 @@ class ChildFrameMixin:
             if refused is not None:
                 return refused, None, 0
             document = self._frame_document(frame_id)
+            # In the vault's isolated world of the frame: a navigation destroys it, so a script can never
+            # run in a document that replaced the registered one.
             params: dict[str, Any] = {"expression": expression, "returnByValue": True, "awaitPromise": False,
-                                      "userGesture": True}
-            if frame.session_id:
-                reply = await self._cdp("Runtime.evaluate", params, session_id=frame.session_id, timeout=timeout)
-            else:
-                params["contextId"] = frame.context_id
-                reply = await self._cdp("Runtime.evaluate", params, session_id=session_id, timeout=timeout)
+                                      "userGesture": True, "contextId": frame.context_id}
+            reply = await self._cdp("Runtime.evaluate", params, session_id=frame.session_id or session_id, timeout=timeout)
             return None, reply, document
 
         try:
@@ -378,8 +411,11 @@ class ChildFrameMixin:
             backend_node = owner.get("result", {}).get("backendNodeId")
             if not backend_node:
                 return _fail("the frame has no owner element on the page", code="frame_not_focused")
-            node = await self._cdp("DOM.resolveNode", {"backendNodeId": backend_node}, session_id=session_id,
-                                   timeout=timeout)
+            # Resolved in the vault's world of the frame's parent: the check reads focus through prototypes
+            # the page's own scripts cannot patch.
+            node = await self._cdp("DOM.resolveNode", {"backendNodeId": backend_node,
+                                                       "executionContextId": frame.owner_context_id},
+                                   session_id=session_id, timeout=timeout)
             object_id = node.get("result", {}).get("object", {}).get("objectId")
             if not object_id:
                 return _fail("the frame has no owner element on the page", code="frame_not_focused")

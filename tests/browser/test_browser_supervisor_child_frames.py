@@ -133,9 +133,26 @@ def test_only_direct_children_on_the_wanted_origins_are_registered(env):
     assert out["ok"] is True
     got = {(f["frame_id"], f["origin"], f["oopif"]) for f in out["frames"]}
     assert got == {("pay-local", PAY, False), ("pay-in-same", PAY, False), ("O1", STRIPE, True)}
-    # Only the qualifying OOPIF was attached; the in-process frames got the vault's isolated world.
+    # Only the qualifying OOPIF was attached. Every card frame got the vault's isolated world (the OOPIF on
+    # its own session), and so did each one's parent, for the focus check.
+    page = sup.current_page_session()
+    oopif_sid = next(s for s, t in cdp.sessions.items() if t == "O1")
     assert [p["targetId"] for p, s in cdp.of("Target.attachToTarget") if p["targetId"] != "T1"] == ["O1"]
-    assert sorted(p["frameId"] for p, s in cdp.of("Page.createIsolatedWorld")) == ["pay-in-same", "pay-local"]
+    worlds = {(p["frameId"], s) for p, s in cdp.of("Page.createIsolatedWorld")}
+    assert worlds == {("pay-local", page), ("pay-in-same", page), ("main", page), ("same", page), ("O1", oopif_sid)}
+    assert all(p["worldName"] == "hermes-vault" for p, _ in cdp.of("Page.createIsolatedWorld"))
+
+
+def test_an_oopif_session_holding_another_frame_is_not_registered(env):
+    """The session attached to a target must hold that target's frame: its documents are counted
+    under that id, and a mismatch would leave the keystroke's navigation check comparing nothing."""
+    sup, cdp = env
+    _checkout(cdp)
+    cdp.frame_trees["O1"] = _frame("something-else", STRIPE)
+    out = sup.child_frames(sup.current_page_session(), SHOP, (STRIPE,))
+    assert out == {"ok": True, "frames": []}
+    oopif_sid = next(s for s, t in cdp.sessions.items() if t == "O1")
+    assert [p["sessionId"] for p, _ in cdp.of("Target.detachFromTarget")] == [oopif_sid]
 
 
 def test_a_browser_that_does_not_name_parent_frames_lists_none(env):
@@ -166,8 +183,10 @@ def test_frame_scripts_go_to_the_frame(env):
     assert sup.evaluate_frame("probe()", session_id=page, frame_id="O1")["result"] == "ran"
     assert sup.evaluate_frame("probe()", session_id=page, frame_id="pay-local")["ok"] is True
     evaluates = cdp.of("Runtime.evaluate")[-2:]
-    assert evaluates[0][1] == oopif_sid and "contextId" not in evaluates[0][0]
-    assert evaluates[1][1] == page and isinstance(evaluates[1][0]["contextId"], int)
+    worlds = {(p["frameId"], s): i for i, (p, s) in enumerate(cdp.of("Page.createIsolatedWorld"))}
+    # Each in the vault's isolated world of that frame (the fake numbers its n-th world 100 + n).
+    assert evaluates[0][1] == oopif_sid and evaluates[0][0]["contextId"] == 101 + worlds[("O1", oopif_sid)]
+    assert evaluates[1][1] == page and evaluates[1][0]["contextId"] == 101 + worlds[("pay-local", page)]
     assert all(p["awaitPromise"] is False and p["returnByValue"] is True for p, _ in evaluates)
 
 
@@ -229,8 +248,15 @@ def test_a_keystroke_goes_to_the_frame_whose_owner_holds_the_page_focus(env):
     assert sup.insert_text_frame("7", session_id=page, frame_id="pay-local", document=local, page_origin=SHOP) == {"ok": True}
     # An OOPIF on its own session; a frame in the page's process through the page session.
     assert [(p["text"], s) for p, s in cdp.of("Input.insertText")] == [("4242", oopif_sid), ("7", page)]
-    # The owner check ran on the page, for that frame, with the bound origin, and released its handle.
+    # The owner check ran on the page, for that frame, with the bound origin, in the vault's world of the
+    # frame's parent, BEFORE the key, and released its handle.
     assert [p["frameId"] for p, s in cdp.of("DOM.getFrameOwner")] == ["O1", "pay-local"]
+    worlds = {(p["frameId"], s): i for i, (p, s) in enumerate(cdp.of("Page.createIsolatedWorld"))}
+    assert [p["executionContextId"] for p, _ in cdp.of("DOM.resolveNode")] == [101 + worlds[("main", page)]] * 2
+    order = [m for m, _p, _s in cdp.calls if m in ("DOM.getFrameOwner", "DOM.resolveNode", "Runtime.callFunctionOn",
+                                                   "Runtime.releaseObject", "Input.insertText")]
+    assert order == ["DOM.getFrameOwner", "DOM.resolveNode", "Runtime.callFunctionOn", "Runtime.releaseObject",
+                     "Input.insertText"] * 2
     assert all(s == page for _p, s in cdp.of("DOM.getFrameOwner") + cdp.of("Runtime.callFunctionOn"))
     assert all(json.dumps(SHOP) in p["functionDeclaration"] for p, _ in cdp.of("Runtime.callFunctionOn"))
     assert len(cdp.of("Runtime.releaseObject")) == 2

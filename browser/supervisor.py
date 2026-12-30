@@ -143,6 +143,9 @@ class CDPSupervisor(DialogSupervisionMixin, FrameTrackingMixin, ChildFrameMixin)
         # for ``_frames``).
         self._child_frames: dict[tuple[str, str], ChildFrame] = {}
         self._frame_attach_pending: set[str] = set()
+        # The sessions the vault attached to card frames: their Page events count frame documents but
+        # never become a frame's routing session in ``_frames`` (their detach would clear it).
+        self._vault_frame_sessions: set[str] = set()
         # The tab the task's browser_exec daemon last drove (``set_driven_target``); ``focus_page`` prefers it.
         self._driven_target_id: Optional[str] = None
         # Dialog auto-dismiss watchdog handles (per dialog id) + id generator.

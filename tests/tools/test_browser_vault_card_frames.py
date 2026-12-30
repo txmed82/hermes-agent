@@ -316,6 +316,35 @@ def test_a_frame_that_navigated_stops_the_typing():
     sup.insert_answer = {"ok": False, "error": "the frame navigated since it was checked", "code": "document_changed"}
     out = _fill(sup, _meta())
     assert out["success"] is False and out["error_type"] == "page_navigated"
+    assert out["filled_fields"] == 0 and "fields" not in out
+
+
+def test_a_frame_refusal_after_the_page_part_says_what_the_page_holds():
+    sup = _Sup([_ZIP], [{"frame_id": "O1", "origin": STRIPE, "oopif": True}])
+    sup.insert_answer = {"ok": False, "error": "the frame navigated since it was checked", "code": "document_changed"}
+    out = _fill(sup, _meta())
+    assert out["success"] is False and out["error_type"] == "page_navigated"
+    assert out["filled_fields"] == 1 and out["fields"] == ["postal-code"]
+    assert _no_secret(out)
+
+
+def test_a_tab_switch_before_a_frame_write_is_reported_as_a_move():
+    """The embedding-page check is refused because the supervisor left the checked page session (another
+    tool focused another tab): that is a move to retry, not the page leaving its origin."""
+    sup = _Sup([_ZIP], [{"frame_id": "O1", "origin": STRIPE, "oopif": True}])
+    real = sup.evaluate_runtime
+    switched = []
+
+    def moved_after_page(expression, *, session_id=None, **kwargs):
+        if switched and "ok: true" in expression:
+            return {"ok": False, "error": "the page session changed since it was validated", "code": "session_changed"}
+        return real(expression, session_id=session_id, **kwargs)
+
+    sup.on_page_verify = lambda: switched.append(True)
+    sup.evaluate_runtime = moved_after_page
+    out = _fill(sup, _meta())
+    assert out["success"] is False and out["error_type"] == "supervisor_required"
+    assert not any(CARD["card_number"] in e for e in _frame_scripts(sup))
 
 
 def test_the_card_is_registered_for_redaction_before_any_frame_write():

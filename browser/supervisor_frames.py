@@ -69,6 +69,10 @@ class FrameTrackingMixin:
         if not frame_id:
             return
         with self._state_lock:
+            if session_id in self._vault_frame_sessions:
+                # The vault's own card-frame session: count the document, leave the routing table alone.
+                self._frame_navs[frame_id] = self._frame_navs.get(frame_id, 0) + 1
+                return
             old = self._frames.get(frame_id) or FrameInfo(frame_id, "", "", None, False, session_id)
             self._frames[frame_id] = FrameInfo(
                 frame_id=frame_id, url=str(frame.get("url") or ""),
