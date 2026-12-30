@@ -690,6 +690,16 @@ class TestInsertCommand:
         # (the fake value setter of HTMLInputElement.prototype writes the value the page reads back)
         assert self._write("null", insert=True) == {"w": {"filled": 1}, "calls": [], "value": "4111111111111111"}
 
+    def test_an_old_value_is_emptied_before_the_command(self):
+        """A field holding a value the selection does not cover would keep it beside the new one."""
+        fills = [{"index": 0, "token": "cc-number", "value": "4111111111111111"}]
+        page = self._PAGE.replace("FOCUS", "num").replace(
+            "execCommand(cmd, ui, value) { this.calls.push(cmd); num._v = value; return true; }",
+            "execCommand(cmd, ui, value) { this.calls.push(cmd); num._v = (num._v || '') + value; return true; }")
+        expr = ("(() => { num._v = '4000'; const w = " + build_fill_js(fills, expected_origin=ORIGIN, nonce=NONCE, insert=True)
+                + "; return { w, calls: doc.calls, value: num.value }; })()")
+        assert json.loads(_node(page, expr)) == {"w": {"filled": 1}, "calls": ["insertText"], "value": "4111111111111111"}
+
     def test_a_select_handler_that_moves_the_focus_gets_the_setter(self):
         """Selecting the field's text runs page code (a select listener) that can move the focus; the
         command would then type into whatever took it."""
@@ -733,4 +743,12 @@ class TestCardFrameProbe:
         setup = f"""
           const o = add(document, "{tag}"); o.getClientRects = () => [1];
         """
-        assert self._probe(setup) == {"risky": True, "seen": 1}
+        assert self._probe(setup) == {"risky": True, "seen": 0}
+
+    @pytest.mark.parametrize("tag", ["object", "embed", "fencedframe"])
+    def test_a_hidden_object_embed_or_fenced_frame_is_not_counted(self, tag):
+        """Counted, it could stand in for a frame hidden in a closed shadow root that the browser lists."""
+        setup = f"""
+          const o = add(document, "{tag}"); o.getClientRects = () => [];
+        """
+        assert self._probe(setup) == {"risky": False, "seen": 0}

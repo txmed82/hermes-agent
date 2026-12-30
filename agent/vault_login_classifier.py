@@ -498,6 +498,10 @@ __OPTION_MATCH__
       let inserted = false;
       if (insert && el.tagName === "INPUT" && doc && typeof doc.execCommand === "function" && holder.activeElement === el) {
         try {
+          // Emptied first (no event: the command's input event then carries the whole value), so an
+          // old value the selection did not cover cannot stay beside the new one.
+          const empty = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value");
+          if (empty && empty.set) empty.set.call(el, ""); else el.value = "";
           el.select();  // a select handler can move the focus: check again right before the command
           inserted = holder.activeElement === el && doc.execCommand("insertText", false, f.value) && el.value.length > 0;
         } catch (e) { inserted = false; }

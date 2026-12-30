@@ -511,6 +511,15 @@ def test_a_frame_the_page_scripts_cannot_see_keeps_the_card_off_the_keyboard(tmp
     assert sup.typed == [] and sup.insert_command is True
 
 
+def test_a_hidden_object_does_not_make_room_for_a_frame_hidden_from_the_scripts(tmp_path):
+    """The probe counts <iframe>/<frame> only: a hidden <object> that holds no frame must not stand in
+    for a frame inside a closed shadow root (one listed by the browser, counted by nobody)."""
+    hidden = {"id": "X1", "parent": "F0", "origin": "https://ads.example.net", "oopif": True}
+    sup = _CardPage(_CARD, seen=0, frames=[hidden])  # the page's only frame-ish element is a hidden <object>
+    out = _fill_card(sup, tmp_path)
+    assert out["typed"] is False and sup.typed == [], out
+
+
 def test_frames_the_scripts_see_let_the_card_be_typed(tmp_path):
     """Google's page: the card form in a same-origin frame (walked) and a hidden accounts frame. The
     browser lists both, plus a frame inside the form frame; the probe counted all three."""

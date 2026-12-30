@@ -399,15 +399,19 @@ _FRAME_PROBE = _deep_probe("iframe, frame, object, embed", rendered=False)
 # one the fill cannot see into (another origin, an <object> or <embed>) that is rendered. Same-origin
 # frames are searched the same way, and a frame with no box (display: none) cannot hold focus. The
 # focus check before every key (``build_focus_js(frames=True)``) applies the same rule.
-# The probe also counts every frame element it saw, for ``_card_frames_clear`` to compare with the
-# browser's own listing: a frame inside a closed shadow root is invisible to every page script.
+# The probe also counts the <iframe> and <frame> elements it saw, for ``_card_frames_clear`` to compare
+# with the browser's own listing: a frame inside a closed shadow root is invisible to every page script.
+# Only those two count: an <object> or <embed> holds a frame only for some content, so counting one
+# would let a frame hidden elsewhere pass on its place (a rendered one is ``risky`` anyway, and a hidden
+# one that holds a frame is listed without being counted, which refuses).
 _FOREIGN_FRAME_PROBE = (
     "(() => { const tags = ['IFRAME', 'FRAME', 'OBJECT', 'EMBED', 'FENCEDFRAME']; let seen = 0, risky = false; "
     "const same = (e) => { if (e.tagName !== 'IFRAME' && e.tagName !== 'FRAME') return null; try { "
     "return e.contentWindow.location.origin === window.location.origin ? e.contentDocument : null; } "
     "catch (_) { return null; } }; "
     "const w = (r) => { for (const e of r.querySelectorAll('*')) { if (e.shadowRoot) w(e.shadowRoot); "
-    "if (!tags.includes(e.tagName)) continue; seen += 1; const inner = same(e); "
+    "if (!tags.includes(e.tagName)) continue; if (e.tagName === 'IFRAME' || e.tagName === 'FRAME') seen += 1; "
+    "const inner = same(e); "
     "if (inner) w(inner); else if (e.getClientRects().length !== 0) risky = true; } }; "
     "w(document); return { __proto__: null, risky, seen }; })()")
 
