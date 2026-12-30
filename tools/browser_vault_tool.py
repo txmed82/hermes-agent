@@ -846,6 +846,22 @@ _TAB_PROBES["otp"] = _deep_probe("input[autocomplete=one-time-code], input[name*
                                   frames=True)
 
 
+# ``CODE_FRAME_ORIGINS`` patterns are also compiled by the tab probe as JavaScript ``RegExp``s, so they keep
+# to the syntax both engines read alike: literals, escapes, classes, non-capturing groups, alternation and
+# the ``* + ?`` quantifiers. Checked at import, so a rule written outside it fails loudly instead of
+# making every tab's probe throw.
+_PORTABLE_PATTERN = re.compile(r"(?:\\[.\-/]|\[[a-z0-9\-]+\]|\(\?:|[a-z0-9:/\-)|*+?])*")
+
+
+def _check_portable(rules: tuple[tuple[re.Pattern[str], tuple[str, ...]], ...]) -> None:
+    for pattern, _origins in rules:
+        if not _PORTABLE_PATTERN.fullmatch(pattern.pattern):
+            raise ValueError(f"CODE_FRAME_ORIGINS pattern outside the portable subset: {pattern.pattern!r}")
+
+
+_check_portable(CODE_FRAME_ORIGINS)
+
+
 def _code_frame_tab_probe() -> str:
     """A JS expression truthy on a tab that renders a frame a code may be typed into
     (``CODE_FRAME_ORIGINS`` for the tab's own origin), by the frame element's ``src``. Only picks the TAB
@@ -1015,8 +1031,9 @@ def _enter_code_into(backend: Any, handle: str, meta: Any, origin: str, task_id:
             out["next"] = (f"The code is entered but '{out['submit_button']}' could not be pressed "
                            f"({out['submit_error']}). Ask the user to press it.")
         elif out.get("submit_button"):
-            out["next"] = (f"The user chose not to press '{out['submit_button']}'. Ask them before submitting the form "
-                           "yourself.")
+            # Not pressed: a decline, or no approval surface could ask (both answer "decline"); never assume which.
+            out["next"] = (f"'{out['submit_button']}' was not pressed: the user declined, or no approval card could be "
+                           "shown. Ask the user before submitting the form yourself.")
         else:
             out["next"] = "Submit the form (many sites auto-submit when the last digit lands)."
         # Belt and braces: no string the result carries (page text, a button label) holds the code.
@@ -1127,13 +1144,19 @@ def _offer_code_submit(task_id: str, fills: list[dict[str, Any]], part_origin: s
     verdict = _parse_json_result(pressed.get("result")) if pressed.get("success") else None
     if isinstance(verdict, dict) and verdict.get("pressed") is True:
         return {"submit_button": label, "submitted": True}
-    reason = verdict.get("reason") or verdict.get("refused") if isinstance(verdict, dict) else pressed.get("error_type")
+    # The cause, named by the page script's verdict when it answered, else by the refusal of the write itself.
+    reason = None
+    if isinstance(verdict, dict):
+        reason = verdict.get("reason") or verdict.get("refused")
+    reason = reason or pressed.get("error_type")
     return {"submit_button": label, "submitted": False,
-            "submit_error": str(reason or "press_refused") if str(reason or "") in _PRESS_REASONS else "press_refused"}
+            "submit_error": str(reason) if reason in _PRESS_REASONS else "press_refused"}
 
 
+# The causes a press can report (the press script's own, the in-page origin guard's, and the refusals of
+# the secret path it runs on); anything else is reported as ``press_refused``.
 _PRESS_REASONS = ("not_found", "disabled", "changed", "origin_changed", "supervisor_required", "human_has_control",
-                  "page_navigated")
+                  "page_navigated", "eval_failed")
 _SUBMIT_ENABLE_TRIES = 4
 _SUBMIT_ENABLE_WAIT_S = 0.25
 
@@ -1184,10 +1207,15 @@ def _result_text(task_id: str, frame: Optional[_FrameCtx], origin: str, before: 
     """The lines the page shows now that it did not show before the code went in (the code's part first,
     then the page), once they stop changing or ``wait`` runs out. A part whose text could not be read
     before is not reported (everything in it would look new). Never the code itself."""
+    def typed_digits(line: str) -> bool:
+        # A widget that draws each typed digit (or a few) in its own box shows pieces of the code as lines of
+        # digits alone, too short for the scrub to recognise: a digits-only line that is part of the code is
+        # dropped. Any other line, a numeric reference or order number included, is kept (and scrubbed).
+        bare = re.sub(r"[^0-9A-Za-z]", "", line)
+        return bool(_DIGITS_ONLY.fullmatch(line)) and (not bare or bare.lower() in code.lower())
+
     def lines(text: Optional[str]) -> list[str]:
-        # A line of digits alone is never the page's answer, and a widget that draws each typed digit in
-        # its own box shows the code that way: such lines are dropped, never reported.
-        return [ln.strip() for ln in (text or "").splitlines() if ln.strip() and not _DIGITS_ONLY.fullmatch(ln.strip())]
+        return [ln.strip() for ln in (text or "").splitlines() if ln.strip() and not typed_digits(ln.strip())]
 
     seen = set(lines(before[0])) | set(lines(before[1]))
     deadline = time.monotonic() + wait

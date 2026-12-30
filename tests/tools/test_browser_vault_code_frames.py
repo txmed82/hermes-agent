@@ -257,7 +257,7 @@ def test_verify_is_not_pressed_without_consent():
     assert out["success"] is True and sup.frame_typed == [("P1", CODE)]
     assert sup.pressed == 0 and out["submitted"] is False and out["submit_button"] == "Verify"
     assert not any("const press = true" in e for e in _frame_scripts(sup))
-    assert "chose not to press" in out["next"]
+    assert "was not pressed" in out["next"] and "declined, or no approval card" in out["next"]
 
 
 def test_split_six_boxes_in_the_frame_get_one_digit_each():
@@ -510,3 +510,30 @@ def _enter_raw(sup, answer=CODE):
             return browser_vault_tool.browser_vault_enter_code("", task_id="t")
     finally:
         unlock_mod.set_code_prompt_callback(None)
+
+
+def test_a_numeric_answer_that_is_not_part_of_the_code_is_kept():
+    sup = _Sup([], [{"frame_id": "P1", "origin": PAYMENTS, "oopif": True}])
+    sup.after_press = "Verified. Reference:\n839-201\n6\n04"
+    out = json.loads(_enter(sup))
+    parts = out["result_text"].split(" / ")
+    assert "839-201" in parts and "6" not in parts and "04" not in parts
+
+
+def test_a_press_the_page_refused_without_a_reason_is_press_refused_not_a_decline():
+    sup = _Sup([], [{"frame_id": "P1", "origin": PAYMENTS, "oopif": True}])
+    sup.press_answer = {"pressed": False}
+    out = json.loads(_enter(sup))
+    assert out["submitted"] is False and out["submit_error"] == "press_refused"
+    assert "could not be pressed" in out["next"]
+
+
+def test_code_frame_rules_must_stay_in_the_regex_subset_javascript_reads_alike():
+    import re as _re
+
+    from tools.browser_vault_tool import CODE_FRAME_ORIGINS, _check_portable
+
+    _check_portable(CODE_FRAME_ORIGINS)
+    for bad in (r"(?P<host>ads)\.google\.com", r"(?i)google\.com", r"\Agoogle\.com\Z", r"ads\.google\.com(?=x)"):
+        with pytest.raises(ValueError, match="portable subset"):
+            _check_portable(((_re.compile(bad), (PAYMENTS,)),))

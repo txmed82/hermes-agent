@@ -101,3 +101,16 @@ class TestCodeFrameTabProbe:
         from tools.browser_vault_tool import _TAB_PROBES, _code_frame_tab_probe
 
         assert _code_frame_tab_probe() in _TAB_PROBES["otp"]
+
+
+@pytestmark_node
+def test_the_probe_and_python_agree_on_which_top_origins_vouch_for_the_frame():
+    from tools.browser_vault_tool import CODE_FRAME_ORIGINS, code_frame_origins
+
+    tops = ["https://ads.google.com", "https://google.com", "https://a.b.google.com", "https://evil-google.com",
+            "https://ads.google.com.evil.example", "http://ads.google.com", "https://ads.google.com:8443",
+            "https://shop.example"]
+    rules = json.dumps([[p.pattern, list(o)] for p, o in CODE_FRAME_ORIGINS])
+    js = _run("", "((rules, tops) => tops.map((t) => rules.some((r) => new RegExp('^(?:' + r[0] + ')$').test(t))))("
+              + rules + ", " + json.dumps(tops) + ")")
+    assert js == [bool(code_frame_origins(t)) for t in tops]
