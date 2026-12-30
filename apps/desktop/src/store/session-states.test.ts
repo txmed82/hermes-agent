@@ -25,6 +25,7 @@ import {
   setUnlistedSessionOwnerRows
 } from '@/store/session'
 import { $focusedStoredSessionId } from '@/store/session-focus'
+import { noteUserSessionOpen } from '@/store/session-open-intent'
 import type { SessionProfileRoute } from '@/store/session-request-router'
 import type { SessionTile } from '@/store/session-states'
 import type * as SessionStatesModule from '@/store/session-states'
@@ -1225,16 +1226,33 @@ describe('boot-restore selection homing (⌘R tab persistence)', () => {
     expect(activePane()).toBe('workspace')
   })
 
-  it('once the user moves focus, re-selecting the chat a reset cleared homes again', () => {
+  it('once the user opens a chat, re-selecting the chat a reset cleared homes again', () => {
     $layoutTree.set(mainGroup())
     $selectedStoredSessionId.set('main-d')
     $selectedStoredSessionId.set(null)
 
-    // The user fronts the tile tab: whatever they pick next is their own move.
+    // The user fronts the tile tab, then opens the chat from the sidebar
+    // (every open door bumps the user-open revision): their own navigation.
     $layoutTree.set(mainGroup())
     noteActiveTreeGroup('main')
+    noteUserSessionOpen()
     $selectedStoredSessionId.set('main-d')
     expect(activePane()).toBe('workspace')
+  })
+
+  it('programmatic focus moves between the reset and the rebind do not erase the memory', () => {
+    $layoutTree.set(mainGroup())
+    $selectedStoredSessionId.set('main-f')
+    $layoutTree.set(mainGroup())
+    noteActiveTreeGroup('main')
+
+    $selectedStoredSessionId.set(null)
+    // A resume or reveal moves the interaction tracker on its own.
+    noteActiveTreeGroup(null)
+    noteActiveTreeGroup('main')
+    $selectedStoredSessionId.set('main-f')
+    expect(activePane()).toBe(tilePane('t'))
+    noteActiveTreeGroup(null)
   })
 })
 

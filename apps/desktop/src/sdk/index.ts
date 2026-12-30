@@ -92,6 +92,7 @@ import {
   setSessionOwnerHint
 } from '@/store/session'
 import { $focusedStoredSessionId } from '@/store/session-focus'
+import { currentUserSessionOpen, LAUNCH_USER_SESSION_OPEN } from '@/store/session-open-intent'
 import {
   $focusedRuntimeId,
   $focusedSessionState,
@@ -1284,6 +1285,13 @@ export const host = {
     isStaleTile?: (tile: { storedSessionId: string; workspaceTabTitle?: string }) => boolean,
     onlyStoredIds?: readonly string[]
   ): null | string => focusWorkspaceOwnerSessionTile(workspaceOwnerKey, isStaleTile, onlyStoredIds),
+
+  /** Has the person opened a chat in this window since launch (sidebar row,
+   *  ⌘K, a notification, a bot row: every door through openSession)? Route
+   *  effects that select a chat on their own never count. Lets a launch-time
+   *  restore stand down once the user has chosen something. Feature-detect on
+   *  older desktops. */
+  userOpenedSessionSinceLaunch: (): boolean => currentUserSessionOpen() !== LAUNCH_USER_SESSION_OPEN,
 
   /** Reactive on-screen visibility of a contributed pane: true while it is in
    *  the layout tree, not dismissed/hidden, its zone un-minimized, AND holding

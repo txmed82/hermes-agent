@@ -24,7 +24,6 @@ import { routeSessionId } from '@/app/routes'
 import type { ClientSessionState } from '@/app/types'
 import { findGroupOfPane } from '@/components/pane-shell/tree/model'
 import {
-  $activeTreeGroup,
   $layoutTree,
   focusedSessionTabAnchor,
   isPaneVisible,
@@ -90,6 +89,7 @@ import { $sessionsWaitingOnCard, sessionNeedsInput } from './session-card-wait'
 import { secondaryProfileOwnerForEvent } from './session-event-provenance'
 import { $focusedStoredSessionId, TILE_PANE_PREFIX } from './session-focus'
 import { turnHasReply, withNoReplyNotice } from './session-no-reply'
+import { currentUserSessionOpen } from './session-open-intent'
 import { assertSessionOwnerResolved } from './session-owner-resolution'
 import {
   isSessionOwnerRoute,
@@ -3037,15 +3037,13 @@ export function markSelectionRestore() {
 let lastPrimarySelection: null | string = $selectedStoredSessionId.get()
 let selectionBeforeReset: null | string = null
 
-// The memory only bridges a reset and its rebind. Once the user interacts with
-// a zone (pointerdown/focusin, or an open that fronts a tab) the next selection
-// is their own navigation again, even when it names the chat the reset
-// cleared. Keyed on the interaction tracker, not the derived focused pane: a
-// reconnect re-docks tiles and rewrites the layout tree, and those programmatic
-// edits must not erase the memory before the rebind arrives.
-$activeTreeGroup.listen(() => {
-  selectionBeforeReset = null
-})
+// The memory only bridges a reset and its rebind. Once the person opens a chat
+// (every door goes through openSession, which bumps the user-open revision) the
+// next selection is their own navigation, even when it names the chat the
+// reset cleared. Programmatic focus and layout changes (a reconnect re-docking
+// tiles, a resume fronting a pane) never bump it, so they cannot erase the
+// memory before the rebind arrives.
+let userOpenAtReset = currentUserSessionOpen()
 
 /** Does this selection change front the workspace tab? Pure: `beforeReset` is
  *  the chat a preceding null edge cleared, if any. */
@@ -3076,12 +3074,15 @@ $selectedStoredSessionId.listen(selected => {
 
   if (!selected) {
     // Keep the FIRST chat a run of resets cleared: null → null is no new info.
-    selectionBeforeReset = selectionBeforeReset ?? previous
+    if (!selectionBeforeReset && previous) {
+      selectionBeforeReset = previous
+      userOpenAtReset = currentUserSessionOpen()
+    }
 
     return
   }
 
-  const beforeReset = selectionBeforeReset
+  const beforeReset = currentUserSessionOpen() === userOpenAtReset ? selectionBeforeReset : null
   selectionBeforeReset = null
 
   const sameChat = (a: string, b: string) => lineageAliases(a, $sessions.get()).includes(b)

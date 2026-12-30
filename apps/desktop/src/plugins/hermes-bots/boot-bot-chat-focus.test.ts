@@ -20,6 +20,7 @@ const { hostMock } = vi.hoisted(() => ({
   hostMock: {
     focusOpenWorkspaceSession: vi.fn(),
     notify: vi.fn(),
+    userOpenedSessionSinceLaunch: vi.fn(() => false),
     request: vi.fn(),
     state: {
       connectionId: { get: () => 'local' },
@@ -82,6 +83,7 @@ async function load({ focused = 'ordinary-thread', visible = true }: { focused?:
   vi.resetModules()
   hostMock.state.focusedStoredSessionId = atom<null | string>(focused)
   hostMock.focusOpenWorkspaceSession = vi.fn(() => 'bot-chat-tip')
+  hostMock.userOpenedSessionSinceLaunch = vi.fn(() => false)
 
   const [actions, botState] = await Promise.all([import('./roster-actions'), import('./bot-state')])
 
@@ -161,6 +163,26 @@ describe('boot restore of the selected bot’s Bot Chat', () => {
 
     expect(actions.restoreSelectedBotChatFocus(personal, t0 + actions.BOOT_BOT_CHAT_FOCUS_WINDOW_MS + 1)).toBeNull()
     expect(actions.restoreSelectedBotChatFocus(personal, t0 + 10)).toBeNull()
+    expect(hostMock.focusOpenWorkspaceSession).not.toHaveBeenCalled()
+  })
+
+  it('stands down once the user opened any chat in this window, bot or not', async () => {
+    const { actions } = await load({})
+    hostMock.userOpenedSessionSinceLaunch = vi.fn(() => true)
+
+    expect(actions.restoreSelectedBotChatFocus(personal)).toBeNull()
+    expect(hostMock.focusOpenWorkspaceSession).not.toHaveBeenCalled()
+  })
+
+  it('a retry stands down when focus moved since the first attempt (a tab click opens nothing)', async () => {
+    const { actions } = await load({})
+    hostMock.focusOpenWorkspaceSession = vi.fn().mockReturnValue(null)
+
+    expect(actions.restoreSelectedBotChatFocus(personal)).toBeNull()
+    ;(hostMock.state.focusedStoredSessionId as ReturnType<typeof atom<null | string>>).set('another-thread')
+    hostMock.focusOpenWorkspaceSession = vi.fn().mockReturnValue('bot-chat-tip')
+
+    expect(actions.restoreSelectedBotChatFocus(personal)).toBeNull()
     expect(hostMock.focusOpenWorkspaceSession).not.toHaveBeenCalled()
   })
 
