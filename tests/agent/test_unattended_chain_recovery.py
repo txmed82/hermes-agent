@@ -57,9 +57,9 @@ def test_recovery_ladder_takes_rate_limits_only_on_cron(platform, reason, eligib
 @pytest.mark.parametrize("platform, rewound", [("cron", 0), ("cli", 1)])
 def test_a_cron_ladder_cycle_reopens_the_fallback_chain(platform, rewound):
     agent = _agent(platform)
-    retry = SimpleNamespace(auto_recovery_cycles_used=0, restart_with_redirected_messages=False)
+    retry = SimpleNamespace(auto_recovery_cycles_used=0, restart_with_redirected_messages=False, offline_waited_s=0.0)
     classified = ClassifiedError(reason=FailoverReason.overloaded, status_code=503)
-    with patch("agent.turn_recovery.interruptible_backoff_sleep", return_value=None):
+    with patch("agent.turn_interrupt_exit.interruptible_backoff_sleep", return_value=None):
         verdict = auto_recover_after_exhaustion(
             agent, RuntimeError("503"), classified, retry, messages=[], conversation_history=None,
             api_call_count=3)

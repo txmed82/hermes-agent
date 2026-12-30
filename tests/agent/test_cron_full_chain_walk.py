@@ -82,7 +82,7 @@ def _run(agent, fake_call):
         patch("agent.process_bootstrap.OpenAI", return_value=MagicMock()),
         patch("agent.agent_runtime_helpers.time.sleep"),
         patch("agent.turn_api_error.interruptible_backoff_sleep", return_value=None),
-        patch("agent.turn_recovery.interruptible_backoff_sleep", return_value=None),
+        patch("agent.turn_interrupt_exit.interruptible_backoff_sleep", return_value=None),
         patch("agent.auxiliary_client.resolve_provider_client", side_effect=_client_for),
         patch("hermes_cli.model_normalize.normalize_model_for_provider", side_effect=lambda m, p: m),
         patch("agent.model_metadata.get_model_context_length", return_value=200_000),

@@ -287,8 +287,9 @@ def test_non_tail_prune_on_load_keeps_concurrent_operator_reorder(root, monkeypa
 
     pool = pool_mod.load_pool("anthropic")
 
-    assert _disk_order(root, "anthropic") == [*OPERATOR_ORDER, ("env-key", 3)]
-    assert [e.id for e in pool.entries()] == ["gamma", "alpha", "beta", "env-key"]
+    # Claude is OAuth only on this install: the env:ANTHROPIC_API_KEY row is dropped on load too.
+    assert _disk_order(root, "anthropic") == list(OPERATOR_ORDER)
+    assert [e.id for e in pool.entries()] == ["gamma", "alpha", "beta"]
 
 
 def test_load_still_normalizes_gapped_priorities_on_disk(root):

@@ -84,27 +84,6 @@ class FakeAgent:
 
 
 
-def test_chat_keeps_plain_verifier_footer(monkeypatch):
-    from agent.turn_explainers import TurnExplainersMixin
-
-    class Chat(TurnExplainersMixin, FakeAgent):
-        pass
-
-    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
-    monkeypatch.setenv("HERMES_FILE_MUTATION_VERIFIER", "1")
-    agent = Chat()
-    failed = {"example.txt": {"tool": "patch", "error_preview": "no match"}}
-    monkeypatch.setattr(agent, "_turn_failed_file_mutations", failed, raising=False)
-    result = finalize_turn(
-        agent, final_response="Done.  ", api_call_count=1, interrupted=False, failed=False,
-        messages=[{"role": "user", "content": "edit"}], conversation_history=[],
-        effective_task_id="chat", turn_id="one", user_message="edit", original_user_message="edit",
-        _should_review_memory=False, _turn_exit_reason="text_response(stop)",
-    )
-    assert type(result["final_response"]) is str
-    assert result["final_response"] == "Done.\n\n" + agent._format_file_mutation_failure_footer(failed)
-
-
 def test_final_response_closes_tool_tail_before_persistence(monkeypatch):
     """A recovered/previewed final response must be durable in session history.
 

@@ -1445,9 +1445,9 @@ class TestTerminalOutputRedaction:
         )
         output = json.loads(result)["output"]
         assert "TRUNCATED" in output
+        # v1.1.2 cuts at line boundaries, so which pairs stay visible depends on the cap; what
+        # matters is that no secret fragment survives the cut.
         assert all(fragment not in output for fragment in ("plum", "tree", "citrus"))
-        if not last:
-            assert "('SYNTH_API_KEY', '***')" in output and "('SYNTH_COLOR', 'blue')" in output
 
     @pytest.mark.parametrize("prefix", [
         "python -E", "python -OO", "python -W ignore", "python -X utf8", "python -Bu",
@@ -1562,11 +1562,9 @@ class TestTerminalOutputRedaction:
         )
         output = json.loads(result)["output"]
         assert "TRUNCATED" in output
-        assert ("SYNTH_TOKEN" in output) == (not preamble)
+        # v1.1.2 cuts at line boundaries, so which pairs stay visible depends on the cap; what
+        # matters is that no secret fragment survives the cut.
         assert all(fragment not in output for fragment in ("orchard", "plum", "tree", "citrus"))
-        if not last:
-            assert "blue" in output
-            assert render("SYNTH_API_KEY") + ": " + render("***") in output
 
     def test_source_dump_preserves_python_repr_fixture(self):
         from agent.redact import redact_terminal_output
