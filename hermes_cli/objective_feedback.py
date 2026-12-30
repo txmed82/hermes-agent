@@ -32,7 +32,10 @@ def _detail(state):
         if judged == {"verdict": "error"}:
             return "No valid whole-outcome verdict (judge_error). Stop for reconciliation."
         if state["challenged"] is True:
-            return "The stall challenge returned no valid plan (judge_error). Stop for reconciliation."
+            return ("The stall challenge returned no valid plan (judge_error). Stop for reconciliation. "
+                    + objectives.CHALLENGE_LIMITS)
+    if wait == "invalid_checkpoint":
+        return "Invalid checkpoint. Stop for reconciliation. " + objectives.CHECKPOINT_LIMITS
     if wait == "needs_input" and judged == {"verdict": "blocked"}:
         return "The judge blocked the whole outcome (needs_input). Stop for reconciliation."
     if wait:
@@ -42,7 +45,7 @@ def _detail(state):
     if judged == {"verdict": "continue"}:
         return ("The judge did not accept the whole outcome (continue) despite verified criterion receipts. "
                 "Return a checkpoint for a new read-only check within the original limits or a stop. "
-                "Do not resubmit the report.")
+                f"Do not resubmit the report. {objectives.CHECKPOINT_LIMITS}")
     if judged is False:
         return ("No judgment recorded. Check metadata.objective, the endpoint and required proof against "
                 "the frozen contract. A report is not evidence.")

@@ -146,6 +146,10 @@ def test_build_refusal_explains_ci_receipts_not_extra_attachments(board, monkeyp
     assert all(v["ci"] == k and "attachment_id" not in v for k, v in prompts[0]["verified"].items())
     assert "whole outcome" in error and "continue" in error and "stale" not in error
     assert "CI" in error and "attachment" in error and "checkpoint" in error
+    for message in (kb.build_worker_context(board, tid, compact=True), error):
+        assert all(field in message for field in ("failed_approach", "hypothesis", "next_check"))
+        assert "240 characters" in message and "before trimming" in message
+        assert "2048 characters" in message and "JSON" in message
     assert all(s not in error for s in ("private", url, branch, "unrelated offline QA"))
     assert "whole outcome" in json.loads(tools._handle_complete(args))["error"]
     assert len(prompts) == 1
@@ -153,7 +157,7 @@ def test_build_refusal_explains_ci_receipts_not_extra_attachments(board, monkeyp
 
 @pytest.mark.parametrize("case, expected", [
     ("missing", "no judgment"), ("blocked", "needs_input"), ("error", "judge_error"),
-    ("challenge", "challenge"), ("parent", "unsatisfied parent"),
+    ("challenge", "challenge"), ("invalid", "invalid checkpoint"), ("parent", "unsatisfied parent"),
 ])
 def test_worker_feedback_distinguishes_proof_and_judge_stops(board, monkeypatch, case, expected):
     from hermes_cli import goals, objectives
@@ -176,12 +180,14 @@ def test_worker_feedback_distinguishes_proof_and_judge_stops(board, monkeypatch,
         args.pop("metadata")
     elif case == "parent":
         board.execute("UPDATE tasks SET status='todo' WHERE id=?", (parent,))
-    elif case == "challenge":
-        for _ in range(2):
-            objectives._advance(board, objectives.status(board, tid), checkpoint())
+    replies = {"invalid": [checkpoint(hypothesis="private" * 40)], "challenge": [checkpoint()] * 2}
+    for reply in replies.get(case, []):
+        objectives._advance(board, objectives.status(board, tid), reply)
     error = json.loads(tools._handle_complete(args))["error"]
     assert expected in error.lower() and "private" not in error
-    assert calls == ([] if case in {"missing", "parent"} else [1])
+    if case in {"invalid", "challenge"}:
+        assert "240 characters" in error and "2048 characters" in error
+    assert calls == ([] if case in {"missing", "invalid", "parent"} else [1])
     task = kb.get_task(board, tid)
     assert task and task.current_run_id == run
 
@@ -304,6 +310,8 @@ def test_stall_gets_one_independent_alternative_no_replay(board, monkeypatch):
     drive(tid, checkpoint(), turn)
     assert len(prompts) == 2
     assert len(calls) == 1 and "compare header" in prompts[-1]
+    for instruction in [*prompts, *calls]:
+        assert "240 characters" in instruction and "2048 characters" in instruction
     assert kb.get_task(board, tid).status == "blocked"
     with connect_closing() as fresh:
         state = objectives.status(fresh, tid)
@@ -498,6 +506,48 @@ def test_missing_limits_and_downgrade_rejected(board):
             kb.create_task(board, **dict(dict(title="goal", assignee="default", objective=SPEC,
                                               goal_mode=True, goal_max_turns=2, max_runtime_seconds=90), **change))
     assert kb.complete_task(board, ordinary, summary="atomic")
+
+
+@pytest.mark.parametrize("target", ["failed_approach", "hypothesis", "next_check", "JSON"])
+def test_checkpoint_limits_and_safe_stop(board, monkeypatch, target):
+    from hermes_cli import objectives
+
+    tid = create()
+    run = claim(board, tid, monkeypatch)
+    step = objectives.stepper(tid, run, board.execute("PRAGMA database_list").fetchone()[2])
+    marker = "private sample"
+    if target == "JSON":
+        valid = checkpoint(evidence={}).ljust(2048)
+        invalid = checkpoint(next_check=marker, evidence={}).ljust(2049)
+    else:
+        valid = checkpoint(**{target: "é" * 240}, evidence={})
+        invalid = checkpoint(**{target: marker.ljust(241)}, evidence={})
+    assert step(valid)
+    assert step(invalid) is None
+    state = objectives.status(board, tid)
+    event = kb._latest_event(board, tid, "blocked", run)
+    assert state and event
+    assert state["turn"] == 2 and state["stalls"] == 1 and state["wait"] == "invalid_checkpoint"
+    reason = json.loads(event[0])["reason"]
+    assert marker not in json.dumps(state) and marker not in reason
+    assert f"{target} too long" in reason and "240 characters" in reason and "2048 characters" in reason
+
+
+def test_overlong_challenge_stops_without_echo(board, monkeypatch):
+    from hermes_cli import goals, objectives
+
+    tid = create()
+    run = claim(board, tid, monkeypatch)
+    reply = json.dumps({"hypothesis": "private sample".ljust(241), "next_check": "inspect header"})
+    monkeypatch.setattr(goals, "_call_goal_judge_llm", lambda *args: reply)
+    drive(tid, checkpoint(), lambda prompt: checkpoint())
+    state = objectives.status(board, tid)
+    event = kb._latest_event(board, tid, "blocked", run)
+    assert state and event
+    assert state["wait"] == "judge_error" and state["challenged"] and state["turn"] == 2
+    reason = json.loads(event[0])["reason"]
+    assert "private sample" not in json.dumps(state) and "private sample" not in reason
+    assert "challenge" in reason and "240 characters" in reason and "2048 characters" in reason
 
 
 def test_unstructured_text_and_sensitive_fields_are_not_checkpoints(board, monkeypatch):
