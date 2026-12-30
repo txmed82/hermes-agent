@@ -20,7 +20,7 @@ const { hostMock } = vi.hoisted(() => ({
   hostMock: {
     focusOpenWorkspaceSession: vi.fn(),
     notify: vi.fn(),
-    userOpenedSessionSinceLaunch: vi.fn(() => false),
+    userActedSinceLaunch: vi.fn(() => false),
     request: vi.fn(),
     state: {
       connectionId: { get: () => 'local' },
@@ -83,7 +83,7 @@ async function load({ focused = 'ordinary-thread', visible = true }: { focused?:
   vi.resetModules()
   hostMock.state.focusedStoredSessionId = atom<null | string>(focused)
   hostMock.focusOpenWorkspaceSession = vi.fn(() => 'bot-chat-tip')
-  hostMock.userOpenedSessionSinceLaunch = vi.fn(() => false)
+  hostMock.userActedSinceLaunch = vi.fn(() => false)
 
   const [actions, botState] = await Promise.all([import('./roster-actions'), import('./bot-state')])
 
@@ -168,7 +168,7 @@ describe('boot restore of the selected bot’s Bot Chat', () => {
 
   it('stands down once the user opened any chat in this window, bot or not', async () => {
     const { actions } = await load({})
-    hostMock.userOpenedSessionSinceLaunch = vi.fn(() => true)
+    hostMock.userActedSinceLaunch = vi.fn(() => true)
 
     expect(actions.restoreSelectedBotChatFocus(personal)).toBeNull()
     expect(hostMock.focusOpenWorkspaceSession).not.toHaveBeenCalled()
@@ -186,14 +186,31 @@ describe('boot restore of the selected bot’s Bot Chat', () => {
     expect(actions.restoreSelectedBotChatFocus(personal)).toBe('bot-chat-tip')
   })
 
-  it('a retry stands down when the user moved off the thread the launch restore landed on', async () => {
+  it('stands down when the user clicked a tab before the first roster answer (no open, still input)', async () => {
+    const { actions } = await load({ focused: 'tile-they-picked' })
+    hostMock.userActedSinceLaunch = vi.fn(() => true)
+
+    expect(actions.restoreSelectedBotChatFocus(personal)).toBeNull()
+    expect(hostMock.focusOpenWorkspaceSession).not.toHaveBeenCalled()
+  })
+
+  it('a retry stands down once the user pressed anything after the first attempt', async () => {
     const { actions } = await load({})
     hostMock.focusOpenWorkspaceSession = vi.fn().mockReturnValue(null)
 
     expect(actions.restoreSelectedBotChatFocus(personal)).toBeNull()
-    // A tab click onto another chat (or another bot's tab): opens nothing.
     ;(hostMock.state.focusedStoredSessionId as ReturnType<typeof atom<null | string>>).set('seldinger-bot-chat')
+    hostMock.userActedSinceLaunch = vi.fn(() => true)
     hostMock.focusOpenWorkspaceSession = vi.fn().mockReturnValue('bot-chat-tip')
+
+    expect(actions.restoreSelectedBotChatFocus(personal)).toBeNull()
+    expect(hostMock.focusOpenWorkspaceSession).not.toHaveBeenCalled()
+  })
+
+  it('refuses on a shell that cannot tell whether the user acted', async () => {
+    const { actions } = await load({})
+    // @ts-expect-error older shell
+    delete hostMock.userActedSinceLaunch
 
     expect(actions.restoreSelectedBotChatFocus(personal)).toBeNull()
     expect(hostMock.focusOpenWorkspaceSession).not.toHaveBeenCalled()
@@ -215,7 +232,7 @@ describe('boot restore of the selected bot’s Bot Chat', () => {
     hostMock.focusOpenWorkspaceSession = vi.fn().mockReturnValue(null)
 
     expect(actions.restoreSelectedBotChatFocus(personal)).toBeNull()
-    hostMock.userOpenedSessionSinceLaunch = vi.fn(() => true)
+    hostMock.userActedSinceLaunch = vi.fn(() => true)
     hostMock.focusOpenWorkspaceSession = vi.fn().mockReturnValue('bot-chat-tip')
 
     expect(actions.restoreSelectedBotChatFocus(personal)).toBeNull()

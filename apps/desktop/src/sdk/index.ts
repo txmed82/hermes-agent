@@ -33,7 +33,8 @@ import {
   registerPaneCloser,
   removeTreePane,
   revealTreePane,
-  undismissTreePanes
+  undismissTreePanes,
+  userGesturedSinceLaunch
 } from '@/components/pane-shell/tree/store'
 import {
   $workspaceMode,
@@ -1286,12 +1287,13 @@ export const host = {
     onlyStoredIds?: readonly string[]
   ): null | string => focusWorkspaceOwnerSessionTile(workspaceOwnerKey, isStaleTile, onlyStoredIds),
 
-  /** Has the person opened a chat in this window since launch (sidebar row,
-   *  ⌘K, a notification, a bot row: every door through openSession)? Route
-   *  effects that select a chat on their own never count. Lets a launch-time
-   *  restore stand down once the user has chosen something. Feature-detect on
-   *  older desktops. */
-  userOpenedSessionSinceLaunch: (): boolean => currentUserSessionOpen() !== LAUNCH_USER_SESSION_OPEN,
+  /** Has the person done anything in this window since launch: opened a chat
+   *  (every door through openSession) or pressed a pointer or a key (a tab
+   *  click opens nothing but is still their choice)? Focus moves the app makes
+   *  on its own (resume, reveal, tile re-dock) never count. Lets a launch-time
+   *  restore act only before the user has. Feature-detect on older desktops. */
+  userActedSinceLaunch: (): boolean =>
+    currentUserSessionOpen() !== LAUNCH_USER_SESSION_OPEN || userGesturedSinceLaunch(),
 
   /** Reactive on-screen visibility of a contributed pane: true while it is in
    *  the layout tree, not dismissed/hidden, its zone un-minimized, AND holding
