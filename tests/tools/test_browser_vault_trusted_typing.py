@@ -454,6 +454,7 @@ class _CardPage(_Supervisor):
         self.events: list[tuple[str, Any]] = []
 
     def page_frames(self, session_id, **kwargs):
+        self.events.append(("listing",))
         if session_id != self.sid:
             return {"ok": False, "error": "the page session changed since it was validated", "code": "session_changed"}
         return {"ok": True, "main": "F0", "frames": [{"id": "F0", "parent": None, "origin": "https://example.com",
@@ -461,6 +462,7 @@ class _CardPage(_Supervisor):
 
     def _answer(self, expression):
         if "tags.includes(e.tagName)" in expression:  # _FOREIGN_FRAME_PROBE
+            self.events.append(("probe",))
             return {"risky": self.foreign_frame, "seen": self.seen}
         if 'refused: "focus_lost"' in expression:
             self.events.append(("focus", int(expression.split('"index": ', 1)[1].split(",", 1)[0]),
@@ -485,6 +487,10 @@ def test_card_fields_are_typed_each_after_its_own_focus_check(tmp_path):
     assert sup.typed == [CARD_NUMBER, CVC]
     keyed = [e for e in sup.events if e[0] in ("focus", "type")]
     assert keyed == [("focus", 0, True), ("type", CARD_NUMBER), ("focus", 1, True), ("type", CVC)]
+    # The focus check is the very last thing before each key; the frame listing runs ahead of it.
+    for i, event in enumerate(sup.events):
+        if event[0] == "type":
+            assert sup.events[i - 1][0] == "focus" and ("listing",) in sup.events[:i - 1], sup.events
     assert ("script-write", 2) not in sup.events
     assert CARD_NUMBER not in json.dumps(out) and CVC not in json.dumps(out)
 

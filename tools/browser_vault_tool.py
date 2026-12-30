@@ -1037,12 +1037,13 @@ def _trusted_typing_fill(supervisor: Any, task_id: str, type_fills: list[dict[st
                     and not int(checked.get("reverted", 0) or 0))
 
         def _focused_insert(text: str, *, refocus: bool = True) -> Optional[dict[str, Any]]:
-            return _assert_focus(refocus=refocus) or _frames_clear() or _insert(text, last["document"])
+            # The focus check is the last script before the key: nothing runs between it and the insert.
+            return _frames_clear() or _assert_focus(refocus=refocus) or _insert(text, last["document"])
 
         def _frames_clear() -> Optional[dict[str, Any]]:
             # A card key goes only while the browser still lists no frame the scripts cannot see and the
-            # page holds no rendered frame they cannot see into: checked right before EVERY insert (the
-            # bulk one and each key of a retype), after the focus check, so the gap is one round trip.
+            # page holds no rendered frame they cannot see into: checked before EVERY insert (the bulk
+            # one and each key of a retype), ahead of the focus check, which re-walks the visible frames.
             if not frames or _card_frames_clear(task_id, page_origin):
                 return None
             return _abort("frame_on_page", "Refused: a frame that could take the focus is on the page; "
