@@ -564,3 +564,46 @@ def test_a_single_line_longer_than_the_cap_is_never_cut_inside_a_redaction_mark(
     sup.after_press = "x" * (_RESULT_TEXT_MAX - 6) + CODE + " tail"
     text = json.loads(_enter(sup))["result_text"]
     assert len(text) <= _RESULT_TEXT_MAX and "[REDAC" not in text and not text.endswith("[")
+
+
+def test_a_short_code_returns_no_page_text_at_all():
+    sup = _Sup([], [{"frame_id": "P1", "origin": PAYMENTS, "oopif": True}])
+    sup.button = {"found": True, "label": "Verify 42", "enabled": True}
+    sup.after_press = "Code 42 accepted, ref 4 2"
+    raw = _enter(sup, answer="42")
+    out = json.loads(raw)
+    assert out["success"] is True and "result_text" not in out
+    assert out["submit_button"] == "Submit" and "42" not in raw
+
+
+def test_a_saved_logins_tab_probe_knows_its_other_saved_origins():
+    from tools import browser_vault_tool
+
+    login = VaultItemMeta(id="l", kind="login", label="x", origin="https://shop.example",
+                          created_at="2026-01-01T00:00:00Z", allowed_origins=("https://shop.example", "https://auth.shop.example"))
+    probe = browser_vault_tool._code_tab_probe(login)
+    assert json.dumps("https://auth.shop.example")[1:-1] in probe and "shop\\\\.example" in probe
+    assert browser_vault_tool._code_tab_probe() == browser_vault_tool._TAB_PROBES["otp"]
+    seen = {}
+
+    class _B:
+        name = "local"
+
+        def get_meta(self, handle):
+            return login
+
+    def focus(task_id, origins, kind, *, probe=None):
+        seen["probe"] = probe
+
+
+    with patch("agent.vault_backends.backend_for_handle", return_value=_B()), \
+            patch.object(browser_vault_tool, "_focus_bound_origin", side_effect=focus), \
+            patch.object(browser_vault_tool, "_current_page_check", return_value=None):
+        browser_vault_tool.browser_vault_enter_code("l", task_id="t")
+    assert seen["probe"] == probe
+
+
+def test_a_short_code_keeps_a_label_that_does_not_carry_it():
+    sup = _Sup([], [{"frame_id": "P1", "origin": PAYMENTS, "oopif": True}])
+    out = json.loads(_enter(sup, answer="42"))
+    assert out["submit_button"] == "Verify" and "result_text" not in out

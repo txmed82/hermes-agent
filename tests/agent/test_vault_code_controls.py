@@ -119,3 +119,21 @@ def test_the_probe_and_python_agree_on_which_top_origins_vouch_for_the_frame():
     js = _run("", "((rules, tops) => tops.map((t) => rules.some((r) => new RegExp('^(?:' + r[0] + ')$').test(t))))("
               + rules + ", " + json.dumps(tops) + ")")
     assert js == [bool(code_frame_origins(t)) for t in tops]
+
+
+@pytestmark_node
+def test_a_saved_login_tab_with_a_frame_on_its_other_saved_origin_is_a_code_tab():
+    from agent.vault_store import VaultItemMeta
+    from tools.browser_vault_tool import _code_frame_tab_probe
+
+    login = VaultItemMeta(id="l", kind="login", label="x", origin="https://shop.example",
+                          created_at="2026-01-01T00:00:00Z", allowed_origins=("https://shop.example", "https://auth.shop.example"))
+
+    def probe(top, src):
+        setup = ("window.location.origin = " + json.dumps(top) + ";\n{ const f = add(document, 'iframe'); f.src = "
+                 + json.dumps(src) + "; f.getClientRects = () => [1]; }\n")
+        return _run(setup, _code_frame_tab_probe(login))
+
+    assert probe("https://shop.example", "https://auth.shop.example/2fa") is True
+    assert probe("https://shopXexample", "https://auth.shop.example/2fa") is False  # the dot is literal
+    assert probe("https://shop.example", "https://evil.example/2fa") is False

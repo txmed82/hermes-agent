@@ -607,7 +607,8 @@ def _card_frame_typing_clear(task_id: str, supervisor: Any, session: Optional[st
         and not isinstance(listed.get("count"), bool)
 
 
-def _focus_bound_origin(task_id: str, origins: str | tuple[str, ...], kind: str) -> Optional[_CheckedPage]:
+def _focus_bound_origin(task_id: str, origins: str | tuple[str, ...], kind: str, *,
+                        probe: Optional[str] = None) -> Optional[_CheckedPage]:
     """Point the supervisor's page session at the open tab on one of ``origins`` that holds a ``kind``
     form (browser_exec sessions open their own tabs, so the tab the supervisor attached to first is
     rarely the login page); the tab browser_exec drives wins over every other on any of them. Returns
@@ -622,7 +623,7 @@ def _focus_bound_origin(task_id: str, origins: str | tuple[str, ...], kind: str)
         supervisor = None
     if supervisor is None:
         return None
-    focused = supervisor.focus_page(origins, accept=_TAB_PROBES.get(kind))
+    focused = supervisor.focus_page(origins, accept=probe or _TAB_PROBES.get(kind))
     if not focused.get("ok"):
         return None
     if isinstance(origins, str):
@@ -668,7 +669,8 @@ def _unreadable_page_refusal(task_id: str, no_page_error: str) -> dict[str, Any]
     return {"success": False, "error": no_page_error}
 
 
-def _bound_page_origin(task_id: str, meta: Any, probe_kind: str) -> _CheckedPage | dict[str, Any]:
+def _bound_page_origin(task_id: str, meta: Any, probe_kind: str, *,
+                       probe: Optional[str] = None) -> _CheckedPage | dict[str, Any]:
     """The origin guard every fill of a stored secret (password, one-time code, card, address) passes
     BEFORE the backend resolves any value: the checked page (origin + the session it was checked on)
     when its origin is one of the item's saved origins, else the refusal to return. Manager items may
@@ -682,7 +684,7 @@ def _bound_page_origin(task_id: str, meta: Any, probe_kind: str) -> _CheckedPage
                          "the site they were saved for."}
     # One call over every saved origin, so the tab browser_exec drives wins on whichever of them it is on.
     origins = allowed[0] if len(allowed) == 1 else tuple(allowed)
-    page = _focus_bound_origin(task_id, origins, probe_kind) or _current_page_check(task_id)
+    page = _focus_bound_origin(task_id, origins, probe_kind, probe=probe) or _current_page_check(task_id)
     if page is None:
         return _unreadable_page_refusal(task_id, "Could not determine the current page origin. Navigate to the login page first.")
     if page.origin not in allowed:
@@ -862,12 +864,17 @@ def _check_portable(rules: tuple[tuple[re.Pattern[str], tuple[str, ...]], ...]) 
 _check_portable(CODE_FRAME_ORIGINS)
 
 
-def _code_frame_tab_probe() -> str:
-    """A JS expression truthy on a tab that renders a frame a code may be typed into
-    (``CODE_FRAME_ORIGINS`` for the tab's own origin), by the frame element's ``src``. Only picks the TAB
-    (the page scripts cannot see into the frame); the frame itself is found, attributed and checked through
-    the browser afterwards."""
-    rules = json.dumps([[pattern.pattern, list(origins)] for pattern, origins in CODE_FRAME_ORIGINS])
+def _code_frame_tab_probe(meta: Any = None) -> str:
+    """A JS expression truthy on a tab that renders a frame a code may be typed into, by the frame element's
+    ``src``: a ``CODE_FRAME_ORIGINS`` frame for the tab's own origin, and for a saved login (``meta``) a frame
+    on another of its saved origins inside a tab on one of them (as ``code_frame_origins``). Only picks the
+    TAB (the page scripts cannot see into the frame); the frame itself is found, attributed and checked
+    through the browser afterwards."""
+    pairs = [[pattern.pattern, list(origins)] for pattern, origins in CODE_FRAME_ORIGINS]
+    if meta is not None and getattr(meta, "kind", None) == "login":
+        saved = saved_origins(meta)
+        pairs += [[re.escape(top), [o for o in saved if o != top]] for top in saved if len(saved) > 1]
+    rules = json.dumps(pairs)
     return ("((rules) => { const here = window.location.origin; const want = rules.filter((r) => "
             "new RegExp('^(?:' + r[0] + ')$').test(here)).flatMap((r) => r[1]); if (!want.length) return false; "
             "const w = (root) => Array.from(root.querySelectorAll('*')).some((e) => (e.shadowRoot && w(e.shadowRoot)) "
@@ -876,8 +883,15 @@ def _code_frame_tab_probe() -> str:
             "return w(document); })(" + rules + ")")
 
 
-# A code tab: a code box in the page (or a same-origin frame), or a frame a code may be typed into.
-_TAB_PROBES["otp"] = "((" + _TAB_PROBES["otp"] + ") || (" + _code_frame_tab_probe() + "))"
+_CODE_FIELD_TAB_PROBE = _TAB_PROBES["otp"]
+
+
+def _code_tab_probe(meta: Any = None) -> str:
+    """A code tab: a code box in the page (or a same-origin frame), or a frame a code may be typed into."""
+    return "((" + _CODE_FIELD_TAB_PROBE + ") || (" + _code_frame_tab_probe(meta) + "))"
+
+
+_TAB_PROBES["otp"] = _code_tab_probe()
 
 
 def _saved_login(handle: str) -> tuple[Any, Any]:
@@ -913,7 +927,8 @@ def browser_vault_enter_code(handle: str = "", task_id: Optional[str] = None) ->
         # statement): the user is asked, exactly as without a handle.
         backend, meta = None, None
     if meta is not None:
-        page = _bound_page_origin(effective_task_id, meta, "otp")
+        # The tab probe also knows the frames this login vouches for (its other saved origins).
+        page = _bound_page_origin(effective_task_id, meta, "otp", probe=_code_tab_probe(meta))
         if isinstance(page, dict):
             if page.get("error_type") == "origin_mismatch":
                 page["next"] = ("If this page asks for the code of a different account, call enter_code without a "
@@ -1041,8 +1056,8 @@ def _enter_code_into(backend: Any, handle: str, meta: Any, origin: str, task_id:
             out["next"] = "Submit the form (many sites auto-submit when the last digit lands)."
         # Belt and braces: the page's own strings the result carries (its text, a button label) never hold the
         # code. Hermes's fixed wording and the origins are left as they are.
-        out = {k: _code_scrubbed(v, code) if k in ("result_text", "submit_button") and isinstance(v, str) else v
-               for k, v in out.items()}
+        out = {k: _code_scrubbed(v, code) if k == "result_text" or (k == "submit_button" and len(code) >= _SHORT_CODE)
+               else v for k, v in out.items()}
         del code, secret
         return json.dumps(out)
 
@@ -1113,6 +1128,7 @@ _CODE_SETTLE_S = 0.5
 _CODE_RESULT_POLL_S = 0.25
 _CODE_RESULT_STABLE_S = 1.0
 _RESULT_TEXT_MAX = 400
+_SHORT_CODE = 4
 _DIGITS_ONLY = re.compile(r"[\d\s•*·.,:/-]+")
 
 
@@ -1136,7 +1152,8 @@ def _offer_code_submit(task_id: str, fills: list[dict[str, Any]], part_origin: s
         return None
     raw_label = str(found.get("label") or "")
     # The label is the page's text: it is shown to the user and returned, so it never carries the code.
-    label = re.sub(r"[^\w .,!?&()'/\[\]-]", "", _code_scrubbed(raw_label, code)).strip()[:40] or "Submit"
+    shown = raw_label if len(code) < _SHORT_CODE and code not in raw_label else _code_scrubbed(raw_label, code)
+    label = re.sub(r"[^\w .,!?&()'/\[\]-]", "", shown).strip()[:40] or "Submit"
     if found.get("enabled") is False:
         return {"submit_button": label, "submitted": False, "submit_error": "button_disabled"}
     host = where.origin.split("://", 1)[-1] if isinstance(where, _FrameCtx) else str(where)
@@ -1200,9 +1217,10 @@ def _visible_texts(task_id: str, frame: Optional[_FrameCtx], origin: str) -> tup
 def _code_scrubbed(text: str, code: str) -> str:
     """``text`` without the code, however the page grouped it: up to three characters that are neither a
     letter nor a digit may stand between any two of its characters (``604 217``, ``604-217``, ``604/217``,
-    ``(604) 217``, ``6 0 4 2 1 7``)."""
-    if len(code) < 3:
-        return text
+    ``(604) 217``, ``6 0 4 2 1 7``). A code shorter than ``_SHORT_CODE`` characters cannot be told apart
+    from ordinary numbers in a text: then no page text is returned at all (``""``)."""
+    if len(code) < _SHORT_CODE:
+        return ""
     pattern = r"[^0-9A-Za-z]{0,3}".join(re.escape(ch) for ch in code)
     return re.sub(pattern, "[REDACTED]", text, flags=re.IGNORECASE)
 
@@ -1222,6 +1240,8 @@ def _result_text(task_id: str, frame: Optional[_FrameCtx], origin: str, before: 
     def lines(text: Optional[str]) -> list[str]:
         return [ln.strip() for ln in (text or "").splitlines() if ln.strip() and not typed_digits(ln.strip())]
 
+    if len(code) < _SHORT_CODE:  # a short code cannot be told apart from the page's own numbers
+        return ""
     seen = set(lines(before[0])) | set(lines(before[1]))
     deadline = time.monotonic() + wait
     last: list[str] = []
