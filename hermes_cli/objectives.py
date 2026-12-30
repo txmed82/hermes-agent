@@ -572,13 +572,39 @@ def _stop_reason(wait, state, response=None):
     return reason
 
 
+_MUTATION_WARNING = ("File-mutation verifier: a previous edit failed. Do not count it as applied. "
+                     "See the objective_mutation_warning event and check the file read-only.")
+
+
+def _checkpoint_reply(conn, state, response):
+    from agent.turn_explainers import FileMutationWarning
+
+    if not isinstance(response, FileMutationWarning) or response.owner != (state["task_id"], str(state["run_id"])):
+        return response, ""
+    # A continuation replaces the worker's last_output. Keep an attempt-bound
+    # diagnostic. Only the host footer, redacted BEFORE truncation as for
+    # worker_result; no free-form file or tool text goes into the next prompt.
+    tid, run = state["task_id"], state["run_id"]
+    diagnostic = kb.redact_review_value(response.footer)[:500]
+    with write_txn(conn):
+        current = live(conn, tid, run)
+        if not current or current["event_id"] != state["event_id"]:
+            return response, ""
+        kb._append_event(conn, tid, "objective_mutation_warning",
+                         {"turn": state["turn"], "failed_paths": response.failed_paths,
+                          "diagnostic": diagnostic}, run_id=run)
+    return response.reply, _MUTATION_WARNING + "\n"
+
+
 def stepper(tid, run, db_path):
     def step(response):
         if not db_path or not run or not Path(db_path).is_file():
             return None
         with connect_closing(Path(db_path)) as conn:
+            warning = ""
             state = live(conn, tid, run)
             if state:
+                response, warning = _checkpoint_reply(conn, state, response)
                 condition = state["contract"].get("return_on", {})
                 if condition.get("kind") == "verified_producer" and _requests_return(response, condition):
                     kb.block_task(conn, tid, reason="objective: verified producer required", kind="dependency",
@@ -594,7 +620,7 @@ def stepper(tid, run, db_path):
                         kb.block_task(conn, tid, reason=_stop_reason(wait, current, rejected),
                                       kind="needs_input", expected_run_id=run)
                 return None
-            return ("Test this hypothesis within the original constraints, read only. No retry of uncertain writes. "
+            return (warning + "Test this hypothesis within the original constraints, read only. No retry of uncertain writes. "
                     f"Complete with fresh evidence or return another checkpoint as JSON only. {CHECKPOINT_LIMITS} "
                     + json.dumps({k: state[k] for k in ("hypothesis", "next_check", "remaining_turns", "remaining_seconds")}))
     return step
@@ -602,8 +628,18 @@ def stepper(tid, run, db_path):
 
 def notice(conn, tid):
     state = status(conn, tid)
+    if not state:
+        raise ValueError("objective: no such objective")
     condition = state["contract"].get("return_on", {})
     instructions = []
+    # Carry a diagnostic to the next claimant, not to every future attempt.
+    warning = conn.execute(
+        "SELECT run_id FROM task_events WHERE task_id=? AND kind='objective_mutation_warning' "
+        "AND run_id IN (SELECT id FROM task_runs WHERE task_id=? AND id<=? ORDER BY id DESC LIMIT 2) "
+        "ORDER BY id DESC LIMIT 1", (tid, tid, state["run_id"]),
+    ).fetchone()
+    if warning:
+        instructions.append(f"Run {warning[0]}: {_MUTATION_WARNING}")
     if state["contract"].get("lane") == "build" and state["attempt_sha256"]:
         instructions.append("Use the exact same-repository branch objective/" + state["attempt_sha256"] +
                             ". Require the approved merge gate; submit metadata.published_pr on the merged change.")
