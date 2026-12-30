@@ -53,6 +53,7 @@ import {
   requestForOwnedSession,
   resetRouteOwnedTileRuntimeBindings,
   resetTileRuntimeBindings,
+  selectionChangeHomes,
   selectionHomesToWorkspace,
   type SessionTileDelegate,
   sessionTileOwnerRoute,
@@ -1174,6 +1175,72 @@ describe('boot-restore selection homing (⌘R tab persistence)', () => {
     // One-shot consumed: the next selection change is a real navigation.
     $selectedStoredSessionId.set('nav-2')
     expect(activePane()).toBe('workspace')
+  })
+
+  // A reconnect / gateway switch clears the primary selection and the resume
+  // puts the same chat back. Neither edge is a navigation: homing on them hid
+  // the Bot Chat tile the user was typing in behind an ordinary thread in main,
+  // so the next message landed in that thread while the Bots roster still
+  // pointed at the bot.
+  it('a reset edge and the rebind of the same chat keep the focused tile fronted', () => {
+    $layoutTree.set(mainGroup())
+    $selectedStoredSessionId.set('main-a')
+    // The user is typing in the tile (the Bot Chat tab), main holds 'main-a'.
+    $layoutTree.set(mainGroup())
+    noteActiveTreeGroup('main')
+    expect(activePane()).toBe(tilePane('t'))
+
+    $selectedStoredSessionId.set(null)
+    expect(activePane()).toBe(tilePane('t'))
+
+    $selectedStoredSessionId.set('main-a')
+    expect(activePane()).toBe(tilePane('t'))
+    noteActiveTreeGroup(null)
+  })
+
+  it('a move to a DIFFERENT chat after a reset is a navigation and still homes', () => {
+    $layoutTree.set(mainGroup())
+    $selectedStoredSessionId.set('main-b')
+    $layoutTree.set(mainGroup())
+    noteActiveTreeGroup('main')
+
+    $selectedStoredSessionId.set(null)
+    $selectedStoredSessionId.set('main-c')
+    expect(activePane()).toBe('workspace')
+  })
+
+  it('once the user moves focus, re-selecting the chat a reset cleared homes again', () => {
+    $layoutTree.set(mainGroup())
+    $selectedStoredSessionId.set('main-d')
+    $selectedStoredSessionId.set(null)
+
+    // The user fronts the tile tab: whatever they pick next is their own move.
+    $layoutTree.set(mainGroup())
+    noteActiveTreeGroup('main')
+    $selectedStoredSessionId.set('main-d')
+    expect(activePane()).toBe('workspace')
+  })
+})
+
+describe('selectionChangeHomes', () => {
+  const tiles = [tile('a')]
+
+  it('never homes on a null edge', () => {
+    expect(selectionChangeHomes(null, null, tiles)).toBe(false)
+    expect(selectionChangeHomes(null, 'x', tiles)).toBe(false)
+  })
+
+  it('skips the rebind of the chat a reset cleared, by lineage', () => {
+    expect(selectionChangeHomes('x', 'x', tiles)).toBe(false)
+    expect(selectionChangeHomes('x-tip', 'x-root', tiles, (a, b) => a.startsWith('x') && b.startsWith('x'))).toBe(
+      false
+    )
+  })
+
+  it('homes for a different chat and defers to open tiles as before', () => {
+    expect(selectionChangeHomes('y', 'x', tiles)).toBe(true)
+    expect(selectionChangeHomes('y', null, tiles)).toBe(true)
+    expect(selectionChangeHomes('a', null, tiles)).toBe(false)
   })
 })
 

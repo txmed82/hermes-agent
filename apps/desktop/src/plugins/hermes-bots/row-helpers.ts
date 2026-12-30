@@ -180,12 +180,22 @@ export function rosterActivityMatches(
   return filter === 'recent' ? recent : !recent
 }
 
+/** Does this bot row own the chat on screen (the roster highlight)?
+ *
+ *  With a chat focused, the row lights only when that chat IS this bot's
+ *  canonical Bot Chat (registry row or compression tip). Matching on the
+ *  focused chat's PROFILE alone lit "Hermes Personal" for every ordinary
+ *  default-profile thread: after a reconnect fronted such a thread, the roster
+ *  still said the user was in the bot's chat while their messages went to the
+ *  other thread. Rows without a resolved `canonical_session` (older gateways)
+ *  keep the profile match, the only signal they have. */
 export function botRowOwnsWorkspace(
   bot: RosterRow,
   activeGroup: null | string,
   botChatFocused: boolean,
   focusedOwner: null | { authoritative: boolean; connectionId: string; name: string },
-  selectedRosterKey: string
+  selectedRosterKey: string,
+  focusedStoredSessionId?: null | string
 ): boolean {
   if (activeGroup) {
     return false
@@ -195,5 +205,15 @@ export function botRowOwnsWorkspace(
     return selectedRosterKey === botRosterKey(bot)
   }
 
-  return isActiveRosterBot(bot, focusedOwner)
+  if (!isActiveRosterBot(bot, focusedOwner)) {
+    return false
+  }
+
+  const canonicalIds = [bot.canonical_session?.id, bot.canonical_session?.resolved_id].filter(Boolean).map(String)
+
+  if (canonicalIds.length === 0 || focusedStoredSessionId === undefined) {
+    return true
+  }
+
+  return Boolean(focusedStoredSessionId) && canonicalIds.includes(String(focusedStoredSessionId))
 }

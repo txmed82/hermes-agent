@@ -87,7 +87,7 @@ import {
 } from './session'
 import { $sessionsWaitingOnCard, sessionNeedsInput } from './session-card-wait'
 import { secondaryProfileOwnerForEvent } from './session-event-provenance'
-import { $focusedStoredSessionId, TILE_PANE_PREFIX } from './session-focus'
+import { $focusedStoredSessionId, $focusedTreePaneId, TILE_PANE_PREFIX } from './session-focus'
 import { turnHasReply, withNoReplyNotice } from './session-no-reply'
 import { assertSessionOwnerResolved } from './session-owner-resolution'
 import {
@@ -3021,13 +3021,66 @@ export function markSelectionRestore() {
   selectionRestoreInFlight = true
 }
 
+// A reset edge is not a navigation. A gateway/profile switch or a reconnect
+// clears the primary selection (gateway-switch.ts, connections.ts) and the
+// resume then puts the SAME chat back. Homing on either edge fronted the
+// workspace over the tab the user was typing in: with a Bot Chat tile focused,
+// main (an ordinary thread) silently took the screen, so the next message went
+// to that thread while the Bots roster still pointed at the bot. A null edge
+// therefore never homes (a deliberate new chat fronts the workspace itself in
+// startFreshSessionDraft), and the selection it reset is remembered so the
+// rebind that follows is recognized and skipped too. A move to a DIFFERENT
+// chat after the reset is a real navigation and still homes.
+let lastPrimarySelection: null | string = $selectedStoredSessionId.get()
+let selectionBeforeReset: null | string = null
+
+// The memory only bridges a reset and its rebind. Once the user moves focus
+// (clicks a tab, fronts a tile) the next selection is their own navigation
+// again, even when it names the chat the reset cleared.
+$focusedTreePaneId.listen(() => {
+  selectionBeforeReset = null
+})
+
+/** Does this selection change front the workspace tab? Pure: `beforeReset` is
+ *  the chat a preceding null edge cleared, if any. */
+export function selectionChangeHomes(
+  selected: null | string,
+  beforeReset: null | string,
+  tiles: readonly SessionTile[],
+  sameChat: (a: string, b: string) => boolean = (a, b) => a === b
+): boolean {
+  if (!selected) {
+    return false
+  }
+
+  if (beforeReset && sameChat(selected, beforeReset)) {
+    return false
+  }
+
+  return selectionHomesToWorkspace(selected, tiles)
+}
+
 // Homing also FRONTS the workspace tab: the resumed chat loads in the workspace
 // pane, so a zone parked on a tile tab must switch back or the click looks dead.
 $selectedStoredSessionId.listen(selected => {
   const restoring = selectionRestoreInFlight
   selectionRestoreInFlight = false
+  const previous = lastPrimarySelection
+  lastPrimarySelection = selected
 
-  if (restoring || !selectionHomesToWorkspace(selected, $sessionTiles.get())) {
+  if (!selected) {
+    // Keep the FIRST chat a run of resets cleared: null → null is no new info.
+    selectionBeforeReset = selectionBeforeReset ?? previous
+
+    return
+  }
+
+  const beforeReset = selectionBeforeReset
+  selectionBeforeReset = null
+
+  const sameChat = (a: string, b: string) => lineageAliases(a, $sessions.get()).includes(b)
+
+  if (restoring || !selectionChangeHomes(selected, beforeReset, $sessionTiles.get(), sameChat)) {
     return
   }
 

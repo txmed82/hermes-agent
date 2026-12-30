@@ -1,0 +1,145 @@
+/**
+ * A relaunch must not leave the Bots rail on a bot while main shows another
+ * chat.
+ *
+ * The reload re-docks every persisted tile and can land on main, which holds
+ * whatever ordinary thread the route remembered. The rail still showed the
+ * bot selected, so the user typed into that thread believing it was the Bot
+ * Chat; going back to the bot then showed the real Bot Chat without those
+ * messages ("it reverted"). The first roster answer fronts the bot's
+ * already-open Bot Chat tab instead, once per window, without opening,
+ * resolving or minting anything.
+ */
+
+import { atom } from 'nanostores'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+
+import type { RosterRow } from './types'
+
+const { hostMock } = vi.hoisted(() => ({
+  hostMock: {
+    focusOpenWorkspaceSession: vi.fn(),
+    notify: vi.fn(),
+    request: vi.fn(),
+    state: {
+      connectionId: { get: () => 'local' },
+      focusedSessionOwner: null,
+      focusedStoredSessionId: null as unknown,
+      profile: { get: () => 'default' }
+    }
+  }
+}))
+
+vi.mock('@hermes/plugin-sdk', async () => {
+  const { atom: nanoAtom } = await import('nanostores')
+
+  return {
+    ackStoredSessionId: vi.fn(),
+    atom: nanoAtom,
+    haptic: vi.fn(),
+    host: hostMock,
+    markSessionUnreadFinished: vi.fn(),
+    queryClient: { invalidateQueries: vi.fn() },
+    useQuery: vi.fn(),
+    useValue: vi.fn()
+  }
+})
+
+vi.mock('./shared', async () => {
+  const { atom: nanoAtom } = await import('nanostores')
+
+  return {
+    $pendingBotOpen: nanoAtom(null),
+    bumpBotOpenGeneration: vi.fn(),
+    getBotOpenGeneration: vi.fn(),
+    getPluginCtx: () => null,
+    ID: 'hermes-bots'
+  }
+})
+
+vi.mock('./canonical-chat', () => ({
+  CANONICAL_CHAT_TITLE: 'Bot Chat',
+  isStaleBotChatTile: () => () => false,
+  notifyBotOpenFailure: vi.fn(),
+  openBotCanonicalChat: vi.fn(),
+  prepareBotSource: vi.fn()
+}))
+vi.mock('./group-chat', async () => {
+  const { atom: nanoAtom } = await import('nanostores')
+
+  return { $groupChats: nanoAtom({}), $groupChatWorkspace: nanoAtom<null | string>(null) }
+})
+vi.mock('./group-chat-view', () => ({ openGroupChat: vi.fn() }))
+vi.mock('./group-membership', () => ({ liveGroupChatNames: () => [] }))
+vi.mock('./group-panes', () => ({ closeGroupChatMainTab: vi.fn() }))
+
+const personal = {
+  canonical_session: { id: 'bot-chat-root', resolved_id: 'bot-chat-tip' },
+  name: 'default'
+} as RosterRow
+
+async function load({ focused = 'ordinary-thread', visible = true }: { focused?: null | string; visible?: boolean }) {
+  vi.resetModules()
+  hostMock.state.focusedStoredSessionId = atom<null | string>(focused)
+  hostMock.focusOpenWorkspaceSession = vi.fn(() => 'bot-chat-tip')
+
+  const [actions, botState] = await Promise.all([import('./roster-actions'), import('./bot-state')])
+
+  botState.$botsPaneVisible.set(visible)
+  actions.resetBootBotChatFocus()
+
+  return { actions, botState }
+}
+
+describe('boot restore of the selected bot’s Bot Chat', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+  })
+
+  it('fronts the open Bot Chat tab when main took the screen on relaunch', async () => {
+    const { actions } = await load({})
+
+    expect(actions.restoreSelectedBotChatFocus(personal)).toBe('bot-chat-tip')
+    expect(hostMock.focusOpenWorkspaceSession).toHaveBeenCalledTimes(1)
+    // Only the canonical chat may be fronted — never a side tab.
+    expect(hostMock.focusOpenWorkspaceSession.mock.calls[0]?.[2]).toEqual(['bot-chat-root', 'bot-chat-tip'])
+  })
+
+  it('decides once per window: a later roster answer never yanks the user back', async () => {
+    const { actions } = await load({})
+
+    actions.restoreSelectedBotChatFocus(personal)
+    actions.restoreSelectedBotChatFocus(personal)
+
+    expect(hostMock.focusOpenWorkspaceSession).toHaveBeenCalledTimes(1)
+  })
+
+  it('a launch into Sessions settles as a no-op, so switching to the Bots rail later is unchanged', async () => {
+    const { actions, botState } = await load({ visible: false })
+
+    expect(actions.restoreSelectedBotChatFocus(personal)).toBeNull()
+
+    botState.$botsPaneVisible.set(true)
+    expect(actions.restoreSelectedBotChatFocus(personal)).toBeNull()
+    expect(hostMock.focusOpenWorkspaceSession).not.toHaveBeenCalled()
+  })
+
+  it('leaves the screen alone when the Bot Chat is already focused, or the user already opened something', async () => {
+    const onChat = await load({ focused: 'bot-chat-tip' })
+
+    expect(onChat.actions.restoreSelectedBotChatFocus(personal)).toBeNull()
+
+    const opening = await load({})
+    opening.botState.$openBotChat.set({ key: 'local::default', openedRegistryId: 'bot-chat-root' })
+
+    expect(opening.actions.restoreSelectedBotChatFocus(personal)).toBeNull()
+    expect(hostMock.focusOpenWorkspaceSession).not.toHaveBeenCalled()
+  })
+
+  it('cannot verify a bot without a resolved Bot Chat, so it fronts nothing', async () => {
+    const { actions } = await load({})
+
+    expect(actions.restoreSelectedBotChatFocus({ name: 'default' } as RosterRow)).toBeNull()
+    expect(hostMock.focusOpenWorkspaceSession).not.toHaveBeenCalled()
+  })
+})

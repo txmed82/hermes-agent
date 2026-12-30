@@ -9,6 +9,7 @@
  */
 
 import { atom, host } from '@hermes/plugin-sdk'
+import type { ReadableAtom } from 'nanostores'
 
 import { botRosterKey, botSelectionKey } from './data'
 import { getPluginCtx } from './shared'
@@ -143,6 +144,12 @@ function fallbackFocusedBotOwner(profile: string = $focusedBotProfile.get?.()) {
     profile: focusedProfile
   }
 }
+
+/** Stored id of the chat on screen (tile or main). Undefined on shells that
+ *  predate the atom, which tells the roster highlight to fall back to the
+ *  owner-profile match it used before. */
+export const $focusedChatStoredId: ReadableAtom<null | string | undefined> =
+  host.state?.focusedStoredSessionId || atom<null | string | undefined>(undefined)
 
 export const $focusedBotOwner = host.state.focusedSessionOwner || {
   get: () => fallbackFocusedBotOwner(),

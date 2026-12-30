@@ -11,6 +11,7 @@
 import { ackStoredSessionId, atom, haptic, host, markSessionUnreadFinished } from '@hermes/plugin-sdk'
 
 import {
+  $botsPaneVisible,
   $openBotChat,
   $pendingBotOpen,
   $selectedBot,
@@ -211,6 +212,44 @@ function focusExistingBotTab(bot: RosterRow): null | { registryId: string; store
   } catch {
     return null
   }
+}
+
+let bootBotChatFocusSettled = false
+
+/** Test-only: let the next roster hydration run the boot restore again. */
+export function resetBootBotChatFocus(): void {
+  bootBotChatFocusSettled = false
+}
+
+/** After a relaunch, put the selected bot's Bot Chat back on screen when the
+ *  Bots rail still shows that bot but the layout restore fronted another chat.
+ *  The reload re-docks every persisted tile and can land on main, which holds
+ *  whatever ordinary thread the route remembered; the user, seeing the bot
+ *  still selected, typed into that thread. Decided ONCE per window, on the
+ *  first roster answer: a launch into Sessions settles it as a no-op, so a
+ *  later switch to the Bots rail keeps today's behaviour. Presentation only:
+ *  it fronts an ALREADY-OPEN canonical tab (focusExistingBotTab) and never
+ *  resolves, opens or mints anything, and it stands down when the user has
+ *  already opened something. Returns the fronted stored id, or null. */
+export function restoreSelectedBotChatFocus(bot: null | RosterRow | undefined): null | string {
+  if (bootBotChatFocusSettled) {
+    return null
+  }
+
+  bootBotChatFocusSettled = true
+
+  if (!bot || !$botsPaneVisible.get() || $pendingBotOpen.get() || $openBotChat.get() || $groupChatWorkspace.get()) {
+    return null
+  }
+
+  const canonicalIds = [bot.canonical_session?.id, bot.canonical_session?.resolved_id].filter(Boolean).map(String)
+  const focused = String(host.state.focusedStoredSessionId?.get?.() || '')
+
+  if (canonicalIds.length === 0 || canonicalIds.includes(focused)) {
+    return null
+  }
+
+  return focusExistingBotTab(bot)?.storedSessionId ?? null
 }
 
 /** Select one exact roster owner and open its canonical Bot Chat — the same
