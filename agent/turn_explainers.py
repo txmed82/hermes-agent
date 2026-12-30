@@ -125,6 +125,8 @@ class FileMutationWarning(str):
     def render(cls, reply: str, footer: str, failed_paths: int) -> str:
         from agent.delegation_context import owned_kanban_task
 
+        # rstrip is presentation only. The full reply, including trailing
+        # whitespace, must count toward the same size limit as a clean turn.
         display = reply.rstrip() + "\n\n" + footer
         task = owned_kanban_task()
         run = os.environ.get("HERMES_KANBAN_RUN_ID")

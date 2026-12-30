@@ -547,7 +547,7 @@ def test_mutation_warning_handoff_stops_after_next_claim(board, monkeypatch, tmp
             path = str(kb.kanban_db_path())
             assert objectives.stepper(tid, original, path)(reply) is None
             current = objectives.status(board, tid)
-            assert current and objectives._checkpoint_reply(board, current, reply) == (reply, "")
+            assert current and objectives._checkpoint_reply(current, reply) == (reply, None)
             assert objectives.stepper(tid, run, path)(stop) is None
             assert not kb._latest_event(board, tid, "objective_mutation_warning", run)
 
@@ -568,6 +568,36 @@ def test_sanitized_footer_does_not_change_checkpoint(board, monkeypatch):
     assert step(reply)
     event = kb._latest_event(board, tid, "objective_mutation_warning", run)
     assert event and "\ufffd" in json.loads(event[0])["diagnostic"]
+
+
+def test_raw_sdk_surrogate_matches_clean_checkpoint(board, monkeypatch, tmp_path):
+    from hermes_cli import objectives
+
+    reply = checkpoint(next_check="inspect file").replace("file", "\udc80")
+    tid, _, _, _ = _managed_replies(board, monkeypatch, tmp_path, [reply, '{"wait":"approval"}'])
+    state = objectives.status(board, tid)
+    assert state and state["wait"] == "approval" and state["next_check"] == "inspect \ufffd"
+
+
+def test_refused_advance_leaves_no_mutation_event(board, monkeypatch):
+    from agent.turn_explainers import FileMutationWarning
+    from hermes_cli import objectives
+
+    tid = create()
+    assert "File-mutation verifier" not in "\n".join(objectives.notice(board, tid))
+    run = claim(board, tid, monkeypatch)
+    reply = FileMutationWarning.render(checkpoint(), "failed edit", 1)
+    step = objectives.stepper(tid, run, str(kb.kanban_db_path()))
+    progress = objectives._progress
+
+    def lose_claim(conn, state, response):
+        changes = progress(conn, state, response)
+        monkeypatch.setenv("HERMES_KANBAN_CLAIM_LOCK", "stale")
+        return changes
+
+    monkeypatch.setattr(objectives, "_progress", lose_claim)
+    assert step(reply) is None
+    assert not kb._latest_event(board, tid, "objective_mutation_warning", run)
 
 
 def test_managed_carrier_uses_same_step(board, monkeypatch):

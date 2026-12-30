@@ -468,9 +468,11 @@ def _append_file_mutation_footer(agent, final_response, logger):
             _failed = agent._file_mutations_still_failed(_failed)
             footer = agent._format_file_mutation_failure_footer(_failed)
             if footer:
-                # A non-UTF-8 filename in the diagnostic must not invalidate
-                # an otherwise untouched reply at the surrogate chokepoint.
-                final_response = FileMutationWarning.render(final_response, _sanitize_surrogates(footer), len(_failed))
+                # The same Unicode repair as a clean reply, applied before
+                # composition so neither SDK text nor a filename loses the boundary.
+                final_response = FileMutationWarning.render(
+                    _sanitize_surrogates(final_response), _sanitize_surrogates(footer), len(_failed),
+                )
     except Exception as _ver_err:
         logger.debug("file-mutation verifier footer failed: %s", _ver_err)
     return final_response
