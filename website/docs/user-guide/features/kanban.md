@@ -873,9 +873,17 @@ challenge (`challenged: true` without that error verdict) means no valid new
 plan. Neither identifies the underlying cause.
 
 For another step, return only a JSON object with `failed_approach`, `hypothesis` and
-`next_check` (each at most 240 characters), optionally `evidence` as above. Only new
-verified criteria count as progress. The second stall, if budget remains, uses one
-independent challenge via the configured goal judge. Later stalls require both a
+`next_check`, optionally `evidence` as above. Each text field must be nonblank and
+non-sensitive, at most 240 characters after JSON decoding and before trimming.
+The entire JSON reply, including evidence, escapes and whitespace, must fit in
+2048 characters. These limits also apply to the independent challenge reply,
+which contains only `hypothesis` and `next_check`. An oversized worker checkpoint
+stops the run (`invalid_checkpoint`); the block reason can identify the field or
+the whole reply without quoting its contents. An oversized challenge reply stops
+the run with `judge_error`.
+
+Only new verified criteria count as progress. The second stall, if budget remains,
+uses one independent challenge via the configured goal judge. Later stalls require both a
 new hypothesis and a different cheap read-only test. No delegation or model change.
 Stop instead with `{"wait":"approval"}` or one of `privacy`, `spend`, `ambiguous_write`,
 `kill`, `dependency`, `technical_hold`, `needs_input`. Never repeat an uncertain write.
