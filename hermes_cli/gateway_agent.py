@@ -1515,9 +1515,12 @@ class GatewayAgent:
             if not isinstance(exc, VaultPromptUnavailable):
                 logger.debug("server request %s failed", method, exc_info=True)
             if method.startswith("vault."):
-                # No vault panel answered (none registered, it timed out, it broke): an error response,
-                # so the gateway reports the prompt unavailable instead of reading the user's decline.
-                self.connection.reply(frame["id"], error={"code": -32000, "message": "prompt not answered"})
+                # No vault panel answered (none registered, it timed out, it broke): a "not shown here"
+                # decline (NOT_SHOWN_CODE), so another viewer of the chat (the Desktop) still gets the
+                # card, and with nobody left the gateway reports the prompt unavailable (#71), never
+                # the user's decline.
+                from tui_gateway.server_requests import NOT_SHOWN_CODE
+                self.connection.reply(frame["id"], error={"code": NOT_SHOWN_CODE, "message": "prompt not answered"})
                 return
             answer = {"outcome": "cancelled"} if method == "clarify" else ""
         finally:

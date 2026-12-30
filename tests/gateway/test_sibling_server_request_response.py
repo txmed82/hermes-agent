@@ -147,8 +147,7 @@ async def test_one_viewers_error_does_not_close_a_vault_card_another_viewer_can_
         events = beta.sessions[session_id].event_stream
         out = {}
         worker = threading.Thread(target=lambda: out.update(result=ask_viewer_result(
-            events, session_id, 'vault.code', {'site': 'example.com', 'hint': ''}, timeout=10,
-            every_viewer=True)), daemon=True)
+            events, session_id, 'vault.code', {'site': 'example.com', 'hint': ''}, timeout=10)), daemon=True)
         worker.start()
         for transport in (desk_transport, one_shot_transport):
             await async_wait_until(lambda t=transport: any(f.get('method') == 'vault.code' for f in t.frames),
@@ -156,7 +155,7 @@ async def test_one_viewers_error_does_not_close_a_vault_card_another_viewer_can_
         rid = next(f['id'] for f in desk_transport.frames if f.get('method') == 'vault.code')
         with owner_scope(one_shot.authority):
             await one_shot.dispatch({'jsonrpc': '2.0', 'id': rid,
-                                     'error': {'code': -32000, 'message': 'prompt not answered'}})
+                                     'error': {'code': 4404, 'message': 'prompt not answered'}})
         await asyncio.sleep(0.3)
         assert waiting(events, session_id, 'vault.code') and worker.is_alive()
         with owner_scope(desk.authority):
