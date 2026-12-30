@@ -10,7 +10,7 @@ import {
   olderPageReader
 } from '@/app/chat/transcript-backfill'
 import { defaultNewSessionTarget, prepareDefaultNewSession } from '@/app/session/new-session-route'
-import { revealTreePane } from '@/components/pane-shell/tree/store'
+import { noteActiveTreeGroup, revealTreePane } from '@/components/pane-shell/tree/store'
 import { setWorkspaceScope } from '@/components/pane-shell/workspace-scope'
 import {
   deleteSession,
@@ -535,6 +535,12 @@ export function useSessionActions({
       // is hidden, not closed: it keeps its PTYs and the overlay stops
       // painting on the pane-hidden marker, which is what actually cleared the
       // chat.
+      //
+      // Focus moves with it: the selection listener no longer homes on the
+      // null edge below (a reconnect clears the selection too, and must not
+      // pull focus off the tab being typed in), so this deliberate new chat
+      // takes focus itself, in every layout.
+      noteActiveTreeGroup(null)
       revealTreePane('workspace')
       // Clear the durable route intent synchronously, before React Router
       // publishes /new. Submit uses that intent to heal an existing-session

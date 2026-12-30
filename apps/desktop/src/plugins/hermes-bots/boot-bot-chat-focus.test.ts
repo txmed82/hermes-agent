@@ -136,6 +136,27 @@ describe('boot restore of the selected bot’s Bot Chat', () => {
     expect(hostMock.focusOpenWorkspaceSession).not.toHaveBeenCalled()
   })
 
+  it('retries a Bot Chat tab the layout has not re-docked yet, but only just after launch', async () => {
+    const { actions } = await load({})
+    const t0 = Date.now()
+    actions.resetBootBotChatFocus(t0)
+    hostMock.focusOpenWorkspaceSession = vi.fn().mockReturnValueOnce(null).mockReturnValue('bot-chat-tip')
+
+    expect(actions.restoreSelectedBotChatFocus(personal, t0 + 100)).toBeNull()
+    expect(actions.restoreSelectedBotChatFocus(personal, t0 + 2_000)).toBe('bot-chat-tip')
+    expect(hostMock.focusOpenWorkspaceSession).toHaveBeenCalledTimes(2)
+  })
+
+  it('past the launch window the screen belongs to the user', async () => {
+    const { actions } = await load({})
+    const t0 = Date.now()
+    actions.resetBootBotChatFocus(t0)
+
+    expect(actions.restoreSelectedBotChatFocus(personal, t0 + actions.BOOT_BOT_CHAT_FOCUS_WINDOW_MS + 1)).toBeNull()
+    expect(actions.restoreSelectedBotChatFocus(personal, t0 + 10)).toBeNull()
+    expect(hostMock.focusOpenWorkspaceSession).not.toHaveBeenCalled()
+  })
+
   it('cannot verify a bot without a resolved Bot Chat, so it fronts nothing', async () => {
     const { actions } = await load({})
 

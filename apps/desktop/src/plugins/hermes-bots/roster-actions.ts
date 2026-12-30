@@ -215,41 +215,68 @@ function focusExistingBotTab(bot: RosterRow): null | { registryId: string; store
 }
 
 let bootBotChatFocusSettled = false
+let bootBotChatFocusStartedAt = Date.now()
+
+/** How long after launch the restore may still act. A tile the layout has not
+ *  re-docked yet cannot be fronted, so a miss retries on the next roster answer
+ *  inside this window; past it, the screen belongs to whatever the user did. */
+export const BOOT_BOT_CHAT_FOCUS_WINDOW_MS = 60_000
 
 /** Test-only: let the next roster hydration run the boot restore again. */
-export function resetBootBotChatFocus(): void {
+export function resetBootBotChatFocus(now = Date.now()): void {
   bootBotChatFocusSettled = false
+  bootBotChatFocusStartedAt = now
 }
 
 /** After a relaunch, put the selected bot's Bot Chat back on screen when the
  *  Bots rail still shows that bot but the layout restore fronted another chat.
  *  The reload re-docks every persisted tile and can land on main, which holds
  *  whatever ordinary thread the route remembered; the user, seeing the bot
- *  still selected, typed into that thread. Decided ONCE per window, on the
- *  first roster answer: a launch into Sessions settles it as a no-op, so a
- *  later switch to the Bots rail keeps today's behaviour. Presentation only:
- *  it fronts an ALREADY-OPEN canonical tab (focusExistingBotTab) and never
- *  resolves, opens or mints anything, and it stands down when the user has
- *  already opened something. Returns the fronted stored id, or null. */
-export function restoreSelectedBotChatFocus(bot: null | RosterRow | undefined): null | string {
+ *  still selected, typed into that thread. Decided once per window and only
+ *  just after launch: the first roster answer settles it (a launch into
+ *  Sessions, the Bot Chat already focused, or a user open all settle it as a
+ *  no-op), except that a canonical tab the layout has not re-docked yet is
+ *  retried on later answers within BOOT_BOT_CHAT_FOCUS_WINDOW_MS. Presentation
+ *  only: it fronts an ALREADY-OPEN canonical tab (focusExistingBotTab) and
+ *  never resolves, opens or mints anything. Returns the fronted stored id, or
+ *  null. */
+export function restoreSelectedBotChatFocus(bot: null | RosterRow | undefined, now = Date.now()): null | string {
   if (bootBotChatFocusSettled) {
     return null
   }
 
-  bootBotChatFocusSettled = true
+  if (now - bootBotChatFocusStartedAt > BOOT_BOT_CHAT_FOCUS_WINDOW_MS) {
+    bootBotChatFocusSettled = true
 
-  if (!bot || !$botsPaneVisible.get() || $pendingBotOpen.get() || $openBotChat.get() || $groupChatWorkspace.get()) {
     return null
   }
 
-  const canonicalIds = [bot.canonical_session?.id, bot.canonical_session?.resolved_id].filter(Boolean).map(String)
+  const canonicalIds = [bot?.canonical_session?.id, bot?.canonical_session?.resolved_id].filter(Boolean).map(String)
   const focused = String(host.state.focusedStoredSessionId?.get?.() || '')
 
-  if (canonicalIds.length === 0 || canonicalIds.includes(focused)) {
+  if (
+    !bot ||
+    !$botsPaneVisible.get() ||
+    $pendingBotOpen.get() ||
+    $openBotChat.get() ||
+    $groupChatWorkspace.get() ||
+    canonicalIds.length === 0 ||
+    canonicalIds.includes(focused)
+  ) {
+    bootBotChatFocusSettled = true
+
     return null
   }
 
-  return focusExistingBotTab(bot)?.storedSessionId ?? null
+  const fronted = focusExistingBotTab(bot)?.storedSessionId ?? null
+
+  // Fronted: done. Not fronted: the tab may simply not be docked yet, so the
+  // next roster answer inside the window tries again.
+  if (fronted) {
+    bootBotChatFocusSettled = true
+  }
+
+  return fronted
 }
 
 /** Select one exact roster owner and open its canonical Bot Chat — the same
