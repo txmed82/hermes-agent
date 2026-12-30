@@ -1039,8 +1039,10 @@ def _enter_code_into(backend: Any, handle: str, meta: Any, origin: str, task_id:
                            "shown. Ask the user before submitting the form yourself.")
         else:
             out["next"] = "Submit the form (many sites auto-submit when the last digit lands)."
-        # Belt and braces: no string the result carries (page text, a button label) holds the code.
-        out = {k: _code_scrubbed(v, code) if isinstance(v, str) else v for k, v in out.items()}
+        # Belt and braces: the page's own strings the result carries (its text, a button label) never hold the
+        # code. Hermes's fixed wording and the origins are left as they are.
+        out = {k: _code_scrubbed(v, code) if k in ("result_text", "submit_button") and isinstance(v, str) else v
+               for k, v in out.items()}
         del code, secret
         return json.dumps(out)
 
@@ -1238,8 +1240,14 @@ def _result_text(task_id: str, frame: Optional[_FrameCtx], origin: str, before: 
     kept: list[str] = []
     for line in (_code_scrubbed(ln, code) for ln in last):
         if len(" / ".join([*kept, line])) > _RESULT_TEXT_MAX:
-            if not kept:
-                kept.append(line[:_RESULT_TEXT_MAX].rsplit(" ", 1)[0])
+            if not kept:  # one line longer than the cap: cut at a word, never inside a [REDACTED] mark
+                cut = line[:_RESULT_TEXT_MAX]
+                mark = cut.rfind("[")
+                if mark != -1 and "]" not in cut[mark:]:
+                    cut = cut[:mark]
+                elif " " in cut and len(line) > _RESULT_TEXT_MAX and line[_RESULT_TEXT_MAX] != " ":
+                    cut = cut.rsplit(" ", 1)[0]
+                kept.append(cut.rstrip())
             break
         kept.append(line)
     return " / ".join(kept)

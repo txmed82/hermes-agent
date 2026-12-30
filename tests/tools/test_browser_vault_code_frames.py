@@ -555,3 +555,12 @@ def test_the_result_text_cap_cuts_at_a_whole_line():
     text = out["result_text"]
     assert len(text) <= 400 and text.count("[REDACTED]") == len(text.split(" / "))
     assert all(part.endswith("again and again") for part in text.split(" / "))
+
+
+def test_a_single_line_longer_than_the_cap_is_never_cut_inside_a_redaction_mark():
+    from tools.browser_vault_tool import _RESULT_TEXT_MAX
+
+    sup = _Sup([], [{"frame_id": "P1", "origin": PAYMENTS, "oopif": True}])
+    sup.after_press = "x" * (_RESULT_TEXT_MAX - 6) + CODE + " tail"
+    text = json.loads(_enter(sup))["result_text"]
+    assert len(text) <= _RESULT_TEXT_MAX and "[REDAC" not in text and not text.endswith("[")

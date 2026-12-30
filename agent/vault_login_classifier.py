@@ -175,8 +175,11 @@ _RE_NOT_A_ONE_TIME_CODE = re.compile(
 _RE_CARD_CODE = re.compile(r"\b(?:cvc|cvv|cvv2|csc|cvn|cid|card\s+(?:security\s+|verification\s+value\s+)?code)\b")
 _RE_SECURITY_CODE = re.compile(r"\b(?:security\s+code|card\s+verification)\b")
 _RE_CARD_NUMBER = re.compile(r"\b(?:card\s*number|cardnumber|cc\s*number)\b")
-# The per-digit widget with no labels at all: this many adjacent ``maxlength=1`` boxes in one form.
+# The per-digit widget with no labels at all: this many adjacent ``maxlength=1`` boxes in one form, each
+# whose label (names and ids are markup, not words) says nothing or only which box it is ("Digit 3",
+# "Character 2 of 6").
 _SPLIT_CODE_BOXES = range(4, 9)
+_DIGIT_BOX_WORDS = re.compile(r"(?:(?:digit|number|character|char|box|input|field|position)\s*)?(?:\d+(?:\s*of\s*\d+)?)?\s*")
 
 
 def _words(c: LoginControl) -> str:
@@ -191,7 +194,8 @@ def classify_code_controls(controls: list[LoginControl], *, loose: bool = True) 
     ``one-time-code``). Only when there is none and ``loose`` (the caller has looked everywhere for a strict
     one first): a text/tel/number box whose name or label says just ``code`` or ``PIN`` (score 50; never a
     promo, postal, bank, account, card or similar code), else an unlabelled per-digit widget: 4 to 8 adjacent
-    ``maxlength=1`` text/tel/number boxes in one form and nothing else one-character there (score 40).
+    ``maxlength=1`` text/tel/number boxes in one form, nothing else one-character there and each saying at most
+    which box it is ("Digit 3"; score 40).
     ``classify_otp_controls`` itself is unchanged: a login's identifier selection uses it to exclude code
     boxes, and a looser rule there would drop real usernames."""
     checkout = any(any(t.startswith("cc-") for t in c.autocomplete.lower().split()) or _RE_CARD_NUMBER.search(_words(c))
@@ -213,6 +217,7 @@ def classify_code_controls(controls: list[LoginControl], *, loose: bool = True) 
         return named
     singles = sorted((c for c in boxes if c.max_length == 1), key=lambda c: c.index)
     if len(singles) in _SPLIT_CODE_BOXES and len({c.form_index for c in singles}) == 1 \
+            and all(_DIGIT_BOX_WORDS.fullmatch(_normalize_text(c.label)) for c in singles) \
             and all(b.index - a.index == 1 for a, b in itertools.pairwise(singles)):
         return [ClassifiedLoginControl(c, 40, "one-time-code") for c in singles]
     return []

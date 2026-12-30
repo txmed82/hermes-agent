@@ -61,7 +61,12 @@ class TestClassifyCodeControls:
         found = classify_code_controls([_box(0, "Email", "email", type_="email")] + boxes)
         assert [c.control.index for c in found] == list(range(3, 9))
 
+    def test_digit_boxes_that_only_say_which_box_they_are_are_the_widget(self):
+        boxes = [_box(i, f"Digit {i + 1} of 6", f"d{i}", type_="tel", max_length=1) for i in range(6)]
+        assert [c.control.index for c in classify_code_controls(boxes)] == list(range(6))
+
     @pytest.mark.parametrize("boxes", [
+        [_box(i, label, max_length=1) for i, label in enumerate("DDMMYYYY")],  # a date, one box per character
         [_box(i, max_length=1) for i in range(3)],                      # too few
         [_box(i * 2, max_length=1) for i in range(6)],                  # not adjacent
         [_box(i, max_length=1, form=i % 2) for i in range(6)],          # two forms
