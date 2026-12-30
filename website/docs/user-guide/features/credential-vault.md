@@ -68,6 +68,19 @@ Sites that ask for a code after the password are handled the same way:
 - **Code sent to your phone or email**: a small prompt appears in your
   surface ("Verification code for github.com"), you type the code, Hermes
   enters it into the page. The code never enters the conversation either.
+- **Code box inside an embedded form**: some sites show the code box in a
+  frame from another site. Google Ads' "Confirm your payment method"
+  (Admin → Advertiser verification) is one: the Code box and Verify button
+  belong to `payments.google.com`, inside the `ads.google.com` page, and the
+  code is in the memo of the small temporary charge on your card statement.
+  Hermes looks for the box in the page first, then only in a frame whose site
+  the page's own site vouches for: a Google page (`*.google.com`) may embed
+  `payments.google.com`, and a saved login's code may also go into a frame on
+  another of that login's saved sites. A frame from any other site is never
+  read or typed into. When the form has its own Verify (or Submit, Confirm,
+  Continue) button, Hermes asks you once the code is in whether to press it,
+  and then reports what the page said ("Your payment method is verified",
+  "That code didn't work"), never the code.
 - **Passkeys, hardware keys, app approvals** ("tap Approve in Duo"): nothing
   to type. The agent tells you to complete it on your device and waits for
   the page to move on.

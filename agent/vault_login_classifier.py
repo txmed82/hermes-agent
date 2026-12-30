@@ -162,6 +162,67 @@ def classify_otp_controls(controls: list[LoginControl]) -> list[ClassifiedLoginC
     return out
 
 
+# A box labelled only "Code" (Google Payments' "Confirm your payment method" form) or "PIN" is a code box
+# for ``enter_code``, unless the label names a code that is not a one-time code.
+_RE_BARE_CODE = re.compile(r"\b(?:code|pin)\b")
+_RE_NOT_A_ONE_TIME_CODE = re.compile(
+    r"\b(?:promo(?:tion(?:al)?)?|coupon|discount|voucher|gift|referral|invite|invitation|zip|postal|post|postcode|"
+    r"country|area|dial(?:ling)?|region|currency|language|tax|vat|product|item|sku|bar|qr|source|cvc|cvv|csc|"
+    r"card|sort|swift|bic|branch|routing|iban|bank|search|error|reference|order|tracking|booking|serial|"
+    r"licen[cs]e|employee|member|account|customer|client|style|colou?r|hs|naics|sic)\b"
+)
+# A card's own security code: never a box for a one-time code unless the page declares it one.
+_RE_CARD_CODE = re.compile(r"\b(?:cvc|cvv|cvv2|csc|cvn|cid|card\s+(?:security\s+|verification\s+value\s+)?code)\b")
+_RE_SECURITY_CODE = re.compile(r"\b(?:security\s+code|card\s+verification)\b")
+_RE_CARD_NUMBER = re.compile(r"\b(?:card\s*number|cardnumber|cc\s*number)\b")
+# The per-digit widget with no labels at all: this many adjacent ``maxlength=1`` boxes in one form, each
+# whose label (names and ids are markup, not words) says nothing or only which box it is ("Digit 3",
+# "Character 2 of 6").
+_SPLIT_CODE_BOXES = range(4, 9)
+_DIGIT_BOX_WORDS = re.compile(r"(?:(?:digit|number|character|char|box|input|field|position)\s*)?(?:\d+(?:\s*of\s*\d+)?)?\s*")
+
+
+def _words(c: LoginControl) -> str:
+    return _normalize_text(" ".join(p for p in (c.name, c.label) if p))
+
+
+def classify_code_controls(controls: list[LoginControl], *, loose: bool = True) -> list[ClassifiedLoginControl]:
+    """The controls ``enter_code`` may type a one-time code into.
+
+    First every control ``classify_otp_controls`` takes, except a card's security code: a CVC box, and on a
+    part that holds card fields a box that says "security code" or "card verification" (unless the page declares either
+    ``one-time-code``). Only when there is none and ``loose`` (the caller has looked everywhere for a strict
+    one first): a text/tel/number box whose name or label says just ``code`` or ``PIN`` (score 50; never a
+    promo, postal, bank, account, card or similar code), else an unlabelled per-digit widget: 4 to 8 adjacent
+    ``maxlength=1`` text/tel/number boxes in one form, nothing else one-character there and each saying at most
+    which box it is ("Digit 3"; score 40).
+    ``classify_otp_controls`` itself is unchanged: a login's identifier selection uses it to exclude code
+    boxes, and a looser rule there would drop real usernames."""
+    checkout = any(any(t.startswith("cc-") for t in c.autocomplete.lower().split()) or _RE_CARD_NUMBER.search(_words(c))
+                   for c in controls)
+
+    def card_box(c: LoginControl) -> bool:
+        words = _words(c)
+        return (bool(_RE_CARD_CODE.search(words)) or any(t.startswith("cc-") for t in c.autocomplete.lower().split())
+                or (checkout and bool(_RE_SECURITY_CODE.search(words))))
+
+    strict = [c for c in classify_otp_controls(controls) if c.score == 100 or not card_box(c.control)]
+    if strict or not loose:
+        return strict
+    boxes = [c for c in controls if c.type in ("text", "tel", "number", "")]
+    named = [ClassifiedLoginControl(c, 50, "one-time-code") for c in boxes
+             if _RE_BARE_CODE.search(_words(c)) and not _RE_NOT_A_ONE_TIME_CODE.search(_words(c)) and not card_box(c)
+             and "postal-code" not in c.autocomplete.lower().split()]
+    if named:
+        return named
+    singles = sorted((c for c in boxes if c.max_length == 1), key=lambda c: c.index)
+    if len(singles) in _SPLIT_CODE_BOXES and len({c.form_index for c in singles}) == 1 \
+            and all(_DIGIT_BOX_WORDS.fullmatch(_normalize_text(c.label)) for c in singles) \
+            and all(b.index - a.index == 1 for a, b in itertools.pairwise(singles)):
+        return [ClassifiedLoginControl(c, 40, "one-time-code") for c in singles]
+    return []
+
+
 def select_password_fill(
     classified: list[ClassifiedLoginControl],
     password: str,
@@ -702,6 +763,108 @@ def build_clear_js(fills: list[dict[str, Any]], nonce: str = "", *, expected_ori
     return (_guarded(_CLEAR_JS_TEMPLATE, expected_origin).replace("__ROOTS__", _roots_js(frames))
             .replace("__FILLS__", payload)
             .replace("__NONCE__", json.dumps(nonce)))
+
+
+# The submit control ``enter_code`` may press after the code is in, found from the first code box: in a
+# <form>, the one rendered button of that form (or tied to it by ``form=``) that says verify/submit/confirm,
+# else the one that says continue/next/done/ok/send ("Send code again" beside "Verify" is not a second
+# candidate); in a widget with no form, the one such button in the
+# nearest enclosing element that has any. Two candidates at the same level press nothing, and nothing
+# outside the code's own form is ever a candidate. The button found is stamped ``slot="submit"`` under the
+# operation's own nonce and its label returned (cut to 40 characters; no value ever comes back). The press
+# clicks the one element carrying that stamp, only while it is rendered, enabled and still says the label
+# the user agreed to; the stamp is removed with it (and with the operation's other stamps).
+_SUBMIT_JS_TEMPLATE = r"""(() => {
+__ORIGIN_GUARD__
+  const fills = __FILLS__;
+  const nonce = __NONCE__;
+  const press = __PRESS__;
+  const agreed = __LABEL__;
+  const slot = "data-hermes-vault-slot-" + nonce;
+__ROOTS__
+  const find = (selector) => roots.flatMap((r) => Array.from(r.querySelectorAll(selector)));
+  const shown = (e) => { const st = getComputedStyle(e); return st.display !== "none" && st.visibility !== "hidden" && e.getClientRects().length !== 0; };
+  const enabled = (e) => !e.disabled && e.getAttribute("aria-disabled") !== "true";
+  const clean = (t) => String(t || "").replace(/\s+/g, " ").trim();
+  const labelOf = (e) => (clean(e.tagName === "INPUT" ? e.value : e.innerText) || clean(e.getAttribute("aria-label"))).slice(0, 40);
+  if (press) {
+    const stamped = find("[" + slot + '="submit"]');
+    if (stamped.length !== 1) return { __proto__: null, pressed: false, reason: "not_found" };
+    const b = stamped[0];
+    b.removeAttribute(slot);
+    if (!shown(b) || !enabled(b)) return { __proto__: null, pressed: false, reason: "disabled" };
+    if (labelOf(b) !== agreed) return { __proto__: null, pressed: false, reason: "changed" };
+    b.click();
+    return { __proto__: null, pressed: true };
+  }
+  const first = fills.length ? find("[" + slot + '="' + fills[0].index + '"]')[0] : null;
+  if (!first) return { __proto__: null, found: false };
+  // A word that submits the code outranks one that may also mean something else ("Send code again").
+  const ranks = [/\b(verify|submit|confirm)\b/i, /\b(continue|next|done|ok|send)\b/i];
+  const sel = "button, input[type=submit], input[type=button], [role=button]";
+  const candidates = (list) => {
+    const shownList = list.filter(shown);
+    for (const words of ranks) {
+      const hits = shownList.filter((b) => words.test(labelOf(b)));
+      if (hits.length) return hits;
+    }
+    return [];
+  };
+  let found = [];
+  if (first.form) {
+    const own = Array.from(first.form.querySelectorAll(sel));
+    const tied = first.form.id ? Array.from(first.ownerDocument.querySelectorAll(sel)).filter((b) => b.getAttribute("form") === first.form.id) : [];
+    found = candidates(Array.from(new Set([...own, ...tied])));
+  } else {
+    // An outer scope holds everything an inner one does: the nearest scope with a candidate decides.
+    for (let scope = first.parentElement, depth = 0; scope && depth < 8; depth += 1, scope = scope.parentElement) {
+      found = candidates(Array.from(scope.querySelectorAll(sel)));
+      if (found.length) break;
+    }
+  }
+  // A look again (the button was still disabled) re-stamps: only the button found now carries the stamp.
+  find("[" + slot + '="submit"]').forEach((b) => b.removeAttribute(slot));
+  if (found.length !== 1) return { __proto__: null, found: false };
+  const pick = found[0];
+  pick.setAttribute(slot, "submit");
+  return { __proto__: null, found: true, label: labelOf(pick), enabled: enabled(pick) };
+})()"""
+
+
+def build_code_submit_js(fills: list[dict[str, Any]], nonce: str, *, expected_origin: str, frames: bool = False,
+                         press: bool = False, label: str = "") -> str:
+    """Find (``press=False``) or press (``press=True``) the submit button beside the stamped code boxes.
+
+    Finding returns ``{"found": false}`` or ``{"found": true, "label", "enabled"}`` and stamps the button;
+    pressing clicks only that stamped button, if it is still rendered, enabled and labelled ``label`` (the
+    label the user agreed to), and returns ``{"pressed": true}`` or ``{"pressed": false, "reason"}``. Both
+    open with the origin guard: a page that navigated is refused."""
+    payload = json.dumps([{"index": f["index"]} for f in fills])
+    return (_guarded(_SUBMIT_JS_TEMPLATE, expected_origin).replace("__ROOTS__", _roots_js(frames))
+            .replace("__FILLS__", payload).replace("__NONCE__", json.dumps(nonce))
+            .replace("__PRESS__", "true" if press else "false").replace("__LABEL__", json.dumps(label)))
+
+
+# What the page says, for ``enter_code`` to report the page's own answer after a code went in ("Your
+# payment method is verified", "That code is incorrect"): the rendered text of the document and of its
+# same-origin frames, only while the document is still on the origin the code went to (a page that went
+# elsewhere answers nothing). Never an input's value (``innerText`` has none).
+_VISIBLE_TEXT_JS_TEMPLATE = """(() => {
+__ORIGIN_GUARD__
+  const texts = [];
+  const add = (doc) => { try { if (doc && doc.body) texts.push(String(doc.body.innerText || "")); } catch (_) { /* gone */ } };
+  add(document);
+  for (const e of document.querySelectorAll("iframe, frame")) {
+    try { if (e.contentWindow.location.origin === window.location.origin) add(e.contentDocument); } catch (_) { /* other origin */ }
+  }
+  return { __proto__: null, text: texts.join("\\n").slice(0, 20000) };
+})()"""
+
+
+def build_visible_text_js(expected_origin: str) -> str:
+    """``{"text"}``: the rendered text of the page (and its same-origin frames) on ``expected_origin``, or
+    ``{"refused": "origin_changed"}`` once the document is on another origin."""
+    return _guarded(_VISIBLE_TEXT_JS_TEMPLATE, expected_origin)
 
 
 _VERIFY_JS_TEMPLATE = r"""(() => {
