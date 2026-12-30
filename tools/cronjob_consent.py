@@ -681,7 +681,8 @@ def _ran_since(job: dict[str, Any], current: dict[str, Any]) -> bool:
 
 
 def save_edit(job: dict[str, Any], updates: dict[str, Any], *, asked: bool, resume: bool = False,
-              shown_next_run: Optional[str] = None, shown_inputs: Optional[tuple] = None):
+              shown_next_run: Optional[str] = None, shown_inputs: Optional[tuple] = None,
+              allow_model_pin: bool = False):
     """Save an edit unless the job is gone or (``asked``) changed since it was read: ``(saved job, None)``
     or ``(None, why nothing was saved)``. ``resume`` resumes the job instead of applying
     *updates*. Caller holds the jobs lock.
@@ -704,7 +705,7 @@ def save_edit(job: dict[str, Any], updates: dict[str, Any], *, asked: bool, resu
     if resume:
         return cron_jobs.resume_job(job["id"], next_run_at=shown_next_run), None
     # One write: a recomputed time must never reach disk, not even until a second write corrects it.
-    return cron_jobs.update_job(job["id"], updates, shown_next_run=shown_next_run), None
+    return cron_jobs.update_job(job["id"], updates, shown_next_run=shown_next_run, allow_model_pin=allow_model_pin), None
 
 
 @dataclass(frozen=True)

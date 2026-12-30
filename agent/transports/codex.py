@@ -12,7 +12,7 @@ import re
 from typing import Any, Callable, Optional
 
 from agent.reasoning_effort import (
-    CODEX_ASTRA_EFFORTS, CODEX_LEGACY_EFFORTS,
+    CODEX_ASTRA_EFFORTS, CODEX_LEGACY_EFFORTS, follows_gpt62_contract,
     XAI_GROK46_EFFORTS, XAI_LEGACY_EFFORTS, clamp_effort, is_astra_model, is_gpt62_model,
     is_gpt63_astra_model, route_supports_persistent_reasoning,
     # Same declared vocabulary + shared clamp as the main Codex transport (agent.reasoning_effort):
@@ -463,8 +463,10 @@ def _is_public_openai_responses_origin(base_url: Any) -> bool:
 
 
 def _is_official_openai_responses_route(model: Any, base_url: Any) -> bool:
-    """Strict Astra/GPT-6.2/GPT-6.3 API contract, plus GPT-6.2/6.3 on official Codex and residency hosts."""
-    if is_gpt62_model(str(model or "")) or is_gpt63_astra_model(str(model or "")):
+    """Strict Astra/GPT-6.2+ API contract, plus GPT-6.2+ on official Codex and residency hosts (a newer GPT
+    release inherits the GPT-6.2 contract)."""
+    bare = str(model or "").strip().lower().rsplit("/", 1)[-1]
+    if follows_gpt62_contract(bare) or is_gpt62_model(str(model or "")) or is_gpt63_astra_model(str(model or "")):
         return _is_public_openai_responses_origin(base_url) or is_official_codex_base_url(str(base_url or ""))
     return is_astra_model(model) and _is_openai_api_origin(base_url)
 

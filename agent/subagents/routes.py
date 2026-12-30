@@ -214,11 +214,18 @@ def _profile_route(home: Path) -> TaskRoute:
         cfg = load_config_readonly() or {}
         request = _profile_model_request(cfg)
         try:
+            # The profile's own chain answers when its primary has no usable credential (never OpenRouter).
             rt, backup = resolve_runtime_with_fallback(cfg, **request)
         except Exception as exc:
             raise DelegationRouteError(f"Profile at {home} has no usable model provider: {exc}") from exc
-        model = backup["model"] if backup else request["target_model"] or rt.get("model") or None
-        fallback = get_fallback_chain(cfg)
+        if backup is not None:
+            # A backup answered: the child's own chain continues after it, never from the dead primary.
+            chain = get_fallback_chain(cfg)
+            fallback = chain[chain.index(backup) + 1:] if backup in chain else []
+            model = str(backup.get("model") or "").strip() or None
+        else:
+            model = request["target_model"] or rt.get("model") or None
+            fallback = get_fallback_chain(cfg)
     # A named custom provider resolves to provider "custom": keep its name as the identity (as delegation.provider
     # does) so two named providers sharing one URL never lease each other's pool.
     requested = str(rt.get("requested_provider") or "").strip()
@@ -249,7 +256,7 @@ def _resolve_route(route: dict[str, Any], parent_agent: Any, backend: str) -> Ta
     if route.get("profile"):
         return replace(_profile_route(_profile_home(route["profile"])), backend=backend)
     instructions, toolsets = _route_persona(route)
-    creds = _resolve_delegation_credentials(route, parent_agent)
+    creds, route = _credentials_or_declared_backup(route, parent_agent)
     if route.get("service_tier") not in (None, ""):
         from agent.subagents.tuning import task_service_tier
         creds = {**creds, **task_service_tier(str(route["service_tier"]), creds, parent_agent)}

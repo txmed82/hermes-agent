@@ -2031,7 +2031,8 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         from run_agent import AIAgent
 
         disp = await read_display_settings(self, source)
-        if scheduled_heartbeat:
+        if scheduled_heartbeat or governed is not None:
+            # Do not present tool chrome or reasoning before the final reply (heartbeat or governed turn).
             # A heartbeat is proactive work: tool chrome, drafts, thinking and periodic
             # liveness notices would create a user-visible ping before its final result is known.
             # Keep status callbacks intact for approvals and actionable failures. Interim messages keep the chat's
@@ -2058,8 +2059,9 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             turn_ctx, turn_runner, source, event_message_id, disp._native_slack_task_cards,
         )
         self._voice_consult_mark_turn(turn_ctx, message_type)  # ty: ignore[missing-attribute]
-        # Muted wakes, heartbeats and voice hand-offs must not speak over the active output.
-        if not (scheduled_heartbeat or turn_ctx.mute_notification_reply or turn_ctx.voice_consult_turn):
+        # Muted wakes, heartbeats, voice hand-offs and governed turns must not speak over the active output.
+        if not (scheduled_heartbeat or turn_ctx.mute_notification_reply or turn_ctx.voice_consult_turn
+                or governed is not None):
             self._run_agent_start_streaming_tts(  # ty: ignore[missing-attribute]
                 source, message_type, _status_thread_metadata, turn_ctx.streaming_tts_consumer_holder,
             )
@@ -2094,8 +2096,10 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             result = turn_ctx.result_holder[0]
             adapter = self._delivery_adapter_for(source)
             await self._run_agent_finalize_streaming_tts(turn_ctx, adapter)
-            pending_event, pending = await self._run_agent_drain_pending(
-                result, adapter, source, session_key, run_generation=turn_ctx.run_generation)
+            pending_event, pending = (None, None)
+            if governed is None:
+                pending_event, pending = await self._run_agent_drain_pending(
+                    result, adapter, source, session_key, run_generation=turn_ctx.run_generation)
             if pending_event or pending:
                 await settle_turn_senders(progress_task, _notify_task)  # their bubble ids join this turn's cleanup
                 return await self._run_agent_queued_followup(

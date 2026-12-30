@@ -1619,14 +1619,9 @@ def _load_cron_job_config(job: dict, job_id: str, job_name: str) -> _CronJobConf
                 # Match plugin_api.agent_scheduling_allowed: only this opt-in needs a user file.
                 if not has_user_config:
                     _cron_cfg_for_model.pop("allow_agent_scheduling", None)
-                _cron_default_model = str(_cron_cfg_for_model.get("model") or "").strip()
                 _cron_default_provider = str(_cron_cfg_for_model.get("model_provider") or "").strip()
-            if not job.get("model"):
-                # The main agent model: ``model: <name>`` shorthand or ``model.default``.
-                _main = _model_cfg if isinstance(_model_cfg, str) else (
-                    _model_cfg.get("default") or _model_cfg.get("model") or _model_cfg.get("name")
-                    if isinstance(_model_cfg, dict) else "")
-                model = _cron_default_model or str(_main or "").strip() or model
+            # One precedence for the run and its provider-key preflight: pin > cron.model > main > env.
+            model = cron_job_model(job, _cfg)
     except Exception as e:  # ConfigBackendUnavailable is not one: run_job fails this fire, never defaults
         logger.warning("Job '%s': failed to load config.yaml, using defaults: %s", job_id, e)
     model = (model if isinstance(model, str) else "").strip() or trial_model()

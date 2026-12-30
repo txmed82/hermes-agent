@@ -131,7 +131,13 @@ def _publish_completion(authority, live, ref, row, settled, response, captured, 
         live.controls.snapshot(ref.session_id, None)
     except Exception:
         logger.exception('Terminal control cleanup failed for admission %s', row['admission_id'])
-    complete = completion_payload(row, settled, response, captured)
+    from agent.governed_turn import unexpired_reply
+
+    checked = unexpired_reply(response)
+    if checked is not response:
+        settled = {**settled, 'outcome': 'failed'}
+        captured = None
+    complete = completion_payload(row, settled, checked, captured)
     if unsaved:
         complete.update(warning=unsaved, failure_reason='disk_full')
     notice = owner_stop_notice(captured, settled['outcome'], row)
@@ -201,6 +207,13 @@ def commit_and_publish(authority, live, ref, row, response, outcome, captured, s
     """
     from agent.governed_turn import unexpired_reply
     from gateway.session_results import finish_result, prepare_result
+
+    checked = unexpired_reply(response)
+    if checked is not response:
+        response = checked
+        captured = {**(captured or {}), 'result': {
+            'final_response': str(response), 'messages': [], 'failed': True, 'completed': False,
+        }}
     # Compaction, redaction and outcome flags are CPU-only; a retried write reuses them.
     prepared = settlement.get('prepared') or prepare_result(row, response, outcome, captured)
     settlement['prepared'] = prepared
@@ -376,8 +389,11 @@ async def settle_and_deliver(authority, live, ref, row, response, outcome):
                 for member in (admission_id, *row.get('batch_ids', ())):
                     live.shown.pop(member, None)  # recovery decides what readers see now
             if settled is None:
+                from agent.governed_turn import GovernedReply
+
                 kept = authority.pending_results.setdefault(admission_id, {
-                    'result': {'final_response': response, 'failed': outcome == 'failed'}, 'usage': {}})
+                    'result': {'final_response': '' if isinstance(response, GovernedReply) else response,
+                               'failed': outcome == 'failed'}, 'usage': {}})
                 if settlement.get('shown'):
                     kept['shown'] = True  # a later /discard commits it without a second frame
                 try:
@@ -414,7 +430,11 @@ async def settle_and_deliver(authority, live, ref, row, response, outcome):
                             waiter.set_exception(AuthorityRefusal('unknown_execution'))
                         discarded = True
                         return True
-                    response = captured['result'].get('final_response') or ''
+                    # Storage round-trips cannot carry the process-local send permit.
+                    # Check the original governed reply before exposing a recovered result.
+                    from agent.governed_turn import GovernedReply
+                    if not isinstance(response, GovernedReply):
+                        response = captured['result'].get('final_response') or ''
                 publish_terminal(authority, ref, row, settled, response, captured,
                                  shown=bool(settlement.get('shown')))
         finally:

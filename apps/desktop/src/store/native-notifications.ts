@@ -167,13 +167,7 @@ function throttled(key: string, now: number, ttlMs = THROTTLE_MS): boolean {
     }
   }
 
-  if (lastFiredAt.has(key)) {
-    return true
-  }
-
-  lastFiredAt.set(key, { at: now, ttl: ttlMs })
-
-  return false
+  return lastFiredAt.has(key)
 }
 
 // "Backgrounded" = the user isn't on Hermes. `document.hidden` only flips when
@@ -433,12 +427,14 @@ export function dispatchNativeNotification(input: NativeNotificationInput): bool
 
   const throttleKey =
     input.coalesceKey ?? `${input.kind}:${input.sessionId ?? input.tag ?? (input.global ? 'global' : '')}`
+  const now = Date.now()
 
-  if (throttled(throttleKey, Date.now(), input.coalesceTtlMs)) {
+  // A quiet reply does not spend the throttle: nothing was shown.
+  if (throttled(throttleKey, now, input.coalesceTtlMs) || replyKeptQuiet(input)) {
     return false
   }
 
-  lastFiredAt.set(throttleKey, now)
+  lastFiredAt.set(throttleKey, { at: now, ttl: input.coalesceTtlMs ?? THROTTLE_MS })
 
   const namedKey = input.sessionId ? (input.namedTitleKey ?? NAMED_TITLE_KEYS[input.kind]) : undefined
   const title =

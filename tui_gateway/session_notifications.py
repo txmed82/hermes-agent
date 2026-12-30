@@ -1324,7 +1324,10 @@ def _hud_surface_note(session: dict, voice_context: Any = ...) -> str:
     if voice_context is ...:
         voice_context = session.get("voice_live_context") if surface == "voice-live" else None
     surface = "voice-live" if voice_context is not None else ("" if surface == "voice-live" else surface)
-    return agent_surface_note({"surface": surface, "voice_context": voice_context}, agent)
+    # prompt_turn pops the submit's voice_turn into the agent before asking for this note: a spoken turn's
+    # reply is heard, not rendered, so it must not get the app's download-card contract.
+    voice_turn = bool(session.get("voice_turn") or getattr(agent, "_voice_turn_pending", False))
+    return agent_surface_note({"surface": surface, "voice_context": voice_context, "voice_turn": voice_turn}, agent)
 
 
 def _prepend_note(run_message: Any, note: str) -> Any:

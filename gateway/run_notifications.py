@@ -1423,6 +1423,9 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
             from agent.completion_notices.rendering import process_completion_display_text
             display_text = process_completion_display_text([evt for _text, evt, _future in entries_to_deliver])
             # A duplicate primary returns None from the dedupe seam; try the next identity so a fresh sibling is kept.
+            delivered = None
+            # One admission covers the batch: it is a note only when every process in it was cut off.
+            preempted = all(evt.get("preempted") is True for _text, evt, _future in entries_to_deliver)
             for _text, candidate_evt, _future in entries_to_deliver:
                 candidate_evt = {**{k: v for k, v in candidate_evt.items() if k != "preempted"},
                                  "_display_text": display_text, **({"preempted": True} if preempted else {})}

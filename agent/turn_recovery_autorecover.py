@@ -24,6 +24,13 @@ included, bounded to 2 s and abandoned on Stop; turns polling the same hop at on
 no retry, cycle or durable budget spent — then resumes the SAME API call, staggered behind other
 turns the same reconnect released (never past the wait's budget).
 ``agent.offline_wait_minutes`` (default 360, 0 = off) bounds the wait per API call.
+
+A cron run also enters on a rate-limit verdict (429 / upstream 429): nobody is waiting on an
+unattended run, a short provider throttle reopens within the ladder's few minutes, and ending the
+run there hands the job to the 30-minute re-queue for a limit that clears in seconds. Each cron
+cycle also rewinds the fallback chain, so the next quota failure walks every configured entry
+again and takes the first one whose cooldown has ended (entries still benched past the retry
+window keep being skipped by the walk). Billing stays out: a 402 does not heal in minutes.
 """
 
 from __future__ import annotations
@@ -37,7 +44,7 @@ from typing import Any, Dict, Optional
 from urllib.parse import urlsplit
 
 from agent import retry_utils
-from agent.error_classifier import TRANSIENT_REASONS
+from agent.error_classifier import TRANSIENT_REASONS, FailoverReason
 from agent.turn_interrupt_exit import is_interrupt_requested
 
 logger = logging.getLogger("agent.conversation_loop")
@@ -401,4 +408,8 @@ def auto_recover_after_exhaustion(
     if charged is not None and (refused := budget.recheck_for_agent(agent, charged)) is not None:
         agent._emit_diagnostic_status(refused.refusal_notice())
         return None
+    if _is_unattended_run(agent) and getattr(agent, "_fallback_chain", None):
+        # Re-open the configured chain: an entry whose short cooldown ended during the wait is a
+        # way forward again (the walk still skips the current route and long-benched entries).
+        agent._fallback_index = 0
     return {"action": "continue"}

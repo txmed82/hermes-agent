@@ -78,6 +78,28 @@ def not_a_later_copy_sql(alias: str, *, users_only: bool = False, indexed: bool 
             f"AND trim(original.content, {_SPACE_SQL}) = {alias}.content))))")
 
 
+def position_lineage_reports(rows: list[Any]) -> list[Any]:
+    """Merged reads already deduplicated the turns. Move passive reports only,
+    after any later copies of earlier turns in the report's own segment.
+    Keep the merged order of all other rows, including cross-segment copies.
+    """
+    if not rows or "display_order" not in rows[0].keys():
+        return rows
+    positions = {}
+    for i, report in enumerate(rows):
+        if report["active"] or report["display_kind"] != "cron_report":
+            continue
+        for j in range(len(rows) - 1, i, -1):
+            row = rows[j]
+            if (row["active"] and row["session_id"] == report["session_id"]
+                    and (row["display_order"] or row["id"]) < report["id"]):
+                positions[i] = j
+                break
+    if not positions:
+        return rows
+    return [rows[i] for i in sorted(range(len(rows)), key=lambda i: (positions.get(i, i), i in positions))]
+
+
 def legacy_copy_filter(conn, *, users_only: bool = False) -> str:
     """Pre-slot readers can use physical order, but older schemas have no durable uid."""
     columns = {row[1] for row in conn.execute("PRAGMA table_info(messages)")}

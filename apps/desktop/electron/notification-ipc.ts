@@ -3,8 +3,8 @@ import { BrowserWindow, ipcMain, Notification } from 'electron'
 import { createEventDeduper } from './event-dedupe'
 import { resolveNotificationAction } from './notification-actions'
 import type { createLinuxNotifications } from './notification-linux'
-import { createNotificationRegistry } from './notification-registry'
-import type { HermesNotification } from './notification-types'
+import { createNotificationRegistry, type NotificationOrigin } from './notification-registry'
+import { DISMISSIBLE_NOTIFICATION_KINDS, type HermesNotification, type NotificationDismissal } from './notification-types'
 
 interface NotificationHost {
   getMainWindow: () => BrowserWindow | null
@@ -192,7 +192,16 @@ export function registerNativeNotifications({
           tag: payload?.tag
         })
       })
-      notifications.retain(notification)
+      // Only a notification that names its stored session can be closed for it later.
+      const origin: NotificationOrigin | undefined = payload?.focusSessionId
+        ? {
+            kind: payload.kind ?? '',
+            rowId: isRowId(payload.rowId) ? payload.rowId : null,
+            storedSessionId: payload.focusSessionId
+          }
+        : undefined
+
+      notifications.retain(notification, origin)
 
       // The toast is transient; flash the taskbar/dock entry until the window is focused.
       requestAttention(targetWindow())
@@ -220,6 +229,11 @@ export function registerNativeNotifications({
   // Read-only, so the renderer can tell ahead of time whether `hermes:notify` could show anything.
   // Linux asks the session bus for a notification service each time it is asked.
   ipcMain.handle('hermes:notify:supported', () => (isLinux ? getLinuxNotifications().then(linux => linux.available()) : supported()))
+  ipcMain.handle('hermes:notify:dismiss', (_event, request: unknown) => {
+    const matches = dismissalMatch(request)
+
+    return matches ? notifications.dismiss(matches) : 0
+  })
 
   return {
     dispose: () => {

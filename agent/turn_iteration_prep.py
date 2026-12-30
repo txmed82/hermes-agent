@@ -157,6 +157,7 @@ def _neutralise_replay_echo_ghosts(seq: list[dict[str, Any]]) -> tuple[list[dict
         _INTERRUPTED_PLACEHOLDER,
         _LEGACY_INTERRUPTED_PLACEHOLDER,
     )
+    from agent.conversation_loop import _INTERRUPT_SCAFFOLD_MARKER
     # Retire only spellings that predate the #132949 wording change: the scaffold
     # (#81841) and the old placeholder, both reproduced verbatim. The current
     # placeholder is the post-fix value — it stays (this is also what
@@ -400,7 +401,9 @@ def begin_iteration(
     """Iteration entry in the original order: apply a pending redirect, reset the checkpoint
     dedup, then the interrupt / review-budget / iteration-budget exits. ``api_call_count`` is
     incremented here (the grace call consumes its flag instead of the budget)."""
-    from agent.conversation_loop import _review_input_budget_exhausted
+    from agent.conversation_loop import (
+        _apply_active_turn_redirect, _review_input_budget_exhausted
+    )
 
     def _verdict(action: str) -> IterationStart:
         return IterationStart(
@@ -409,15 +412,7 @@ def begin_iteration(
             _turn_exit_reason=_turn_exit_reason,
         )
 
-    _bundle = getattr(agent, "_drain_pending_redirect_bundle", None)
-    if callable(_bundle):
-        _redirect_text, _priority_redirect, _redirect_tickets = _bundle()
-    else:
-        _redirect_text = agent._drain_pending_redirect()
-        _priority_redirect = bool(getattr(agent, "_pending_redirect_from_steer", False))
-        if _redirect_text:
-            agent._pending_redirect_from_steer = False
-        _redirect_tickets = []
+    _redirect_text = agent._drain_pending_redirect()
     if _redirect_text:
         # A steer accepted while a tool result is still the tail lands there first; once the
         # correction rows follow, the tail is no longer a tool result and an insert would bury it.
@@ -478,6 +473,19 @@ def begin_iteration(
     return _verdict("fallthrough")
 
 
+def _rebuilt_restart_limit(agent: Any, max_retries: int) -> int:
+    """Back-to-back rebuilt restarts allowed before the turn stops. Each fallback activation is
+    one restart, so the bound must let the walk reach every configured chain entry: a run never
+    ends on a provider error while an entry remains. A cron run's recovery ladder re-walks the
+    chain once per cycle (agent/turn_recovery_autorecover.py), so it gets one walk per cycle.
+    Still finite: the chain and the ladder are both bounded."""
+    chain = len(getattr(agent, "_fallback_chain", None) or ())
+    walks = 1
+    if str(getattr(agent, "platform", "") or "").lower() == "cron":
+        walks += max(int(getattr(agent, "_auto_recovery_cycles", 0) or 0), 0)
+    return max_retries + chain * walks
+
+
 @dataclass
 class RetryRestartVerdict:
     """``action``: ``"fallthrough"`` (a response is ready — process it), ``"continue"``
@@ -493,19 +501,6 @@ class RetryRestartVerdict:
     api_call_count: Any
     _preflight_compression_blocked: Any
     _turn_exit_reason: Any
-
-
-def _rebuilt_restart_limit(agent: Any, max_retries: int) -> int:
-    """Back-to-back rebuilt restarts allowed before the turn stops. Each fallback activation is
-    one restart, so the bound must let the walk reach every configured chain entry: a run never
-    ends on a provider error while an entry remains. A cron run's recovery ladder re-walks the
-    chain once per cycle (agent/turn_recovery_autorecover.py), so it gets one walk per cycle.
-    Still finite: the chain and the ladder are both bounded."""
-    chain = len(getattr(agent, "_fallback_chain", None) or ())
-    walks = 1
-    if str(getattr(agent, "platform", "") or "").lower() == "cron":
-        walks += max(int(getattr(agent, "_auto_recovery_cycles", 0) or 0), 0)
-    return max_retries + chain * walks
 
 
 def apply_retry_restarts(

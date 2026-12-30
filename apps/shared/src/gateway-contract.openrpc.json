@@ -13440,6 +13440,11 @@
             "title": "Queued",
             "type": "boolean"
           },
+          "hold": {
+            "default": false,
+            "title": "Hold",
+            "type": "boolean"
+          },
           "interrupt_admission_id": {
             "anyOf": [
               {
@@ -29319,6 +29324,11 @@
               }
             ],
             "default": null
+          },
+          "restart_pending": {
+            "default": false,
+            "title": "Restart Pending",
+            "type": "boolean"
           }
         },
         "required": [
@@ -46159,6 +46169,40 @@
           "reason"
         ],
         "title": "SessionReclaimedPayload",
+        "type": "object"
+      },
+      "SessionReleaseStopHoldParams": {
+        "additionalProperties": false,
+        "properties": {
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id"
+        ],
+        "title": "SessionReleaseStopHoldParams",
+        "type": "object"
+      },
+      "SessionReleaseStopHoldResult": {
+        "additionalProperties": false,
+        "description": "``gateway/session_stop_hold.py``: whether a Stop was holding this live session's automation.",
+        "properties": {
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          },
+          "released": {
+            "title": "Released",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "session_id",
+          "released"
+        ],
+        "title": "SessionReleaseStopHoldResult",
         "type": "object"
       },
       "SessionReplaySnapshot": {

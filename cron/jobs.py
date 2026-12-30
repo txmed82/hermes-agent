@@ -1811,6 +1811,7 @@ def create_job(
     _paused_draft: Optional[dict[str, str]] = None,
     approve: Optional[Callable[[dict[str, Any]], None]] = None,
     owner_plugin: Optional[str] = None,
+    allow_model_pin: bool = False,
 ) -> dict[str, Any]:
     """Create a new cron job and return the stored record.
 
@@ -1826,7 +1827,11 @@ def create_job(
     (0 = never catch up). jitter_seconds: each cron slot starts a fixed 0..N seconds late
     (None/0 = on time; one-shots and manual runs are exact). wrap_response: None inherits
     cron.wrap_response, a bool overrides it. approve(job): sees the finished, validated record outside
-    the store lock; it may move next_run_at, raising saves nothing."""
+    the store lock; it may move next_run_at, raising saves nothing.
+    model/provider/base_url/pinned: refused unless ``allow_model_pin`` (cron/jobs_model_pin.py):
+    a job follows the main model and its fallback chain."""
+    refuse_model_pin({"model": model, "provider": provider, "base_url": base_url, "pinned": pinned},
+                     allow_model_pin=allow_model_pin)
     validate_pause_options(paused, paused_reason)
     parsed_schedule = parse_schedule(schedule, timezone=jobs_time.normalize_timezone(timezone))
     # 0/negative repeat -> None (forever); string forms coerce via the chokepoint shared with update
@@ -2150,9 +2155,12 @@ def merge_job_update(job: dict[str, Any], updates: dict[str, Any], *,
 
 
 def update_job(job_id: str, updates: dict[str, Any], *,
-               shown_next_run: Optional[str] = None) -> Optional[dict[str, Any]]:
-    """Update a job by ID, refreshing derived schedule fields when needed (``merge_job_update``)."""
+               shown_next_run: Optional[str] = None, allow_model_pin: bool = False) -> Optional[dict[str, Any]]:
+    """Update a job by ID, refreshing derived schedule fields when needed (``merge_job_update``). Setting a
+    new per-job model/provider/base_url or ``pinned=True`` is refused unless ``allow_model_pin``; clearing one
+    (empty value, ``pinned=False``) or re-sending the stored value is always allowed (cron/jobs_model_pin.py)."""
     def apply(jobs, i, job):
+        refuse_model_pin(pin_changes(job, updates or {}), allow_model_pin=allow_model_pin)
         jobs[i] = updated = merge_job_update(job, updates, shown_next_run=shown_next_run)
         save_jobs(jobs)
         return _normalize_job_record(updated)

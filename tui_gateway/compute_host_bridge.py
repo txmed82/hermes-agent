@@ -64,6 +64,8 @@ def _compute_host_turn_frame(
         history = list(session.get("history", []))
         history_version = int(session.get("history_version", 0))
         attached_images = list(image_paths if image_paths is not None else session.get("attached_images", []))
+        pending_model_switch = session.get("pending_model_switch")
+        pending_model_switch = pending_model_switch.copy() if pending_model_switch is not None else None
         # Staged audio/video ride the same frame (a queued prompt's image_paths already carries its clips).
         attached_media = [] if image_paths is not None else list(session.get("attached_media") or [])
     return {

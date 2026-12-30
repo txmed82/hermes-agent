@@ -11,6 +11,7 @@ import contextlib
 from contextvars import ContextVar, copy_context
 from dataclasses import asdict, dataclass, field
 from functools import partial
+import logging
 from itertools import count
 import sqlite3
 import threading
@@ -34,6 +35,7 @@ from gateway.session_persistence import authority_persistence
 from gateway.session_busy_controls import accept_person_input
 from gateway.session_runtime_workers import cancel_turn_warmup, track_mutation, tracked_write
 from gateway.session_producer_lifecycle import drop_producer_turn, mark_producer_admission
+from gateway.session_unattended_unknown import is_unattended
 from gateway.user_device_bridge import note_connection as note_device_connection, release_if_not_local
 from agent.stream_diag import TurnTrace, park_turn_trace
 from hermes_cli.observability.shared_metrics_busy import busy_row_settled
@@ -160,6 +162,13 @@ class LiveSession:
     # Set while a plugin's turn waits for the session's background work (run_plugin_injection
     # ``admission_turn_scope``): a person's input queued behind it sets it and ends that wait.
     background_wait: threading.Event | None = None
+    # A user Stop takes the session back: automation input (a background process or delegation
+    # completion, a heartbeat, a cron relay, a route wake) admitted before the user's next message
+    # is written as a note instead of starting a turn. Cleared when a person's turn is claimed.
+    stop_hold: bool = False
+    # The texts of automation admissions a Stop cancelled while still queued: they start no turn,
+    # and land in the transcript as notes with the user's next turn (``flush_parked_notes``).
+    stop_parked: list = field(default_factory=list)
     # This owner's view of the request ids a person's Stop held (``session_queue_hold``, stored with the
     # admissions): no head among them is claimed until a Resume or new input; ``hold_version`` counts lifts and reads,
     # ``hold_stops`` the Stops (a release begun before one never lifts it), ``hold_successors`` in-flight admissions.
@@ -1067,6 +1076,7 @@ class SessionAuthority:
 
         See ``AdmissionRepository.admit`` for the typed write checks. ``resumes_hold`` marks a person's new input: only
         a fresh commit resumes the queue or interrupts its target. ``stops``: ``hold_stops`` when a caller got it."""
+        received_at = time.monotonic()
         cancel_turn_warmup(self.runner)
         received = TurnTrace(session_id=request.ref.session_id)  # per-turn hop trace (agent.stream_diag)
         self.authorize(actor, request.ref, 'session:submit')
@@ -1081,14 +1091,14 @@ class SessionAuthority:
                 # Deletion can retire this session while the caller waits on its writer.
                 self.authorize(actor, request.ref, 'session:submit')
                 return session_input_cancel.cancelled_input_receipt(self, actor, request) or await self._submit(
-                    actor, request, stops=stops, queue_only=queue_while_restarting is True, _kanban_card=_kanban_card,
+                    actor, request, stops=stops, received_at=received_at, queue_only=queue_while_restarting is True, _kanban_card=_kanban_card,
                     replaces=replaces, supersedes=supersedes, api_target=api_target, hosted=hosted,
                     resumes_hold=resumes_hold, _trace=received)
 
-    async def _submit(self, actor, request, *, stops, queue_only=False, _kanban_card=None, replaces=None, supersedes=None,
-                      api_target=None, hosted=None, resumes_hold=False, _trace=None):
+    async def _submit(self, actor, request, *, stops, received_at, queue_only=False, _kanban_card=None, replaces=None,
+                      supersedes=None, api_target=None, hosted=None, resumes_hold=False, _trace=None):
         self._require_admission_open(queue_only=queue_only)
-        if (request.intent != 'queue' or not {'text'} <= set(request.payload) <= {
+        if (not {'text'} <= set(request.payload) <= {
                 'text', 'attachments', 'finite', 'unattended', 'hermes_launched', 'surface', 'voice_context', 'interrupted',
                 'voice_turn', 'voice_aside', 'hud_origin', 'display_kind', 'title_preview', 'reply_to', 'turn_author', 'api_text', 'goal_resume', 'model_override',
                 'clarify_batch', 'observe_computer', 'client'}
@@ -1123,6 +1133,7 @@ class SessionAuthority:
                 'principal_id': actor.subject}
         lifts = bool(resumes_hold) and live.hold_stops == stops  # a Stop before this enqueue stores its hold first
         session_queue_hold.start_write(live, request.request_id, stops)
+        superseded = {}
 
         def admit():
             decision = AdmissionHold()  # the store's release decision, from this write: a second read could fail
@@ -1130,12 +1141,30 @@ class SessionAuthority:
             with capture_lease():
                 payload.update(admit_attachments(attachments, admitted=replayed))
                 try:
-                    row, created = store.admissions.admit(
-                        epoch=self.epoch, principal_id=actor.subject, session_id=request.ref.session_id,
-                        request_id=request.request_id, payload=payload,
+                    from gateway.session_envelope import _encode_arrival
+                    payload['ingress_arrival_v1'] = _encode_arrival(received_at)
+                    # A back-to-back repeat of the queue tail's text replaces that queued row (_queued_duplicate).
+                    duplicate = (self._queued_duplicate(store, actor, request, payload)
+                                 if replaces is None and supersedes is None and api_target is None and hosted is None
+                                 and not request.interrupt_admission_id else None)
+                    merge_into = duplicate.admission_id if duplicate is not None else None
+                    if merge_into is not None:
+                        superseded['id'] = merge_into
+                    write = partial(
+                        store.admissions.admit, epoch=self.epoch, principal_id=actor.subject,
+                        session_id=request.ref.session_id, request_id=request.request_id, payload=payload,
                         intent='redirect' if request.interrupt_admission_id else request.intent,
-                        gate=self.gate_refusal(queue_only=queue_only), replaces=replaces, supersedes=supersedes,
+                        gate=self.gate_refusal(queue_only=queue_only), replaces=replaces,
                         api_target=api_target, hosted=hosted, resumes_hold=lifts, hold_result=decision)
+                    try:
+                        row, created = write(supersedes=merge_into or supersedes)
+                    except AuthorityRefusal as exc:
+                        if merge_into is None or exc.reason != 'stale_generation':
+                            raise
+                        # The queue tail was claimed or settled since the read: admit this repeat as
+                        # its own queued turn instead.
+                        superseded.pop('id', None)
+                        row, created = write(supersedes=supersedes)
                 except Exception:
                     release_refused_capture(self, request, payload)
                     raise
@@ -1150,6 +1179,8 @@ class SessionAuthority:
                 park_turn_trace(row['admission_id'], _trace.mark('admitted'))
             if created:  # a person's new input lifts a held queue and dismisses a job suggestion
                 await accept_person_input(self, actor, request, row, stops=stops, kept=kept, resumed=bool(resumes_hold))
+            if superseded.get('id'):
+                self.cancel_obligations.add(superseded['id'])
             return self._admitted(request.ref, None, row)
 
         def refused(exc):  # in the write's tracked task, as ``admitted``: a cancelled caller still retires it
@@ -1157,8 +1188,64 @@ class SessionAuthority:
             return self._wake_full_fifo(request.ref, exc)
         # A media capture copies and fsyncs files, a refused one collects them: keep both off the store pool.
         hop = None if attachments is not None else store.aio.call
-        return await tracked_write(self, admit, then=admitted, ordered=True, runner=hop,
-                                   after=partial(self._schedule_admitted, request.ref), refused=refused)
+        # A steer intent is handed to the running claim right after this write; scheduling the
+        # drain first would let it claim the row as a new turn before the transfer runs.
+        receipt = await tracked_write(
+            self, admit, then=admitted, ordered=True, runner=hop, refused=refused,
+            after=None if request.intent == 'steer' else partial(self._schedule_admitted, request.ref))
+        if superseded.get('id'):
+            await self._settle_superseded_duplicate(request.ref, store, superseded['id'])
+        if request.intent == 'steer':
+            from gateway.session_queued_controls import transfer_admitted_steer
+            try:
+                receipt = await transfer_admitted_steer(self, request.ref, receipt.admission_id)
+            finally:
+                # A committed steer row always reaches the FIFO: the transfer may leave it queued
+                # (no agent yet) or raise after the commit, and either needs a drain.
+                self._schedule_admitted(request.ref)
+            row = await asyncio.to_thread(store.admissions.get, admission_id=receipt.admission_id)
+            live = self.sessions.get(request.ref.session_id)
+            if row is not None and row.outcome == STEERING and live is not None:
+                # A person's message reached the running turn: the Stop's hold ends even though no
+                # new turn is claimed here (later automation wakes run as turns again).
+                live.stop_hold = False
+        return receipt
+
+    async def _settle_superseded_duplicate(self, ref, store, admission_id):
+        """A merged repeat cancelled the earlier queued tail in its admit transaction: settle that
+        row's observers and release its media, as prompt.replace_queued does for the row it retires."""
+        try:
+            old = await asyncio.to_thread(store.admissions.get, admission_id=admission_id)
+            if old is not None and (old.status, old.outcome) == ('terminal', 'cancelled'):
+                self._settle_cancelled(ref, admission_id)
+                await asyncio.to_thread(session_ingress_media.release_admission_media, store, admission_id)
+            else:
+                self.cancel_obligations.discard(admission_id)
+        except Exception:
+            logging.getLogger(__name__).exception('Could not settle the merged duplicate admission %s', admission_id)
+
+    def _queued_duplicate(self, store, actor, request, payload):
+        """A back-to-back repeat of the text already at the queue tail from this principal replaces
+        that queued admission (one turn runs, and both request ids stay in the ledger) instead of
+        running as a second turn: the slow-turn resend case. Attachments and finite runs always
+        keep their own admission."""
+        if request.intent != 'queue' or 'attachments_v1' in payload or payload.get('finite'):
+            return None
+        text = payload.get('text')
+        if not isinstance(text, str) or not text.strip():
+            return None
+        rows = store.admissions.list(session_id=request.ref.session_id)
+        tail = rows[-1] if rows else None
+        if (tail is None or tail.status != 'queued' or tail.intent != 'queue'
+                or tail.principal_id != actor.subject
+                or 'attachments_v1' in (tail.payload or {})):
+            return None
+        # Same words AND same presentation/provenance (surface, display, client stamp, ...):
+        # only the arrival timing may differ, or the second submission keeps its own admission.
+        content = {k: v for k, v in payload.items() if k != 'ingress_arrival_v1'}
+        if {k: v for k, v in (tail.payload or {}).items() if k != 'ingress_arrival_v1'} != content:
+            return None
+        return tail
 
     async def receipt(self, actor, ref, admission_id):
         self.authorize(actor, ref, 'session:submit')
@@ -1415,7 +1502,7 @@ class SessionAuthority:
             row = admission_row(await authority_persistence(self).aio.admissions.get(admission_id=requested))
         return self._receipt(row)
 
-    async def interrupt(self, actor, ref, generation, *, on_stopped=None):
+    async def interrupt(self, actor, ref, generation, *, cancel_queued=False, on_stopped=None):
         self.authorize(actor, ref, 'session:control')
         if generation is not None and self.sessions[ref.session_id].returned_generation == generation:
             from gateway.session_claim_return import stop_returned
@@ -1426,6 +1513,11 @@ class SessionAuthority:
         live, agent, parent, stopped = self.sessions[ref.session_id], None, None, False
         if handle.execution_state == 'running' and live.handed_off_generation == generation:
             raise AuthorityRefusal('runtime_draining')
+        if cancel_queued:
+            # A user Stop takes the session back: pending queued admissions from this principal
+            # are cancelled first (while the running turn still holds the claim, so the drain
+            # cannot pick one up in between), leaving the session idle after the turn stops.
+            await self._cancel_queued_for_stop(ref, actor)
         if handle.execution_state == 'running':
             # Latches are written under event_stream.lock BEFORE calling the agent so adoption consumes them.
             with live.event_stream.lock:
@@ -1712,11 +1804,13 @@ class SessionAuthority:
                 # SessionStore would route a stamped row as stale onto a FRESH session. A write: off-loop,
                 # tracked so retirement and the shutdown close gate count it.
                 from gateway.session_local_recovery import reopen_local_session
-                from gateway.session_completion_notes import reopens_at_claim
+                from gateway.session_completion_notes import reopens_at_claim, stop_held
                 from gateway.session_cron import refuses_input
                 # A note leaves a closed row closed; so does input a scheduled job's session is about to
-                # refuse: a finished run would look unfinished, its Inbox item no longer continuable.
-                if not refuses_input(self, ref, prepared) and reopens_at_claim(self, ref, prepared):
+                # refuse: a finished run would look unfinished, its Inbox item no longer continuable. A
+                # row a user Stop holds is written as a note too.
+                if (not refuses_input(self, ref, prepared) and reopens_at_claim(self, ref, prepared)
+                        and not stop_held(self.sessions.get(ref.session_id), prepared)):
                     await tracked_write(self, partial(reopen_local_session, self, ref), runner=store.aio.call)
             if first is not None and 'native_text_v1' in first['payload']:
                 from gateway.session_envelope import check_native_route
@@ -1735,8 +1829,8 @@ class SessionAuthority:
             elif first is not None and live.detached:
                 # The chat's /new ended its row; the app's turn makes it live again, as an API row's
                 # does. A note leaves it closed, as a local one's does (session_completion_notes).
-                from gateway.session_completion_notes import reopen_for_turn, reopens_at_claim
-                if reopens_at_claim(self, ref, first):
+                from gateway.session_completion_notes import reopen_for_turn, reopens_at_claim, stop_held
+                if reopens_at_claim(self, ref, first) and not stop_held(self.sessions.get(ref.session_id), first):
                     await reopen_for_turn(self, ref)
             if first is not None and await self._classic_turn_holds(live.route):
                 # A classic turn (fallback wake, CLI handoff, legacy resume) holds the route's slot:

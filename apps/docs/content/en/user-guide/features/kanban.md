@@ -62,9 +62,33 @@ required contexts, paginates exact-head check runs and legacy statuses, then
 re-reads the PR head/base. Optional failed/skipped telemetry does not veto accepted
 required checks. Missing, pending, failed, cancelled, timed-out, stale, skipped or
 neutral **required** evidence cannot complete the card. Neither can zero-run
-acceptance, unreadable policy or GitHub API failures. A repository without required
-checks needs a local-only contract. `gh` must be authenticated with read access to
-the repository's checks and rules; no remote writes are performed by this gate.
+acceptance, unreadable policy or GitHub API failures. Apart from the policy below,
+a repository without required checks needs a local-only contract.
+
+This fork also pins a policy (`hermes-evidence`) for the repositories of one personal
+owner. It applies when GitHub gives no usable list of required checks: its plan refuses
+branch rules on a private repository, or the branch requires no checks and has no rule that
+demands other evidence, such as a workflow or a code scan. Hermes then judges
+a merged same-repository PR on the evidence itself, using the `gh` login's admin read:
+
+- the pinned Hermes Review app succeeded on the exact head, and its summary on the PR
+  says there are no blocking issues for that head (smaller findings may have been answered
+  and resolved);
+- every check run, commit status and Actions run on that head ended in success, neutral or
+  skipped;
+- every enabled workflow in the head tree that starts on each push to a pull request into
+  that base branch, with those changed paths, started on that head, and at least one of
+  them did real work and succeeded;
+- no review thread is unresolved;
+- the head and base are unchanged when read again at the end.
+
+The receipt names the policy, why it applied, and the evidence: checks, review, CI
+workflows expected, run and disabled, and the resolved thread count. Truncated evidence
+blocks completion. A generic 403 never selects this policy, and a list GitHub does supply
+always decides instead. `hermes_cli/pr_evidence.py` holds this definition of a clean PR so
+a merge gate can use the same one.
+
+`gh` must have read access to the evidence; the gate performs no remote writes.
 Acceptance reads run as the **assignee agent's** `gh` login — its `GH_TOKEN` /
 `GH_CONFIG_DIR` from the agent's own `.env`, never the ambient login of the
 process completing the card. On multi-agent hosts (one GitHub identity per
@@ -634,7 +658,7 @@ does exist, such as source URLs, issue ids, or manual review steps.
 
 Every agent that works kanban tasks automatically gets the worker lifecycle — it's injected into the worker's system prompt at spawn (the `KANBAN_GUIDANCE` block), so there is **nothing to install or configure**. It teaches the worker the full lifecycle in **tool calls**, not CLI commands:
 
-1. On spawn, call `kanban_show()` to read title + body + parent handoffs + prior attempts + full comment thread. The `worker_context` in it is complete up to 100,000 characters; on a larger task each field is shortened and says which `kanban_show` call returns the full text.
+1. On spawn, call `kanban_show()` to read title + body + dependencies + active owner + the newest comment by someone other than the assignee (`latest_non_assignee_comment`; the author is not verified, so it may be an operator or another worker) + the most recent comments, runs and events. History is bounded by default (5 comments, 5 runs, 50 events, compact `worker_context`) so a long-lived card cannot flood the worker; `history.<kind>` reports the real total, `has_more` and a `next_before` cursor, and `comment_before` / `run_before` / `event_before` (with `*_limit` up to 200/100/200) page older rows exactly. Each page also stays under about 256 KB of JSON; a page that would exceed it keeps its newest rows (at least one), reports `trimmed_for_budget`, and moves `next_before` so the remaining rows come back on the next page. `worker_context="full"` returns the spawn-time string. A comment body longer than `comment_body_limit` chars (default 4096) keeps its first that many chars plus a truncation marker, and carries `body_truncated` and `body_chars`.
 2. `cd $HERMES_KANBAN_WORKSPACE` (via the terminal tool) and do the work there.
 3. Call `kanban_heartbeat(note="...")` every few minutes during long operations. **If your work may run longer than 1 hour, call `kanban_heartbeat` at least once an hour** — the dispatcher reclaims tasks that have been running past `kanban.dispatch_stale_timeout_seconds` (default 4 h) with no heartbeat in the last hour, on the assumption the worker crashed without cleanup. A reclaim is benign (the task goes back to `ready` for re-dispatch without a failure-counter tick) but you lose your current run's progress.
 4. Complete with `kanban_complete(summary="...", metadata={...})`, hand a code change off for same-card review with `kanban_request_review(summary="...")`, or `kanban_block(reason="...")` if stuck.

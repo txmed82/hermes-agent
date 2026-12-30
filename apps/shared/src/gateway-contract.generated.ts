@@ -932,6 +932,7 @@ export interface ModelOptionsResult {
   model?: string
   provider?: string
   serving_fallback?: PickerFallbackRoute | null
+  restart_pending?: boolean
 }
 /** One ``hermes_cli/inventory.py::build_models_payload`` provider row (the union of every field the builder sets; ``pricing_pending`` / ``free_tier_pending`` mark the cached-only path, ``usage_pending`` a single login whose usage is still being read in the background). */
 export interface ModelOptionProvider {
@@ -6148,6 +6149,7 @@ export interface CanonicalSubmitParams {
   submission_id?: string | null
   input_id?: string | null
   queued?: boolean
+  hold?: boolean
   interrupt_admission_id?: string | null
   attachments?: CanonicalAttachment[] | null
   finite?: boolean

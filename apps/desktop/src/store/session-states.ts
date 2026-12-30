@@ -1560,6 +1560,15 @@ export function knownOwnerForSession(sessionId: null | string | undefined, rows 
   return getRuntimeSessionOwner(sessionId) ?? durable
 }
 
+/** The backend profile that owns a session, by the same ladder; null when no owner is known. */
+export function ownerProfileForSession(sessionId: null | string | undefined): null | string {
+  const owner = knownOwnerForSession(sessionId)
+
+  return (isSessionOwnerRoute(owner) ? owner.targetProfile || owner.profile : owner) || null
+}
+
+// Session-scoped REST reads (detail / messages / timeline) resolve their
+// connection pin through the SAME owner ladder as RPC dispatch (#125372).
 setSessionOwnerResolver(knownOwnerForSession, (id, profile) => lineageAliases(id, ownerLookupSessionRows().filter(
   row => (!row.connection_id || row.connection_id === 'local') && normalizeProfileKey(row.profile) === profile && sessionMatchesStoredId(row, id)
 )))

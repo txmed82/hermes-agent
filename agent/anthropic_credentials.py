@@ -1047,7 +1047,10 @@ def select_anthropic_fallback(pool_token, claude_token) -> Optional[str]:
     token = _first_env("ANTHROPIC_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN")
     if token:
         return _prefer_refreshable_claude_code_token(token, read_claude_code_credentials(), claude_token) or token
-    return _first_env("ANTHROPIC_API_KEY") or pool_token() or claude_token(read_claude_code_credentials())
+    # OAuth only. Do not read ANTHROPIC_API_KEY: a missing key used to surface as
+    # "set ANTHROPIC_API_KEY" and send the turn down a route this install does not have.
+    # The pool's claude_code row mirrors the same externally owned refresh grant.
+    return pool_token() or claude_token(read_claude_code_credentials())
 
 
 def native_anthropic_fallback_token(base_url: Any, *, model: Optional[str] = None) -> str:

@@ -1130,6 +1130,10 @@ def _commit_compaction(
                 # would build, and count their originals as carried duplicates like compress()'s tail.
                 persisted = rejoin_compressed_head_and_tail(compressed, verbatim_tail)
                 tail_count += len(verbatim_tail)
+            # Normal append already projects tool images to text. Full-generation writes take live
+            # content instead, so enforce the window on the final list (including carried exchanges).
+            from tools.vision_tools_history_budget import stub_aged_history_images
+            stub_aged_history_images(persisted)
             from agent.compaction.conversation_compression_archive import commit_compaction, coverage_for_commit
             covered_ids, unresolved_held = (lease.covered_ids, []) if lease.covered_ids else coverage_for_commit(
                 agent._session_db, agent.session_id, original_messages, verbatim_tail, persistence=store)
@@ -1214,6 +1218,13 @@ def _run_summary_phase(
 
     try:
         lease.start_refresher()
+        # Also bound the tool image payload on compaction paths that bypass turn admission (/compress,
+        # idle/hygiene), or run after a long sequence of tools in the current turn.
+        from tools.vision_tools_history_budget import stub_aged_history_images
+        projected = list(messages)
+        if stub_aged_history_images(projected, copy_rows=True):
+            messages = projected
+            approx_tokens = None  # the estimate belonged to the untrimmed request
         memory_context = _pre_compress_memory_context(agent, messages, checkpoint_required)
         compress_fn, compress_kwargs = _resolve_compress_call(
             agent, approx_tokens=approx_tokens, focus_topic=focus_topic, force=force, memory_context=memory_context,

@@ -215,19 +215,10 @@ def _seed_anthropic_singletons(seed: _Seeder) -> None:
     except ImportError:
         pass
 
-    # API-key vs OAuth is a user-visible choice at `hermes setup`. The API-key
-    # signal is ANTHROPIC_API_KEY set AND no OAuth env vars (the save_* helpers
-    # zero the other side). Then we MUST NOT seed autodiscovered OAuth tokens:
-    # rotation on a 401/429 would silently flip the session onto OAuth, which
-    # forces the Claude Code identity injection, `mcp_` tool-name rewrite and
-    # claude-cli User-Agent the user explicitly opted out of. Prefer
-    # ~/.hermes/.env over os.environ, as `_seed_from_env` does.
-    anthropic_oauth_env = get_env_prefer_dotenv("ANTHROPIC_TOKEN") or get_env_prefer_dotenv("CLAUDE_CODE_OAUTH_TOKEN")
-    if get_env_prefer_dotenv("ANTHROPIC_API_KEY") and not anthropic_oauth_env:
-        # Prune stale autodiscovered OAuth entries from a previous OAuth
-        # session so a transient 401 cannot revive them.
-        seed.changed |= _retain_sources_not_in(seed.entries, {"hermes_pkce", "claude_code"})
-        return
+    # OAuth only on this install. A stray ANTHROPIC_API_KEY must not prune the
+    # Claude login or become the credential we try, and an env:ANTHROPIC_API_KEY
+    # row persisted by an older build is dropped rather than re-hydrated.
+    seed.changed |= _retain_sources_not_in(seed.entries, {"env:ANTHROPIC_API_KEY"})
 
     from agent.anthropic_credentials import (
         claude_owner_fingerprint,
@@ -532,8 +523,11 @@ def _seed_from_env(provider: str, entries: list[PooledCredential]) -> tuple[bool
 
     env_vars = list(pconfig.api_key_env_vars)
     if provider == "anthropic":
-        env_vars = ["ANTHROPIC_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"]
+        env_vars = ["ANTHROPIC_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"]
     env_vars = _env_key_var_candidates(env_vars, entries)
+    if provider == "anthropic":
+        # OAuth only: a persisted env:ANTHROPIC_API_KEY[_N] row must not pull the key back in.
+        env_vars = [v for v in env_vars if v != "ANTHROPIC_API_KEY" and not v.startswith("ANTHROPIC_API_KEY_")]
 
     for env_var in env_vars:
         token = get_env_prefer_dotenv(env_var)

@@ -28,9 +28,6 @@ _DECLINE_CODES = frozenset({NOT_SHOWN_CODE, -32601})
 
 REQUEST_TIMEOUT_S = 120  # main: ``_ask("sudo", ..., timeout=120)``
 _POLL_S = 0.25
-# An every-viewer request whose viewers all declined once the one that could answer detached (the Desktop
-# closed) ends after this long, not at its deadline; a reload that re-attaches within it keeps the card.
-DECLINED_GRACE_S = 5.0
 
 
 class _Pending:

@@ -776,7 +776,6 @@ def _bind_turn_identity(
     )
     agent._relay_pending_turn_id = None
     agent._current_turn_id = turn_id
-    agent._turn_id_bound = True  # from here on this turn's end is announced under that id
     agent._current_api_request_id = ""
     # Tripwire: warn when this turn starts before the previous turn-end persist
     # (concurrent turns interleave transcript writes). Cleared in _persist_session.
@@ -1648,6 +1647,12 @@ def build_turn_context(
 
     # Copy so the caller's list is never mutated.
     messages = list(conversation_history) if conversation_history else []
+    # Earlier tool screenshots outside the replay window become text before preflight estimation
+    # and compaction. Copy only edited rows so a failed turn cannot mutate the caller's history.
+    from tools.vision_tools_history_budget import stub_aged_history_images
+    if stub_aged_history_images(messages, copy_rows=True):
+        # The flush identifies its already-durable history prefix by dict identity.
+        conversation_history = list(messages)
     # Repair merges adjacent user rows by rewriting the survivor's fields in place.
     agent._pre_turn_history = [dict(m) if isinstance(m, dict) and m.get("role") == "user" else m for m in messages]
     user_msg, pending_cli_message = _stage_turn_user_message(

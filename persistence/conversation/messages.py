@@ -1003,6 +1003,7 @@ class TranscriptRead:
     include_lineage: bool = False
     tool_preview_chars: Optional[int] = None
     extra_whole_tool_names: frozenset[str] = frozenset()
+    include_reports: bool = False  # UI only: retain passive notes even without earlier compacted turns
 
     def __post_init__(self) -> None:
         if self.after_id is not None and (self.latest or self.offset):

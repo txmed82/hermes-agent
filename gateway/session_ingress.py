@@ -463,6 +463,7 @@ async def _execute_claimed(authority, ref, row):
             with _adapter_turn(authority.runner._adapter_for_source(event.source), event), \
                     _wait_evidence(authority, ref, row, live.source, event):
                 response = await authority.runner._handle_message(event)
+            from agent.governed_turn import GovernedReply, unexpired_reply
             result = captured.get('terminal_result', captured.get('result'))
             if isinstance(response, GovernedReply):
                 response = unexpired_reply(response)
@@ -688,10 +689,16 @@ async def deliver_response(adapter, event, session_key, response):
     text, ttl = adapter._unwrap_ephemeral(response)
     if not text:
         return True
+    from agent.governed_turn import GovernedReply
+
     # A Grok Voice hand-off the voice model already spoke: its text stays out of the channel unless
     # mirrored, attachments still go (``_process_message_background``'s rule).
     voice_only = event.voice_reply_consumed and not event.voice_text_mirror
     results = []
+    if isinstance(text, GovernedReply):
+        metadata = _mark_notify_metadata(_thread_metadata_for_event(event))
+        await adapter._send_governed_reply(event, text, metadata, results.append)
+        return any(getattr(result, 'success', False) for result in results)
     async with prefetched_delivery_scopes(adapter, event), AsyncExitStack() as cleanup:
         extracted = await adapter._extract_response_content(text, event, session_key, is_ephemeral_response=ttl > 0, cleanup=cleanup)
         metadata = _mark_notify_metadata(_thread_metadata_for_event(event))

@@ -144,6 +144,14 @@ def is_astra_model(model: Optional[str]) -> bool:
     return (model or "").strip().lower().rsplit("/", 1)[-1] in ASTRA_MODEL_IDS
 
 
+def follows_gpt62_contract(model: Optional[str]) -> bool:
+    """GPT-6.2 and every later plain release: ``low..max`` only (``none`` answers 400, live on gpt-6.3-astra
+    2026-12-22) and no sampling knobs. By version, so a new release inherits it."""
+    bare = (model or "").strip().lower().rsplit("/", 1)[-1]
+    match = _GPT_RELEASE_RE.fullmatch(bare)
+    return is_gpt62_model(bare) or bool(match and (int(match[1]), int(match[2] or 0)) >= (6, 3))
+
+
 def is_gpt62_model(model: Optional[str]) -> bool:
     """A GPT-6.2 wire slug or its Hermes-side ``-900k`` picker alias, with or without ``vendor/``.
     Request-contract checks key off this; pricing keys off the wire slugs in ``GPT62_MODEL_IDS``."""
@@ -196,6 +204,7 @@ def codex_supported_efforts(model: Optional[str]) -> tuple[str, ...]:
     bare = (model or "").strip().lower().rsplit("/", 1)[-1]
     if (
         is_astra_model(model)
+        or follows_gpt62_contract(bare)
         or is_gpt62_model(model)
         or is_gpt63_astra_model(model)
         or bare.startswith(NO_DISABLE_TIER_PREFIXES)

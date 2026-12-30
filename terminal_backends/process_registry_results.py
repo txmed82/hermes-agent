@@ -154,6 +154,8 @@ def save_completed_result(session) -> None:
     with session._receipt_lock:
         with session._lock:
             record = {key: getattr(session, key) for key in _RESULT_FIELDS}
+            if getattr(session, "preempted", False) is True:  # a receipt-served completion stays a note
+                record["preempted"] = True
             record["output"] = raw_output_tail(session, MAX_OUTPUT_CHARS, secret_hider(session.command, force=True))
         # Live-output opt-out must not persist raw credentials in durable receipts.
         from agent.redact import redact_sensitive_text, redact_terminal_output  # health: allow PLC0415 -- as on main: not loaded with this module

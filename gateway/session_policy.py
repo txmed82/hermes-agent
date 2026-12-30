@@ -1635,7 +1635,10 @@ def profile_read_scope(policy, authority, *, for_turn=False):
     ``policy_scope`` does, without that scope's workspace and terminal setup (a session control
     reads the route, it runs nothing). *for_turn* reads it as the turn does (a hosted room member
     reads its owning profile only in turn scope)."""
-    token = _TURN_PROFILE.set((policy, policy.read_profile(authority, for_turn=for_turn)))
+    live = policy.read_profile(authority, for_turn=for_turn)
+    token = _TURN_PROFILE.set((policy, live))
+    row_token = _TURN_ROW_PICK.set(
+        (policy, policy._load_row_pick(authority, live)) if policy.follows_profile and live else None)
     try:
         yield
     finally:

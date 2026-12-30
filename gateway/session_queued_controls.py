@@ -406,7 +406,7 @@ async def replace_queued(connection, ref, params):
     # Editing a text-only queued prompt must not sweep in or consume unrelated composer-staged images.
     # Validate the submission (including subscription fencing) before looking up the queued row.
     request_params = {key: value for key, value in params.items() if key != 'admission_id'}
-    request = connection.submission(ref, request_params, use_staged_images=False)
+    request = await connection.submission(ref, request_params, allow_steer=False, use_staged_images=False)
     receipt, row = await _queued(connection, ref, old_id)
     # An edit that says nothing about the quote keeps the one the queued row already carries: the
     # replacement is the same message, and its eventual turn must still persist the reply header.
@@ -416,7 +416,7 @@ async def replace_queued(connection, ref, params):
     if (row['payload'].get('cli_turn_v1') or {}).get('clarify_batch'):
         request_params.setdefault('clarify_batch', True)
     if committed_reply or 'clarify_batch' in request_params:
-        request = connection.submission(ref, request_params, use_staged_images=False)
+        request = await connection.submission(ref, request_params, allow_steer=False, use_staged_images=False)
     store = authority_persistence(authority)
     replacement = await asyncio.to_thread(store.admissions.find, principal_id=actor.subject,
                                           session_id=ref.session_id, request_id=request.request_id)

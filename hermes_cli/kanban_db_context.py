@@ -12,7 +12,6 @@ import json
 import os
 import sqlite3
 import time
-from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Optional
 
 import hermes_cli.kanban_db as _kb
@@ -27,21 +26,6 @@ _CTX_MAX_COMMENTS       = 30      # most recent N comments shown in full
 _CTX_MAX_FIELD_BYTES    = 4 * 1024   # per summary/error/metadata/result
 _CTX_MAX_BODY_BYTES     = 8 * 1024   # per task.body (opening post)
 _CTX_MAX_COMMENT_BYTES  = 2 * 1024   # per comment
-
-
-@dataclass(frozen=True)
-class _CtxCaps:
-    prior_attempts: int = _CTX_MAX_PRIOR_ATTEMPTS
-    comments: int = _CTX_MAX_COMMENTS
-    field_bytes: int = _CTX_MAX_FIELD_BYTES
-    comment_bytes: int = _CTX_MAX_COMMENT_BYTES
-
-
-# Spawn-time prompt (unchanged) vs the ``kanban_show`` orientation default: the body keeps its
-# full cap in both; compact shortens the history tails and the per-field/per-comment caps, and
-# every omission is stated in the text.
-_FULL_CAPS = _CtxCaps()
-_COMPACT_CAPS = _CtxCaps(prior_attempts=3, comments=5, field_bytes=1024, comment_bytes=1024)
 
 
 def _relative_age(ts: Optional[int], now: Optional[int] = None) -> str:
@@ -92,19 +76,15 @@ def _ctx_metadata_line(metadata: Any, task_id: str, capped: bool) -> Optional[st
         return None
 
 
-def _ctx_omitted_note(omitted: int, shown: int, noun: str) -> Optional[str]:
-    if omitted <= 0:
-        return None
-    return (f"_({omitted} earlier {noun}{'s' if omitted != 1 else ''} "
-            f"omitted; showing most recent {shown})_")
-
-
 def _ctx_tail(items: list, cap: int, noun: str) -> tuple[list, Optional[str]]:
     """Keep the newest ``cap`` items; describe the omitted head, if any."""
     omitted = max(0, len(items) - cap)
     if not omitted:
         return items, None
-    return items[-cap:], _ctx_omitted_note(omitted, cap, noun)
+    return items[-cap:], (
+        f"_({omitted} earlier {noun}{'s' if omitted != 1 else ''} "
+        f"omitted; showing most recent {cap})_"
+    )
 
 
 def _ctx_header(lines: list[str], task: Task, capped: bool) -> None:
@@ -152,19 +132,12 @@ def _ctx_attachments(lines: list[str], attachments: list[Attachment]) -> None:
 
 def _ctx_prior_attempts(lines: list[str], conn: sqlite3.Connection, task_id: str, now: int, capped: bool) -> None:
     """Closed runs on this task (the active run is this worker), newest
-    ``caps.prior_attempts`` in full, older ones as a one-line marker. ``compact`` reads
-    only that newest page plus an exact count instead of every run."""
-    if compact:
-        from hermes_cli.kanban_db_pages import closed_runs_tail
-        shown, total = closed_runs_tail(conn, task_id, caps.prior_attempts)
-        omitted_note = _ctx_omitted_note(total - len(shown), len(shown), "attempt")
-    else:
-        all_prior = [r for r in _kb.list_runs(conn, task_id) if r.ended_at is not None]
-        total = len(all_prior)
-        shown, omitted_note = _ctx_tail(all_prior, caps.prior_attempts, "attempt")
+    ``_CTX_MAX_PRIOR_ATTEMPTS`` in full, older ones as a one-line marker."""
+    all_prior = [r for r in _kb.list_runs(conn, task_id) if r.ended_at is not None]
+    shown, omitted_note = _ctx_tail(all_prior, _CTX_MAX_PRIOR_ATTEMPTS, "attempt")
     if not shown:
         return
-    first_shown_idx = total - len(shown) + 1
+    first_shown_idx = len(all_prior) - len(shown) + 1
     lines.append("## Prior attempts on this task")
     if omitted_note:
         lines.append(omitted_note)
@@ -187,8 +160,7 @@ def _ctx_prior_attempts(lines: list[str], conn: sqlite3.Connection, task_id: str
 def _ctx_parent_results(lines: list[str], conn: sqlite3.Connection, task_id: str, now: int, capped: bool) -> None:
     """Done-parent handoffs: newest ``completed`` run's summary+metadata,
     falling back to ``task.result`` for pre-runs-table data. Stamped with a
-    relative age so the worker re-verifies stale upstream results. ``compact`` reads that
-    one run per parent with a LIMIT 1 query (same pick) instead of every parent run."""
+    relative age so the worker re-verifies stale upstream results."""
     parent_rows = conn.execute(
         "SELECT parent_id FROM task_links WHERE child_id = ? ORDER BY parent_id", (task_id,),
     ).fetchall()
@@ -197,13 +169,9 @@ def _ctx_parent_results(lines: list[str], conn: sqlite3.Connection, task_id: str
         pt = _kb.get_task(conn, pid)
         if not pt or pt.status != "done":
             continue
-        if compact:
-            from hermes_cli.kanban_db_pages import newest_completed_run
-            run = newest_completed_run(conn, pid)
-        else:
-            runs = [r for r in _kb.list_runs(conn, pid) if r.outcome == "completed"]
-            runs.sort(key=lambda r: r.started_at, reverse=True)
-            run = runs[0] if runs else None
+        runs = [r for r in _kb.list_runs(conn, pid) if r.outcome == "completed"]
+        runs.sort(key=lambda r: r.started_at, reverse=True)
+        run = runs[0] if runs else None
         if not wrote_header:
             lines.append("## Parent task results")
             lines.append(
@@ -257,11 +225,7 @@ def _ctx_comments(lines: list[str], comments: list[Comment], task_id: str, now: 
     worker" framing stops an operator-controlled HERMES_PROFILE like
     "hermes-system" being read as a system directive above an
     attacker-influenceable body (defense-in-depth)."""
-    if total is None:
-        shown, omitted_note = _ctx_tail(comments, caps.comments, "comment")
-    else:
-        shown = comments
-        omitted_note = _ctx_omitted_note(total - len(shown), len(shown), "comment")
+    shown, omitted_note = _ctx_tail(comments, _CTX_MAX_COMMENTS, "comment")
     if not shown:
         return
     lines.append("## Comment thread")
@@ -287,6 +251,17 @@ def render_worker_context(conn: sqlite3.Connection, task: Task, *, compact: bool
     def render(capped: bool) -> str:
         lines: list[str] = []
         _ctx_header(lines, task, capped)
+        if task.objective_version is not None:
+            from hermes_cli import objectives
+            lines.extend(objectives.notice(conn, task.id))
+        if task.current_run_id is not None:
+            claim = _kb._latest_event(conn, task.id, "claimed", task.current_run_id)
+            from hermes_cli.handoff import verification_notice
+            lines.extend(verification_notice(conn, task))
+            resume = _kb._json_dict(_kb._row_get(claim, "payload")).get("pr_continuation")
+            if isinstance(resume, dict) and resume.get("url"):
+                lines.extend([f"Continue the existing PR {resume['url']}. Verify its head before editing; "
+                              f"do not open a duplicate. Reason: {resume.get('reason', '')}", ""])
         _ctx_attachments(lines, _kb.list_attachments(conn, task.id))
         _ctx_prior_attempts(lines, conn, task.id, now, capped)
         _ctx_parent_results(lines, conn, task.id, now, capped)

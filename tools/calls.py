@@ -28,6 +28,7 @@ from tools.connectors.effects import ApprovalSnapshot, approvals_checked, enforc
 from tools.context import CallIds
 from tools.registry import registry, tool_error
 from tools.results import DEFAULT_RESULT_SIZE_CHARS, _sanitize_tool_error
+from tools.tool_search_catalog import BRIDGE_TOOL_NAMES
 from tools.toolsets import _select_tool_names
 from tools.user_device.dispatch import device_dispatch
 
@@ -558,7 +559,15 @@ def handle_function_call(
     if function_name in {"tool_search", "tool_describe"}:
         _emit_on_tool_start_hook(function_name=function_name, function_args=function_args, ids=ids,
                                  middleware_trace=trace)
-    bridged = _dispatch_bridge_tool(function_name, function_args, enabled_toolsets, disabled_toolsets, ids)
+    if function_name in BRIDGE_TOOL_NAMES:
+        bridged = run_governed_tool(function_name, lambda: _dispatch_bridge_tool(
+            function_name, function_args, enabled_toolsets, disabled_toolsets, ids))
+        if isinstance(bridged, str):
+            duration_ms = _elapsed_ms(start)
+            _emit(bridged, duration_ms=duration_ms)
+            return _apply_transform_tool_result_hook(function_name, function_args, bridged, duration_ms, ids)
+    else:
+        bridged = _dispatch_bridge_tool(function_name, function_args, enabled_toolsets, disabled_toolsets, ids)
     if bridged is not None:
         result, underlying = bridged
         if underlying is None:
@@ -566,7 +575,7 @@ def handle_function_call(
         from tools.connectors import CONNECTOR_BATCH_SENTINEL  # health: allow PLC0415 -- lazy surface; does not load dispatch
         if underlying[0] == CONNECTOR_BATCH_SENTINEL:
             from tools.connectors import dispatch_connector_batch  # health: allow PLC0415 -- connector batches only
-            return _emit(dispatch_connector_batch(
+            return _emit(run_governed_tool(function_name, lambda: dispatch_connector_batch(
                 underlying[1]["calls"], ids, user_task=user_task,
                 enabled_tools=enabled_tools, middleware_trace=trace,
                 enabled_toolsets=enabled_toolsets, disabled_toolsets=disabled_toolsets,
@@ -636,12 +645,13 @@ def handle_function_call(
         if function_name == "execute_code" and enabled_tools is not None:
             enabled_tools = _execute_code_tool_names(enabled_tools, enabled_toolsets, disabled_toolsets)
         policy_blocks: list[str] = []
-        result = _execute_tool(function_name, function_args, original_args, ids, user_task=user_task,
-                               enabled_tools=enabled_tools, skip_tool_execution_middleware=skip_tool_execution_middleware,
-                               enabled_toolsets=enabled_toolsets, disabled_toolsets=disabled_toolsets,
-                               validate_deferred_after_revival=_validate_deferred_after_revival.get(),
-                               tool_policy_checked=tool_policy_checked, policy_blocks=policy_blocks,
-                               approved=approved)
+        result = run_governed_tool(function_name, lambda: _execute_tool(
+            function_name, function_args, original_args, ids, user_task=user_task,
+            enabled_tools=enabled_tools, skip_tool_execution_middleware=skip_tool_execution_middleware,
+            enabled_toolsets=enabled_toolsets, disabled_toolsets=disabled_toolsets,
+            validate_deferred_after_revival=_validate_deferred_after_revival.get(),
+            tool_policy_checked=tool_policy_checked, policy_blocks=policy_blocks,
+            approved=approved))
         duration_ms = _elapsed_ms(start)
         if policy_blocks:
             return _emit(result, duration_ms=duration_ms, status="blocked", error_type="tool_policy_block",

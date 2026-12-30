@@ -1171,6 +1171,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
             **producer_fields(session.sandbox_key),
             "command": session.command,
             **({"handoff_note": session.handoff_note} if session.handoff_note else {}),
+            **({"preempted": True} if session.preempted else {}),
             **self._exit_fields(session),
             # A consumer that relays the output (a bot DM's reply) must know it is not whole.
             **_completion_output(session),

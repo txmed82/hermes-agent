@@ -1365,7 +1365,7 @@ From the CLI: `hermes cron create "every 6h" "Scan for news" --continuity`, and 
 If the primary API key is rate-limited or the provider returns an error, the cron agent can:
 
 - **Rotate to the next credential** in your [credential pool](../configuration.mdx#credential-pool-strategies) for the same provider. This applies to every job, pinned or not.
-- **Fall back to an alternate provider** from `fallback_providers` (or the legacy `fallback_model`) in `config.yaml` — **unpinned jobs only**. That covers a failure while resolving credentials before the run starts and a provider error mid-run.
+- **Try another provider or model** if credentials fail to resolve before the run or a provider fails mid-run. The backup routes depend on `cron.fallback_providers`:
 
 | `cron.fallback_providers` | Unpinned job | Job pinned by `provider`, `model` or `base_url` |
 | --- | --- | --- |

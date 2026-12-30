@@ -479,6 +479,13 @@ def managed_interrupt_worker(authority, actor, ref, generation):
         return None
     authority.authorize(actor, ref, 'session:control')
     authority.check_approval_generation(ref.session_id, generation)
+    return worker
+
+
+def interrupt_managed(authority, actor, ref, generation):
+    worker = managed_interrupt_worker(authority, actor, ref, generation)
+    if worker is None:
+        return False
     if worker.handed_off:
         raise AuthorityRefusal('runtime_draining')
     worker.control({'type': 'stop'})

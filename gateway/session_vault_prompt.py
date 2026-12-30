@@ -55,7 +55,8 @@ def vault_prompt_scope(turn, agent):
 
     def reach():
         # A one-shot submitter (chat -q) is attached too and declines (an error response), which
-        # counts only as its own decline: another viewer of the chat (the Desktop) still gets the card.
+        # counts only as its own decline (session_server_requests.resolve): another viewer of the chat
+        # (the Desktop) still gets the card.
         live = authority.sessions.get(session_id)
         return live is not None and bool(live.event_stream.fanout.transports())
 
@@ -66,7 +67,7 @@ def vault_prompt_scope(turn, agent):
         live = authority.sessions.get(session_id)
         result = None if live is None else ask_viewer_result(
             live.event_stream, session_id, method, params, timeout=timeout,
-            cancelled=lambda: bool(getattr(agent, "_interrupt_requested", False)), every_viewer=True)
+            cancelled=lambda: bool(getattr(agent, "_interrupt_requested", False)))
         if result is None:
             raise unlock.VaultPromptUnavailable
         return result.get("value") if isinstance(result.get("value"), str) else ""

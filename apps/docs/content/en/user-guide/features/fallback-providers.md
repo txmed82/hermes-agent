@@ -440,7 +440,7 @@ See [Subagent Delegation](./delegation.md) for full configuration details.
 
 ## Cron Job Providers
 
-Unpinned cron jobs inherit your configured `fallback_providers` chain (or legacy `fallback_model`), both when the primary's credentials fail to resolve before the run and when the provider errors mid-run. A job pinned to its own provider, model or endpoint does **not**: if that route fails, the run fails (same-provider [credential pool](../configuration.mdx#credential-pool-strategies) rotation still applies). This matches how a pinned [delegation](./delegation.md) child behaves. Pin a cron job with `provider` and `model` overrides on the job itself:
+Set `cron.fallback_providers` to give all scheduled jobs their own ordered list of backup routes, including jobs pinned to a provider, model or endpoint. Use `[]` to disable fallback for scheduled jobs. Neither setting changes same-provider [credential rotation](../configuration.mdx#credential-pool-strategies).
 
 If you omit the setting, only unpinned jobs inherit the global chain: `fallback_providers` followed by any distinct legacy `fallback_model` routes. See [Provider recovery](./cron.md#provider-recovery) for the CLI commands.
 

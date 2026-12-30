@@ -748,6 +748,7 @@ class ModelOptionsResult(Result):
     model: str = ""
     provider: str = ""
     serving_fallback: PickerFallbackRoute | None = None
+    restart_pending: bool = False
 
 
 method("model.options", params=ModelOptionsParams, result=ModelOptionsResult,

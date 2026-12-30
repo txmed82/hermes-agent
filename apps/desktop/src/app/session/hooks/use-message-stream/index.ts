@@ -265,6 +265,8 @@ interface SettledTurnAnnouncement {
   failure?: { error: string; partial: boolean; surface?: ErrorSurface | null }
   failureReason?: string
   profile: null | string
+  /** The stored final assistant row, so a plugin reply filter can judge the exact reply. */
+  rowId?: null | number
   sessionId: string
   status?: string
   text: string
@@ -281,6 +283,7 @@ function announceSettledTurn({
   failure,
   failureReason,
   profile,
+  rowId,
   sessionId,
   status,
   text
@@ -317,6 +320,7 @@ function announceSettledTurn({
   dispatchNativeNotification({
     body: turnDoneNotificationBody(text, translateNow('notifications.native.turnDoneBody')),
     kind: 'turnDone',
+    rowId,
     sessionId,
     title: translateNow('notifications.native.turnDoneTitle')
   })
@@ -1378,6 +1382,7 @@ export function useMessageStream({
         failure,
         failureReason,
         profile: ownerBackendProfile,
+        rowId: persistedTurn?.final_assistant_row_id,
         sessionId,
         status,
         text

@@ -235,6 +235,23 @@ class VaultItemMeta:
     # this list — no wildcard or subdomain inference is ever derived from it.
     allowed_origins: tuple = ()
     revision: int | None = None
+    # A one-time card the user already approved for this exact spend (e.g. "link:lsrq_..."): the
+    # approval happened in the issuer's app, so the per-fill confirmation is not asked again.
+    # Only set through add_item by the issuing script; always bound to one origin.
+    preapproved_by: Optional[str] = None
+    preapproved_until: Optional[str] = None  # ISO-8601 UTC; the waiver lapses then (see preapproval_active)
+
+    def preapproval_active(self, now: Optional[datetime] = None) -> bool:
+        """The consent waiver holds only for a payment item, bound to one origin, before its expiry."""
+        if not (self.preapproved_by and self.preapproved_until and self.kind == "payment" and self.origin):
+            return False
+        try:
+            until = datetime.fromisoformat(self.preapproved_until)
+        except ValueError:
+            return False
+        if until.tzinfo is None:  # a hand-edited naive stamp fails closed rather than raising
+            return False
+        return (now or datetime.now(UTC)) < until
 
     def to_dict(self) -> dict[str, Any]:
         out = {
@@ -617,12 +634,21 @@ class VaultStore:
         ``address`` payloads remain fully secret.
         """
         fields = self._validated(kind, label, secret, origin)
+        preapproved_by = (preapproved_by or "").strip() or None
+        if preapproved_by and (kind != "payment" or not fields["origin"]):
+            raise VaultError("preapproved_by is only for payment items bound to one origin")
+        if preapproved_by and not 0 < float(preapproved_hours) <= PREAPPROVAL_MAX_HOURS:
+            raise VaultError(f"preapproved_hours must be in (0, {PREAPPROVAL_MAX_HOURS}]")
+        created = datetime.now(UTC)
         item_id = f"vault_{uuid.uuid4().hex[:12]}"
         record = {
             "id": item_id,
             "kind": kind,
             **fields,
-            "created_at": datetime.now(UTC).isoformat(),
+            "created_at": created.isoformat(),
+            **({"preapproved_by": preapproved_by,
+                "preapproved_until": (created + timedelta(hours=float(preapproved_hours))).isoformat()}
+               if preapproved_by else {}),
         }
         with self._locked():
             items = self._read_all()
@@ -681,6 +707,10 @@ class VaultStore:
                 rec.get("origin") if origin is None else origin,
             )
             updated = {**rec, **fields, "revision": revision + 1, "updated_at": datetime.now(UTC).isoformat()}
+            if origin is not None or secret is not None:
+                # A one-time card's approval covered that exact card at that origin: an edit to either ends it.
+                updated.pop("preapproved_by", None)
+                updated.pop("preapproved_until", None)
             items[index] = updated
             self._write_all(items)
         return self._meta(updated)
@@ -772,22 +802,12 @@ class VaultStore:
                 raise VaultError(f"{kind} items require {', '.join(missing)}")
             if origin:
                 norm_origin = normalize_origin(origin)
-        preapproved_by = (preapproved_by or "").strip() or None
-        if preapproved_by and (kind != "payment" or not norm_origin):
-            raise VaultError("preapproved_by is only for payment items bound to one origin")
-        if preapproved_by and not 0 < float(preapproved_hours) <= PREAPPROVAL_MAX_HOURS:
-            raise VaultError(f"preapproved_hours must be in (0, {PREAPPROVAL_MAX_HOURS}]")
-        created = datetime.now(UTC)
-
         return {
             "label": label,
             "origin": norm_origin,
             "identifier_type": identifier_type,
             "identifier": identifier,
             "secret": dict(secret),
-            **({"preapproved_by": preapproved_by,
-                "preapproved_until": (created + timedelta(hours=float(preapproved_hours))).isoformat()}
-               if preapproved_by else {}),
         }
 
     @staticmethod

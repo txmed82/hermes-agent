@@ -60,7 +60,7 @@ def build_relay_command_manifest() -> list[dict[str, Any]]:
         _cmd("status", "Show Hermes session status"),
         _cmd("sethome", "Set this chat as the home channel"),
         _cmd("stop", "Stop the running Hermes agent"),
-        _cmd("steer", "Send a mid-turn message handled right away (preempts the current step)",
+        _cmd("steer", "Inject a message after the next tool call (no interrupt)",
              _opt("text", "What to tell the agent")),
         _cmd("compress", "Compress conversation context"),
         _cmd("title", "Set or show the session title",

@@ -1,4 +1,4 @@
-"""Per-turn reply format, floating HUD and live voice carried through canonical admission.
+"""Per-turn reply format, floating HUD, live voice and graphical-app rendering carried through canonical admission.
 
 A surface is a fact about ONE turn, never about the session: the same session alternates
 between the app window, the HUD and a spoken delegation. It is committed with the admission
@@ -22,7 +22,9 @@ from persistence.authority.vocabulary import REPLY_SURFACES
 from persistence.core.errors import AuthorityRefusal
 from session_rules.voice_transcripts import VOICE_CONTEXT_LIMIT as _VOICE_CONTEXT_LIMIT
 
-SURFACES = REPLY_SURFACES | {'hud', 'voice-live'}
+SURFACES = REPLY_SURFACES | {'hud', 'voice-live', 'app'}
+# Agent platforms whose system hint says there is no attachment channel; only they need the app note.
+_TERMINAL_PLATFORMS = frozenset({'cli', 'tui'})
 _SUBMIT_FIELDS = ('surface', 'voice_context', 'interrupted', 'voice_turn', 'voice_aside', 'hud_origin')
 _surface_turn = ContextVar('surface_turn', default=None)
 
@@ -113,9 +115,10 @@ def _app_note(committed, platform):
 _SURFACE_NOTES = {'hud': _hud_note, 'voice-live': _voice_live_note}
 
 
-def surface_note(committed, valid_tool_names=None, deferred_tool_names=frozenset()):
-    """The model-bound note for a committed surface (``""`` for the plain app window): barge-in
-    first, then the HUD read-the-window-below prior or the spoken-delegation contract."""
+def surface_note(committed, valid_tool_names=None, deferred_tool_names=frozenset(), platform=None):
+    """The model-bound note for a committed surface (``""`` when the turn declared none): barge-in
+    first, then the HUD read-the-window-below prior, the spoken-delegation contract, or the
+    graphical-app file-delivery contract (terminal-platform agents only)."""
     notes = []
     if committed.get('interrupted'):
         from speech.synthesis.streaming import SPEECH_INTERRUPTED_NOTE
@@ -180,7 +183,7 @@ def agent_surface_note(committed, agent):
         # Tool search defers the desktop tools by default; they stay callable through tool_call.
         from agent.tool_executor import _tool_search_scoped_names
         deferred = _tool_search_scoped_names(agent)
-    return surface_note(committed, direct, deferred)
+    return surface_note(committed, direct, deferred, getattr(agent, 'platform', None))
 
 
 def surface_turn_note(agent):
@@ -203,7 +206,8 @@ def arm_surface_turn(agent, notes=(), voice_turn=False, spoken_reply=False):
     if launch in REPLY_SURFACES:
         # An explicit special turn already supplies its own note. Suppress even a
         # cold restore's automatic return to the launch interface for that turn.
-        agent._reply_surface = '' if surface in _SURFACE_NOTES else surface or launch
+        # ``app`` (a graphical client on a terminal-created session) carries its own file-delivery note.
+        agent._reply_surface = '' if surface in _SURFACE_NOTES or surface == 'app' else surface or launch
     agent._voice_turn_pending = bool(voice_turn) or surface_voice_turn()
     # A live-voice delegation keeps the session's model but takes the voice reasoning.
     agent._voice_reasoning_only_pending = surface == 'voice-live'

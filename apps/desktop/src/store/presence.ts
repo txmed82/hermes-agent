@@ -194,6 +194,8 @@ export interface PresenceReporter {
   flush: (options?: { touchInput?: boolean }) => void
   evidence: () => PresenceEvidence
   inputAge: () => PresenceInputAge
+  /** The computer is locked or suspended. */
+  away: () => boolean
   /** A connection reopened: whatever it was told is gone, so the next claim goes out at once.
    *  When `channel` is supplied, only that channel's state is cleared. */
   reconnected: (channel?: PresenceChannel) => void
@@ -570,7 +572,9 @@ export function createPresenceReporter(deps: PresenceReporterDeps): PresenceRepo
     }
   }
 
-  const evaluate = (force = false, at?: number) => {
+  const away = () => snapshot.locked || snapshot.suspended
+
+  const report = (force = false, at?: number) => {
     const current = evidence(at)
     const wasActive = active
     const view = deps.view()
@@ -606,8 +610,8 @@ export function createPresenceReporter(deps: PresenceReporterDeps): PresenceRepo
     }
   }
 
-  const evaluate = () => {
-    report()
+  const evaluate = (force = false, at?: number) => {
+    report(force, at)
     deps.evaluated?.()
   }
 
@@ -739,6 +743,7 @@ export function createPresenceReporter(deps: PresenceReporterDeps): PresenceRepo
     flush,
     evidence,
     inputAge,
+    away,
     reconnected,
     stop: () => {
       stopped = true
@@ -770,8 +775,17 @@ export const replyOnScreen = () => documentVisible() && documentFocused() && mai
 
 /** The user sees the reply on screen, or this client would hand its own notification to a host that
  *  can show it. */
-export const windowCanAlert = (sessionId: null | string) =>
-  replyOnScreen() || (sessionId !== null && turnDoneNotificationWouldFire(sessionId))
+// While this window is visible and focused, the user is actively in Hermes Desktop (every
+// visible chat session and the connection-level record can alert; covered sessions are only
+// reported on session-only backends or while unfocused). When unfocused/backgrounded, `can_alert`
+// matches whether Desktop's own turn-done OS notification would fire / host can alert.
+export const windowCanAlert = (sessionId: null | string, options?: PresenceCanAlertOptions) => {
+  if (sessionId !== null) {
+    return (!options?.covered && windowFocused()) || turnDoneNotificationWouldFire(sessionId)
+  }
+
+  return windowFocused() || turnDoneHostCanAlert()
+}
 
 let windowReporter: PresenceReporter | null = null
 const evaluatedListeners = new Set<() => void>()
@@ -909,17 +923,8 @@ function createChannelWatcher(
 /** Start this window's reporter; called once by the hook that owns the gateway connection. */
 export function startPresenceReporter(): () => void {
   const reporter = createPresenceReporter({
-    // While this window is visible and focused, the user is actively in Hermes Desktop (every
-    // visible chat session and the connection-level record can alert; covered sessions are only
-    // reported on session-only backends or while unfocused). When unfocused/backgrounded, `can_alert`
-    // matches whether Desktop's own turn-done OS notification would fire / host can alert.
-    canAlert: (sessionId, options) => {
-      if (sessionId !== null) {
-        return (!options?.covered && windowFocused()) || turnDoneNotificationWouldFire(sessionId)
-      }
-
-      return windowFocused() || turnDoneHostCanAlert()
-    },
+    canAlert: windowCanAlert,
+    evaluated: announceEvaluated,
     focused: documentFocused,
     inputTarget: document,
     primaryChannel: primaryPresenceChannel,

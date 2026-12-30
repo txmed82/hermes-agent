@@ -330,7 +330,10 @@ def _same_delivery(row, payload, event):
         payload['native_text_v1'].pop('webhook_route')
         if 'provenance' not in retained:
             payload['native_text_v1'].pop('provenance', None)
-    return row['payload'] in _received_forms(payload)
+    # Compared as exact-retry identities: the host's arrival stamp and client stamp are metadata.
+    from persistence.authority.vocabulary import retry_input
+    committed = retry_input(row['payload'])
+    return any(committed == retry_input(received) for received in _received_forms(payload))
 
 
 def _duplicate(authority, event, row):

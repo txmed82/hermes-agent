@@ -84,6 +84,7 @@ def resolve_model_pick(**kwargs):
 async def prepare_model(authority, live, payload, prepared):
     from gateway.session_policy import restore_policy, bind_launch_key, bound_route_holds, route_launch_key
     from gateway.session_policy_credentials import recover_config_secrets
+    from hermes_cli.model_skew import RestartPending, resolve_pick
     from hermes_cli.model_switch import apply_model_selection
     from hermes_cli.config import get_compatible_custom_providers
     old = restore_policy(prepared['snapshot']['receipt']['policy'])
@@ -100,7 +101,10 @@ async def prepare_model(authority, live, payload, prepared):
         _provider_resolution_config, authority, config, old.ignore_user_config)
 
     def switch(**kwargs):
-        result = resolve_model_pick(**kwargs)
+        try:
+            result = resolve_pick(partial(resolve_model_pick, **kwargs), kwargs['raw_input'])
+        except RestartPending as pending:
+            raise AuthorityRefusal('model_resolution_failed', detail=str(pending)) from pending
         return result, _alias_credential(authority, result)
     result, alias_credential = await asyncio.to_thread(switch, raw_input=payload['model'],
         current_provider=current.provider, current_model=current.model, current_base_url=current.base_url,

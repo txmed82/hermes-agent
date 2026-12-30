@@ -21,7 +21,7 @@ it. New commands land often; `/help` in-session is always authoritative.
 /bg <prompt>              Run a prompt in a separate background session
 /btw <question>           Ask a side question about the current conversation without interrupting it
 /queue (/q) <prompt>     Queue prompt for next turn
-/steer <prompt>          Send a mid-turn message handled right away
+/steer <prompt>          Inject a message after the next tool call
 /agents (/tasks)         Show active agents and running tasks
 /goal [text|sub]         Standing goal across turns (status|pause|resume|clear)
 /goal add|remove|subgoals Add/manage extra criteria on the active goal

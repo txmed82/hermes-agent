@@ -12,7 +12,7 @@ from session_rules.turns import (
     _DB_PERSISTED_MARKER as _DB_PERSISTED_MARKER_KEY, MODEL_ONLY_DISPLAY_METADATA_KEY, split_user_originated_turn,
     sanitize_context, MESSAGE_UID, TOOL_CALL_UIDS, index_tool_call_uids, message_uid_or_none, resolve_tool_call_uid,
     COMPRESSED_SUMMARY_METADATA_KEY, INFLIGHT_TASK_RESTATEMENT, _INFLIGHT_TASK_REPLAY_HEADER,
-    restates_inflight_request, sidecar_steer_text, stamp_message_uid, STEER_DISPLAY_KIND,
+    restates_inflight_request, sidecar_steer_text, tool_image_parts, stamp_message_uid, STEER_DISPLAY_KIND,
 )
 from persistence.sqlite._state.common import _ended_by_compression, _json_or
 from persistence.sqlite._state.packed_rows import fetch_rows
@@ -1353,7 +1353,8 @@ def get_messages(holder: StoreHolder, session_id: str, include_inactive: bool = 
                  limit: Optional[int] = None, offset: int = 0, latest: bool = False,
                  after_id: Optional[int] = None, include_ancestors: bool = False,
                  tool_preview_chars: Optional[int] = None,
-                 extra_whole_tool_names: frozenset[str] = frozenset()) -> list[dict[str, Any]]:
+                 extra_whole_tool_names: frozenset[str] = frozenset(),
+                 include_reports: bool = False) -> list[dict[str, Any]]:
     """Load messages in insertion order (id, never timestamp: clocks regress). ``include_inactive``:
     rewind rows too; ``include_compacted``: compaction-archived display history (not rewind rows).
     ``latest`` pages back from the newest but returns chronological order; ``after_id``: keyset paging.
@@ -1366,7 +1367,7 @@ def get_messages(holder: StoreHolder, session_id: str, include_inactive: bool = 
         holder, session_id, include_inactive=include_inactive, include_compacted=include_compacted,
         limit=limit, offset=offset, latest=latest, after_id=after_id,
         include_ancestors=include_ancestors, tool_preview_chars=tool_preview_chars,
-        extra_whole_tool_names=extra_whole_tool_names, with_pagination=False,
+        extra_whole_tool_names=extra_whole_tool_names, with_pagination=False, include_reports=include_reports,
     )
     return rows
 
@@ -1618,7 +1619,9 @@ def _rows_to_conversation(holder: StoreHolder, rows, *, session_id: str, include
         # Underscore-prefixed like ``_row_id``: transports strip it before the wire; compression's
         # assembly copies strip it so rotated child handoffs still flush (_fresh_compaction_message_copy).
         msg = {"role": role, "content": content, _DB_PERSISTED_MARKER_KEY: True}
-        if stamp_snapshot:
+        # Older compactions persisted raw tool image parts. A model replay may project those
+        # to text while keeping the row address; CAS must still compare the stored bytes.
+        if stamp_snapshot or (role == "tool" and tool_image_parts(content) is not None):
             msg[DB_ROW_SNAPSHOT] = transcript_row_snapshot(row)
         # Born durable (#92231): this dict is materialized FROM a durable row, so stamp the persistence
         # marker at the source instead of relying on every restore caller to thread the loaded list back

@@ -1108,10 +1108,6 @@ async def get_session_messages(
     view = TranscriptView.DISPLAY if include_compacted else TranscriptView.ACTIVE
     parsed_cursor = _parse_before_cursor(before_cursor, order=order, offset=offset, view=view)
 
-    # Explicit pagination anchors at the start; the default view is the latest page.
-    default_page = limit is None
-    latest_page = order == "latest" or (order is None and default_page)
-
     def _read(store):
         sid = _resolve_session_id(store, session_id)
         if not sid:
@@ -1134,7 +1130,7 @@ async def get_session_messages(
         page = store.messages.read_transcript_page(read_sid, TranscriptRead(
             view=view, limit=_limit, offset=offset, latest=latest_page,
             before_cursor=parsed_cursor, include_lineage=True,
-            tool_preview_chars=tool_preview_chars))
+            tool_preview_chars=tool_preview_chars, include_reports=True))
         rows = [row.as_wire_row() for row in page.rows]
         return sid, _limit, latest_page, rows, page.has_more, page.next_cursor, heal and (store.scope.profile_dir, heal)
 
@@ -1150,6 +1146,14 @@ async def get_session_messages(
     projected_messages = await _on_transcript_pool(
         _project_for_display, messages, home=_history_profile_home(profile),
         inline_images=inline_images)
+    # Lightweight chat clients discard system rows. Give a passive scheduled report
+    # a visible bubble only on their text-only tail pages. Never change storage,
+    # model history, or the archive used to count branchable conversation turns.
+    if latest_page and not inline_images and not include_compacted:
+        for message in projected_messages:
+            if (message.get("role") == "system" and message.get("display_kind") == "cron_report"
+                    and message.get("compacted") and not message.get("active")):
+                message.update(stored_role="system", role="assistant")
     pagination = {
         "limit": _limit,
         "offset": offset,

@@ -21,6 +21,7 @@ import hashlib
 import json
 import logging
 import math
+import os
 import re
 import sqlite3
 import time
@@ -28,6 +29,8 @@ from dataclasses import dataclass
 from typing import Any
 from typing import Iterator
 from typing import Optional
+
+from hermes_cli.kanban_pr_acceptance import _PR
 
 logger = logging.getLogger(__name__)
 
@@ -101,6 +104,152 @@ _RESPAWN_GUARD_PR_URL_RE = re.compile(
     r"https?://github\.com/[^/\s]+/[^/\s]+/pull/\d+",
     re.IGNORECASE,
 )
+
+
+def _last_implementation(conn: sqlite3.Connection, task_id: str) -> Optional[sqlite3.Row]:
+    """Only a claimed implementation counts, never a synthetic handoff or reviewer run."""
+    for row in conn.execute(
+        "SELECT r.id, r.profile, r.started_at, r.ended_at, r.worker_pid, r.worker_started_at, "
+        "r.outcome, e.payload FROM task_events e "
+        "LEFT JOIN task_runs r ON r.task_id = e.task_id AND r.id = e.run_id "
+        "WHERE e.task_id = ? AND e.kind = 'claimed' ORDER BY e.id DESC LIMIT 20", (task_id,),
+    ):
+        claim = _kb._json_dict(row["payload"])
+        if not row["id"] or claim.get("run_id") != row["id"] or row["ended_at"] is None:
+            return None
+        if claim.get("source_status", "ready") == "ready":
+            return row
+        if claim.get("source_status") != "review":
+            return None
+    return None
+
+
+def review_implementer(conn, task_id, task, reviewer):
+    """A release clears current_run_id, not authorship. Never infer self-review from assignment."""
+    if task["current_run_id"] is not None:
+        row = conn.execute(
+            "SELECT profile FROM task_runs WHERE task_id = ? AND id = ?",
+            (task_id, task["current_run_id"]),
+        ).fetchone()
+    else:
+        row = _last_implementation(conn, task_id)
+    if row and row["profile"]:
+        return row["profile"]
+    return task["assignee"] if task["assignee"] != reviewer else None
+
+
+@dataclass(frozen=True)
+class _PRComment:
+    id: int
+    body: str
+    author: str
+    stamp: int | None
+    guard_time: int
+
+
+def _recent_pr(conn, task_id, now) -> _PRComment | None:
+    # Bind consent to insertion order even on a clock rollback. Preserve the
+    # maximum timestamp for traditional handoffs and fail closed on bad dates.
+    latest = None
+    guard_time = 0
+    for stamp, row in _rows_since(conn, "task_comments", task_id, now - _RESPAWN_GUARD_PR_WINDOW,
+                                  cols=", id, body, author", unreadable=now):
+        if _RESPAWN_GUARD_PR_URL_RE.search(_kb._lossy_text(row["body"]) or ""):
+            guard_time = max(guard_time, stamp)
+            if latest is None or row["id"] > latest["id"]:
+                latest = row
+    if latest is None:
+        return None
+    return _PRComment(latest["id"], _kb._lossy_text(latest["body"]), latest["author"],
+                      _kb._to_epoch(latest["created_at"]), guard_time)
+
+
+def _posted_during_run(comment, prior, start, end):
+    return (comment and comment.author == prior["profile"] and start is not None and end is not None
+            and comment.stamp is not None and start <= comment.stamp <= end)
+
+
+def _release_owner(conn, task_id, run_id, url, comment):
+    """The very next claim after a claimed implementation's dependency release only."""
+    match = _PR.fullmatch(url)
+    row = conn.execute(
+        "SELECT assignee, completion_contract FROM tasks WHERE id = ? AND status = 'ready' "
+        "AND claim_lock IS NULL AND current_run_id IS NULL AND worker_pid IS NULL "
+        "AND claim_expires IS NULL AND block_kind = 'dependency' "
+        "AND NOT EXISTS (SELECT 1 FROM task_runs WHERE task_id = tasks.id "
+        "AND (ended_at IS NULL OR id > ?))", (task_id, run_id),
+    ).fetchone()
+    if not row or not match or not row["assignee"] or not _kb._parents_satisfied(conn, task_id):
+        return None
+    if row["completion_contract"] not in (None, "local-only", match[1], url):
+        return None
+    prior = _last_implementation(conn, task_id)
+    if not prior or prior["id"] != run_id or prior["profile"] != row["assignee"] or prior["outcome"] != "blocked":
+        return None
+    # Comment attribution is corroboration, not authority: the operator
+    # supplies both the verified URL and the claimed run that posted it.
+    start, end = _kb._to_epoch(prior["started_at"]), _kb._to_epoch(prior["ended_at"])
+    if not _posted_during_run(comment, prior, start, end):
+        return None
+    if prior["worker_pid"] and _kb._worker_alive(prior["worker_pid"], prior["worker_started_at"]):
+        return None
+    events = conn.execute(
+        "SELECT kind, run_id, payload FROM task_events WHERE task_id = ? AND kind IN "
+        "('promoted','dependency_wait','claimed','status','unblocked','block_loop_detected',"
+        "'review_requested','review_reopened','changes_requested','gave_up','blocked','reclaimed') "
+        "ORDER BY id DESC LIMIT 2", (task_id,),
+    ).fetchall()
+    if len(events) != 2 or events[0]["kind"] != "promoted" or events[1]["kind"] != "dependency_wait":
+        return None
+    wait = _kb._json_dict(events[1]["payload"])
+    if events[1]["run_id"] == run_id and wait.get("kind") == "dependency" and wait.get("source_status") == "ready":
+        return row["assignee"]
+    return None
+
+
+def _matches_pr(comment, url):
+    if not comment or not isinstance(url, str):
+        return False
+    matches = list(_RESPAWN_GUARD_PR_URL_RE.finditer(comment.body))
+    return bool(matches) and all(
+        m[0] == url and re.match(r"(?:$|[\s.,;:!?)\]>`#])", m.string[m.end():]) for m in matches
+    )
+
+
+def continue_pr(conn: sqlite3.Connection, task_id: str, *, url: str, run_id: int, reason: str, actor: str) -> None:
+    """Operator attests to the existing PR. No remote I/O or changes to lifecycle state."""
+    if os.environ.get("HERMES_KANBAN_TASK"):
+        raise PermissionError("continue-pr is operator-only")
+    reason = str(_kb.redact_review_value(reason)).strip()
+    if not reason or not actor.strip() or not 0 < run_id < 2**63:
+        raise ValueError("actor, reason and a valid run id are required")
+    with _kb.write_txn(conn):
+        comment = _recent_pr(conn, task_id, int(time.time()))
+        owner = _release_owner(conn, task_id, run_id, url, comment)
+        if not owner:
+            raise ValueError("expected an unclaimed ready task released from this implementation run's dependency")
+        if not comment or not _matches_pr(comment, url):
+            raise ValueError("URL must match the latest recent PR comment unambiguously")
+        if check_respawn_guard(conn, task_id) != "active_pr":
+            raise ValueError("task is not held solely by the active PR guard")
+        _kb._append_event(conn, task_id, "pr_continuation", {
+            "url": url, "comment_id": comment.id, "implementer": owner,
+            "actor": actor, "reason": reason[:500],
+        }, run_id=run_id)
+
+
+def _continuation(conn, task_id, comment):
+    event = conn.execute(
+        "SELECT run_id, payload FROM task_events WHERE task_id = ? AND kind = 'pr_continuation' "
+        "ORDER BY id DESC LIMIT 1", (task_id,),
+    ).fetchone()
+    if not event or not event["run_id"]:
+        return None
+    data = _kb._json_dict(event["payload"])
+    if data.get("comment_id") != comment.id or not _matches_pr(comment, data.get("url")):
+        return None
+    owner = _release_owner(conn, task_id, event["run_id"], data["url"], comment)
+    return data if owner and owner == data.get("implementer") else None
 
 
 def _iso_utc(epoch: float) -> str:
@@ -490,8 +639,8 @@ def rate_limit_hold(
 
 
 def check_respawn_guard(
-    conn: sqlite3.Connection, task_id: str, *, lane: str = "ready",
-    board: Optional[str] = None,
+    conn: sqlite3.Connection, task_id: str, *, lane: str = "ready", claim_extra: Optional[dict] = None,
+    manual: bool = False, board: Optional[str] = None,
 ) -> Optional[str]:
     """Return a guard reason if ``task_id`` should NOT be re-spawned, else None.
 
@@ -546,14 +695,12 @@ def check_respawn_guard(
     ended_at = _kb._to_epoch(latest_run["ended_at"]) if infrastructure else None
     if rl_cooldown > 0 and ended_at is not None and (now - ended_at) < rl_cooldown:
         return "infrastructure_cooldown"
-    if latest_run is not None and latest_run["outcome"] == "rate_limited":
-        if rl_cooldown <= 0:
-            # Cooldown disabled — respawn immediately, skipping blocker_auth so
-            # the stamped rate-limit text doesn't re-trap the task.
-            return None
-        # Hold elapsed returns None here (not a fall-through): the stamped quota text would
-        # otherwise re-trap the task in ``blocker_auth``.
-        return rate_limit_hold(conn, task_id, latest_run, now, rl_cooldown, board=board)
+    rate_limited = latest_run is not None and latest_run["outcome"] == "rate_limited"
+    if rate_limited and rl_cooldown > 0:
+        # Past the hold this falls through: skip the run's own quota stamp (``blocker_auth`` below),
+        # not the independent duplicate-work checks. A rate limit cannot renew a consumed grant.
+        if (held := rate_limit_hold(conn, task_id, latest_run, now, rl_cooldown, board=board)) is not None:
+            return held
 
     # 2. Quota / auth blocker: retrying immediately will not help.  The text
     #    judged is normally the LATEST ended run's own ``error`` (fallbacks in
