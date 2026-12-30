@@ -1001,7 +1001,7 @@ def _enter_code_into(backend: Any, handle: str, meta: Any, origin: str, task_id:
         if frame is not None:
             out["frame"] = frame.origin
         # Only a code the user typed: they are at the prompt already. A minted code is entered silently.
-        submitted = _offer_code_submit(task_id, fills, part_origin, nonce, frame or site) if source == "user" else None
+        submitted = _offer_code_submit(task_id, fills, part_origin, nonce, frame or site, code) if source == "user" else None
         if submitted is not None:
             out.update(submitted)
         pressed = bool(out.get("submitted"))
@@ -1019,6 +1019,8 @@ def _enter_code_into(backend: Any, handle: str, meta: Any, origin: str, task_id:
                            "yourself.")
         else:
             out["next"] = "Submit the form (many sites auto-submit when the last digit lands)."
+        # Belt and braces: no string the result carries (page text, a button label) holds the code.
+        out = {k: _code_scrubbed(v, code) if isinstance(v, str) else v for k, v in out.items()}
         del code, secret
         return json.dumps(out)
 
@@ -1075,6 +1077,10 @@ def _write_code(task_id: str, fills: list[dict[str, Any]], part_origin: str, non
     if not filled:
         return {"success": False, "error_type": "fill_not_written", "filled_fields": 0,
                 "error": "No code box accepted the code: nothing was entered."}
+    if filled < len(fills):  # a digit box that was gone or refused: an incomplete code is never submitted
+        return {"success": False, "error_type": "fill_incomplete", "filled_fields": filled,
+                "error": (f"Only {filled} of the {len(fills)} code boxes took their part of the code. Nothing was "
+                          "submitted; ask the user to check the boxes and finish the code themselves.")}
     return {"success": True, "filled": filled, "typed": False}
 
 
@@ -1089,7 +1095,7 @@ _DIGITS_ONLY = re.compile(r"[\d\s•*·.,:/-]+")
 
 
 def _offer_code_submit(task_id: str, fills: list[dict[str, Any]], part_origin: str, nonce: str,
-                       where: Any) -> Optional[dict[str, Any]]:
+                       where: Any, code: str) -> Optional[dict[str, Any]]:
     """Find the code form's own Verify/Submit button and, if the user agrees, press it. None when there is no
     such button; else ``{"submit_button": <label>, "submitted": bool}`` plus ``submit_error`` when it could not
     be pressed (still disabled, changed, gone, or the press was refused), which is never reported as the
@@ -1107,7 +1113,8 @@ def _offer_code_submit(task_id: str, fills: list[dict[str, Any]], part_origin: s
     if not isinstance(found, dict) or found.get("found") is not True:
         return None
     raw_label = str(found.get("label") or "")
-    label = re.sub(r"[^\w .,!?&()'/-]", "", raw_label).strip()[:40] or "Submit"
+    # The label is the page's text: it is shown to the user and returned, so it never carries the code.
+    label = re.sub(r"[^\w .,!?&()'/\[\]-]", "", _code_scrubbed(raw_label, code)).strip()[:40] or "Submit"
     if found.get("enabled") is False:
         return {"submit_button": label, "submitted": False, "submit_error": "button_disabled"}
     host = where.origin.split("://", 1)[-1] if isinstance(where, _FrameCtx) else str(where)
@@ -1163,11 +1170,13 @@ def _visible_texts(task_id: str, frame: Optional[_FrameCtx], origin: str) -> tup
 
 
 def _code_scrubbed(text: str, code: str) -> str:
-    """``text`` without the code, however the page grouped it (``604 217``, ``604-217``)."""
+    """``text`` without the code, however the page grouped it: up to three characters that are neither a
+    letter nor a digit may stand between any two of its characters (``604 217``, ``604-217``, ``604/217``,
+    ``(604) 217``, ``6 0 4 2 1 7``)."""
     if len(code) < 3:
         return text
-    pattern = r"[\s\-.·•]*".join(re.escape(ch) for ch in code)
-    return re.sub(pattern, "[REDACTED]", text)
+    pattern = r"[^0-9A-Za-z]{0,3}".join(re.escape(ch) for ch in code)
+    return re.sub(pattern, "[REDACTED]", text, flags=re.IGNORECASE)
 
 
 def _result_text(task_id: str, frame: Optional[_FrameCtx], origin: str, before: tuple[Optional[str], Optional[str]],

@@ -363,13 +363,46 @@ def test_a_card_handle_does_not_bind_the_code_to_the_cards_sites():
 
 # ── review hardening ─────────────────────────────────────────────────────────────────────────────────────
 
-def test_a_code_the_page_echoes_with_separators_is_still_scrubbed():
+@pytest.mark.parametrize("echo", ["604-217", "604 217", "604/217", "604:217", "(604) 217", "6 0 4 2 1 7", "604.217"])
+def test_a_code_the_page_echoes_in_any_grouping_is_still_scrubbed(echo):
     sup = _Sup([], [{"frame_id": "P1", "origin": PAYMENTS, "oopif": True}])
-    sup.after_press = "We checked 604-217 for you\nCode 604 217 accepted"
+    sup.after_press = "We checked " + echo + " for you"
     raw = _enter(sup)
     out = json.loads(raw)
-    assert out["submitted"] is True and out["result_text"]
-    assert "604-217" not in raw and "604 217" not in raw and CODE not in raw
+    assert out["submitted"] is True and "[REDACTED]" in out["result_text"]
+    assert echo not in raw and CODE not in raw and "604" not in raw and "217" not in raw
+
+
+def test_a_submit_label_that_carries_the_code_never_returns_it():
+    sup = _Sup([], [{"frame_id": "P1", "origin": PAYMENTS, "oopif": True}])
+    sup.button = {"found": True, "label": "Verify 604 217", "enabled": True}
+    consents: list = []
+    raw = _enter(sup, consents=consents)
+    out = json.loads(raw)
+    assert out["submit_button"] == "Verify [REDACTED]" and consents == [("Verify [REDACTED]", "payments.google.com")]
+    assert "604 217" not in raw and CODE not in raw
+    # The press still checks the label the page showed (inside the page only).
+    press = [e for e in _frame_scripts(sup) if "const press = true" in e]
+    assert press and 'const agreed = "Verify 604 217"' in press[0]
+
+
+def test_a_split_widget_that_took_only_some_digits_is_a_failure_and_is_never_submitted():
+    sup = _Sup([], [{"frame_id": "P1", "origin": PAYMENTS, "oopif": True}], frame_controls=_SPLIT)
+    sup.subframes = 1  # the in-page write, whose count says how many boxes took a digit
+    real = sup.evaluate_frame
+
+    def five_of_six(expression, **kw):
+        out = real(expression, **kw)
+        if "filled }" in expression and "const insert = true" in expression:
+            return {"ok": True, "result": {"filled": 5}, "document": 3}
+        return out
+
+    sup.evaluate_frame = five_of_six
+    consents: list = []
+    raw = _enter(sup, consents=consents)
+    out = json.loads(raw)
+    assert out["success"] is False and out["error_type"] == "fill_incomplete" and out["filled_fields"] == 5
+    assert consents == [] and sup.pressed == 0 and CODE not in raw
 
 
 def test_a_loose_match_on_the_page_never_hides_a_real_code_box_in_the_frame():
