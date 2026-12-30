@@ -142,12 +142,20 @@ def _ctx_attachments(lines: list[str], attachments: list[Attachment]) -> None:
 def _ctx_prior_attempts(lines: list[str], conn: sqlite3.Connection, task_id: str, now: int, capped: bool) -> None:
     """Closed runs on this task (the active run is this worker), newest
     ``_CTX_MAX_PRIOR_ATTEMPTS`` in full, older ones as a one-line marker."""
-    all_prior = [r for r in _kb.list_runs(conn, task_id) if r.ended_at is not None]
-    shown, omitted_note = _ctx_tail(
-        all_prior, _COMPACT_PRIOR_ATTEMPTS if _compact_view.get() else _CTX_MAX_PRIOR_ATTEMPTS, "attempt")
+    if _compact_view.get():
+        # Only the newest page and an exact count: a long-lived card's whole run history is never loaded.
+        from hermes_cli.kanban_db_pages import closed_runs_tail
+        shown, total = closed_runs_tail(conn, task_id, _COMPACT_PRIOR_ATTEMPTS)
+        omitted = total - len(shown)
+        omitted_note = (f"_({omitted} earlier attempt{'s' if omitted != 1 else ''} omitted; "
+                        f"showing most recent {len(shown)})_") if omitted > 0 else None
+    else:
+        all_prior = [r for r in _kb.list_runs(conn, task_id) if r.ended_at is not None]
+        total = len(all_prior)
+        shown, omitted_note = _ctx_tail(all_prior, _CTX_MAX_PRIOR_ATTEMPTS, "attempt")
     if not shown:
         return
-    first_shown_idx = len(all_prior) - len(shown) + 1
+    first_shown_idx = total - len(shown) + 1
     lines.append("## Prior attempts on this task")
     if omitted_note:
         lines.append(omitted_note)
@@ -179,9 +187,13 @@ def _ctx_parent_results(lines: list[str], conn: sqlite3.Connection, task_id: str
         pt = _kb.get_task(conn, pid)
         if not pt or pt.status != "done":
             continue
-        runs = [r for r in _kb.list_runs(conn, pid) if r.outcome == "completed"]
-        runs.sort(key=lambda r: r.started_at, reverse=True)
-        run = runs[0] if runs else None
+        if _compact_view.get():
+            from hermes_cli.kanban_db_pages import newest_completed_run
+            run = newest_completed_run(conn, pid)  # the same pick with one LIMIT 1 read
+        else:
+            runs = [r for r in _kb.list_runs(conn, pid) if r.outcome == "completed"]
+            runs.sort(key=lambda r: r.started_at, reverse=True)
+            run = runs[0] if runs else None
         if not wrote_header:
             lines.append("## Parent task results")
             lines.append(
@@ -230,13 +242,18 @@ def _ctx_role_history(lines: list[str], conn: sqlite3.Connection, task: Task, no
     lines.append("")
 
 
-def _ctx_comments(lines: list[str], comments: list[Comment], task_id: str, now: int, capped: bool) -> None:
+def _ctx_comments(lines: list[str], comments: list[Comment], task_id: str, now: int, capped: bool,
+                  total: Optional[int] = None) -> None:
     """Newest ``_CTX_MAX_COMMENTS`` comments. The explicit "comment from
     worker" framing stops an operator-controlled HERMES_PROFILE like
     "hermes-system" being read as a system directive above an
     attacker-influenceable body (defense-in-depth)."""
-    shown, omitted_note = _ctx_tail(comments, _COMPACT_COMMENTS if _compact_view.get() else _CTX_MAX_COMMENTS,
-                                    "comment")
+    if total is None:
+        shown, omitted_note = _ctx_tail(comments, _CTX_MAX_COMMENTS, "comment")
+    else:  # ``comments`` is already the newest page of a thread ``total`` long (compact view)
+        shown, omitted = comments, total - len(comments)
+        omitted_note = (f"_({omitted} earlier comment{'s' if omitted != 1 else ''} omitted; "
+                        f"showing most recent {len(shown)})_") if omitted > 0 else None
     if not shown:
         return
     lines.append("## Comment thread")
@@ -277,16 +294,25 @@ def render_worker_context(conn: sqlite3.Connection, task: Task, *, compact: bool
         _ctx_prior_attempts(lines, conn, task.id, now, capped)
         _ctx_parent_results(lines, conn, task.id, now, capped)
         _ctx_role_history(lines, conn, task, now)
-        comments = _kb.list_comments(conn, task.id)
-        _ctx_comments(lines, comments, task.id, now, capped)
-        if compact:
-            _ctx_history_bounds(lines, conn, task.id, len(comments))
+        if _compact_view.get():
+            from hermes_cli.kanban_db_pages import latest_comment_not_by, page_history
+            tail = page_history(conn, task.id, "comments", limit=_COMPACT_COMMENTS)
+            _ctx_comments(lines, list(tail.items), task.id, now, capped, total=tail.total)
+            other = latest_comment_not_by(conn, task.id, task.assignee)
+            if other is not None and all(c.id != other.id for c in tail.items):
+                # Steering buried under newer worker comments still reaches the worker (author unverified).
+                lines.append("## Latest comment by someone other than the assignee "
+                             "(author unverified: operator or another worker)")
+                _ctx_comments(lines, [other], task.id, now, capped, total=1)
+            _ctx_history_bounds(lines, conn, task.id, tail.total)
+        else:
+            _ctx_comments(lines, _kb.list_comments(conn, task.id), task.id, now, capped)
         return "\n".join(lines).rstrip() + "\n"
 
     whole = "" if compact else render(capped=False)
     if whole and len(whole) <= DEFAULT_RESULT_SIZE_CHARS:
         return whole
-    token = _compact_view.set(bool(compact))
+    token = _compact_view.set(bool(compact))  # read by the section renderers: tails, caps and paged reads
     try:
         return render(capped=True)
     finally:
