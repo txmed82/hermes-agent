@@ -237,8 +237,8 @@ def _format_expiry(token: str, control: LoginControl, month: str, year: str) -> 
             return y2
         return y4 if limit == 4 else year
     # cc-exp
-    if "mmyyyy" in words and (limit is None or limit >= 6):
-        return m2 + y4
+    if "mmyyyy" in words:
+        return m2 + y4 if limit is None or limit >= 6 else m2 + y2  # no separator either way
     if limit == 4 or "mmyy" in words:
         return m2 + y2
     if ("yyyy" in words or "mmyyyy" in words) and (limit is None or limit >= 7):

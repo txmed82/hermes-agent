@@ -421,11 +421,13 @@ def _card_frames_clear(task_id: str, page_origin: str) -> bool:
     into, and no frame the scripts cannot see at all.
 
     The second half is the browser's word, not the page's: a frame inside a closed shadow root is out
-    of every page script's sight but in the browser's listing (``CDPSupervisor.page_frames``). Every
-    frame the browser lists under the top frame or under a same-origin frame of the bound origin (the
-    parts of the page the scripts walk) must be one the probe counted; more listed than counted means
-    a frame hides from the scripts, and the card is not typed. Any doubt (no supervisor, no listing, an
-    unreadable answer) is a no: the card then goes by the in-page write, which no frame can race.
+    of every page script's sight but in the browser's listing (``CDPSupervisor.page_frames``). The
+    frames the browser lists under the top frame or under a same-origin frame of the bound origin (the
+    parts of the page the scripts walk) must be exactly as many as the <iframe>/<frame> elements the
+    probe counted. Neither side names the other's frames, so any difference is a no: more listed means
+    a frame hides from the scripts, and a counted element the browser does not list could otherwise
+    stand in for one that hides. Any doubt (no supervisor, no listing, an unreadable answer) is a no
+    too: the card then goes by the in-page write, which no frame can race.
     """
     pin = _fill_pin.get()
     session = pin.session if pin is not None else None
@@ -455,7 +457,7 @@ def _card_frames_clear(task_id: str, page_origin: str) -> bool:
                 walked.add(f["id"])
                 grew = True
     expected = sum(1 for f in frames if f.get("parent") in walked)
-    return expected <= probe["seen"]
+    return expected == probe["seen"]
 
 
 def _focus_bound_origin(task_id: str, origins: str | tuple[str, ...], kind: str) -> Optional[_CheckedPage]:

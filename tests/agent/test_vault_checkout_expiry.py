@@ -67,6 +67,7 @@ def test_a_month_field_gets_the_padded_month_when_it_asks(month_field, expected)
     ({"label": "MMYY"}, "0729"),
     ({"label": "MMYYYY"}, "072029"),
     ({"label": "MMYYYY", "max_length": 6}, "072029"),
+    ({"label": "MMYYYY", "max_length": 5}, "0729"),             # no room for four digits, no separator
 ])
 def test_a_combined_field_gets_month_and_year_in_its_form(field, expected):
     controls = [_control(0, "cc-number"), _control(1, "cc-exp", **field)]

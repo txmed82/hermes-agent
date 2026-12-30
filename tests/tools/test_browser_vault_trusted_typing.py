@@ -526,6 +526,14 @@ def test_a_hidden_object_does_not_make_room_for_a_frame_hidden_from_the_scripts(
     assert out["typed"] is False and sup.typed == [], out
 
 
+def test_a_counted_frame_the_browser_does_not_list_is_no_either(tmp_path):
+    """Counts cannot name frames, so a counted element the browser does not list could stand in for a
+    frame that hides from the scripts: any difference keeps the card off the keyboard."""
+    sup = _CardPage(_CARD, seen=1, frames=[])
+    out = _fill_card(sup, tmp_path)
+    assert out["typed"] is False and sup.typed == [], out
+
+
 def test_frames_the_scripts_see_let_the_card_be_typed(tmp_path):
     """Google's page: the card form in a same-origin frame (walked) and a hidden accounts frame. The
     browser lists both, plus a frame inside the form frame; the probe counted all three."""
