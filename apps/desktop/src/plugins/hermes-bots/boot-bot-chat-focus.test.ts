@@ -174,12 +174,24 @@ describe('boot restore of the selected bot’s Bot Chat', () => {
     expect(hostMock.focusOpenWorkspaceSession).not.toHaveBeenCalled()
   })
 
-  it('a retry stands down when focus moved since the first attempt (a tab click opens nothing)', async () => {
+  it('a retry still fronts the tab after the launch restore itself moved focus onto the remembered thread', async () => {
+    const { actions } = await load({ focused: null })
+    hostMock.focusOpenWorkspaceSession = vi.fn().mockReturnValue(null)
+
+    expect(actions.restoreSelectedBotChatFocus(personal)).toBeNull()
+    // The route resume lands main on the remembered ordinary thread: programmatic.
+    ;(hostMock.state.focusedStoredSessionId as ReturnType<typeof atom<null | string>>).set('ordinary-thread')
+    hostMock.focusOpenWorkspaceSession = vi.fn().mockReturnValue('bot-chat-tip')
+
+    expect(actions.restoreSelectedBotChatFocus(personal)).toBe('bot-chat-tip')
+  })
+
+  it('a retry stands down once the user opened a chat in between', async () => {
     const { actions } = await load({})
     hostMock.focusOpenWorkspaceSession = vi.fn().mockReturnValue(null)
 
     expect(actions.restoreSelectedBotChatFocus(personal)).toBeNull()
-    ;(hostMock.state.focusedStoredSessionId as ReturnType<typeof atom<null | string>>).set('another-thread')
+    hostMock.userOpenedSessionSinceLaunch = vi.fn(() => true)
     hostMock.focusOpenWorkspaceSession = vi.fn().mockReturnValue('bot-chat-tip')
 
     expect(actions.restoreSelectedBotChatFocus(personal)).toBeNull()
