@@ -211,7 +211,7 @@ def test_resumed_turn_sends_and_keeps_only_the_window(monkeypatch):
 
 
 def test_sqlite_compaction_and_reload_keep_only_newest_tool_images(tmp_path, monkeypatch):
-    from agent.conversation_compression_archive import commit_compaction
+    from agent.compaction.conversation_compression_archive import commit_compaction
     from persistence.conversation.messages import ConversationRequest, NewMessage
     from persistence_assembly import open_persistence, profile_scope
     from tests.fixtures.storage_read import conversation

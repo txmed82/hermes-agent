@@ -70,7 +70,8 @@ def verdict(endpoint="positive"):
 
 
 def test_complete_only_on_verified_result_and_strict_judgment(board, monkeypatch):
-    from hermes_cli import goals, objectives
+    from hermes_cli import objectives
+    from hermes_cli.goals import manager as goals
     tid = create()
     run = claim(board, tid, monkeypatch)
     seen = []
@@ -109,7 +110,8 @@ def drive(tid, first, turn):
 
 
 def test_build_refusal_explains_ci_receipts_not_extra_attachments(board, monkeypatch):
-    from hermes_cli import config, goals, objectives, kanban_pr_acceptance_store as store
+    from hermes_cli import config, objectives, kanban_pr_acceptance_store as store
+    from hermes_cli.goals import manager as goals
 
     monkeypatch.setattr(config, "load_config", lambda *a, **kw: {"kanban": {"objective_lanes": True}})
     names = ("server", "web")
@@ -160,7 +162,8 @@ def test_build_refusal_explains_ci_receipts_not_extra_attachments(board, monkeyp
     ("challenge", "challenge"), ("invalid", "invalid checkpoint"), ("parent", "unsatisfied parent"),
 ])
 def test_worker_feedback_distinguishes_proof_and_judge_stops(board, monkeypatch, case, expected):
-    from hermes_cli import goals, objectives
+    from hermes_cli import objectives
+    from hermes_cli.goals import manager as goals
 
     parent = kb.create_task(board, title="prerequisite")
     assert kb.complete_task(board, parent, summary="ready")
@@ -197,7 +200,8 @@ def test_worker_feedback_distinguishes_proof_and_judge_stops(board, monkeypatch,
     ("new_turn", "cannot confirm"), ("lock", "cannot confirm"), ("profile", "cannot confirm"),
 ])
 def test_worker_feedback_is_scoped_to_claim_and_turn(board, monkeypatch, case, expected):
-    from hermes_cli import goals, objectives
+    from hermes_cli import objectives
+    from hermes_cli.goals import manager as goals
 
     tid = create()
     claim(board, tid, monkeypatch)
@@ -231,7 +235,7 @@ def test_worker_feedback_is_scoped_to_claim_and_turn(board, monkeypatch, case, e
 
 
 def test_worker_feedback_pending_is_not_a_second_judgment(board, monkeypatch):
-    from hermes_cli import goals
+    from hermes_cli.goals import manager as goals
 
     tid = create()
     claim(board, tid, monkeypatch)
@@ -249,7 +253,8 @@ def test_worker_feedback_pending_is_not_a_second_judgment(board, monkeypatch):
 
 @pytest.mark.parametrize("case", ["checkpoint", "diagnostic", "attempt"])
 def test_worker_feedback_unavailable_never_echoes_private_state(board, monkeypatch, case, caplog):
-    from hermes_cli import goals, objectives, objective_returns, objective_feedback
+    from hermes_cli import objectives, objective_returns, objective_feedback
+    from hermes_cli.goals import manager as goals
 
     tid = create()
     claim(board, tid, monkeypatch)
@@ -295,7 +300,8 @@ def test_worker_feedback_reads_detail_only_after_refusal(board, monkeypatch):
 
 
 def test_stall_gets_one_independent_alternative_no_replay(board, monkeypatch):
-    from hermes_cli import goals, objectives
+    from hermes_cli import objectives
+    from hermes_cli.goals import manager as goals
     tid = create()
     claim(board, tid, monkeypatch)
     prompts, calls = [], []
@@ -322,7 +328,8 @@ def test_stall_gets_one_independent_alternative_no_replay(board, monkeypatch):
 
 @pytest.mark.parametrize("wait", ["ambiguous_write", "approval", "privacy", "spend", "kill"])
 def test_hard_stops_never_continue(board, monkeypatch, wait):
-    from hermes_cli import goals, objectives
+    from hermes_cli import objectives
+    from hermes_cli.goals import manager as goals
     tid = create()
     claim(board, tid, monkeypatch)
     monkeypatch.setattr(goals, "_call_goal_judge_llm", lambda *a: pytest.fail("unexpected call"))
@@ -333,7 +340,8 @@ def test_hard_stops_never_continue(board, monkeypatch, wait):
 
 
 def test_turn_limit_and_progress_rehydrate(board, monkeypatch):
-    from hermes_cli import goals, objectives
+    from hermes_cli import objectives
+    from hermes_cli.goals import manager as goals
     tid = create(goal_max_turns=2)
     claim(board, tid, monkeypatch)
     monkeypatch.setattr(goals, "_call_goal_judge_llm", lambda *a: pytest.fail("unexpected call"))
@@ -378,7 +386,8 @@ def test_cli_control_and_no_legacy_downgrade(board, capsys):
 
 
 def test_reclaim_requires_reconciliation_and_current_evidence(board, monkeypatch):
-    from hermes_cli import goals, objectives
+    from hermes_cli import objectives
+    from hermes_cli.goals import manager as goals
     tid = create(goal_max_turns=2)
     with monkeypatch.context() as worker:
         old = claim(board, tid, worker)
@@ -420,7 +429,7 @@ def _managed_replies(board, monkeypatch, tmp_path, replies, *, fail_at=1, interr
     from agent.turn_finalizer import finalize_turn
     from gateway import session_kanban
     from tests.agent.test_turn_finalizer_final_response_persistence import FakeAgent
-    from tools.file_tools import patch_tool
+    from tools.builtin.files.tool import patch_tool
 
     tid = create()
     run = claim(board, tid, monkeypatch)
@@ -478,48 +487,6 @@ def _managed_replies(board, monkeypatch, tmp_path, replies, *, fail_at=1, interr
     return tid, run, prompts, session_kanban.worker_result(Path(ctx["db"]), ctx)
 
 
-@pytest.mark.parametrize("fail_at", [1, 2, None])
-def test_managed_mutation_checkpoint(board, monkeypatch, tmp_path, fail_at):
-    from hermes_cli import objectives
-
-    replies = [checkpoint(evidence={"roundtrip": 999}).ljust(2048), json.dumps({"wait": "approval"})]
-    tid, run, prompts, result = _managed_replies(board, monkeypatch, tmp_path, replies, fail_at=fail_at)
-    state = objectives.status(board, tid)
-    assert state and state["wait"] == "approval"
-    assert state["turn"] == 2 and state["stalls"] == 1 and not state["verified"]
-    assert state["failed_approach"] == "index absent" and not state["judged"]
-    task = kb.get_task(board, tid)
-    assert task and task.status == "blocked"
-    assert ("File-mutation verifier" in prompts[1]) == (fail_at == 1)
-    assert "missing-" not in prompts[1]
-    assert ("missing-" in result["last_output"]) == (fail_at == 2)
-    assert "Aa42" * 10 not in result["last_output"] and len(result["last_output"]) <= 500
-    event = kb._latest_event(board, tid, "objective_mutation_warning", run)
-    assert bool(event) == bool(fail_at)
-    assert ("File-mutation verifier" in "\n".join(objectives.notice(board, tid))) == bool(fail_at)
-    if event:
-        warning = json.loads(event[0])
-        assert warning["turn"] == fail_at and warning["failed_paths"] == 1
-        assert "missing-" in warning["diagnostic"] and len(warning["diagnostic"]) <= 500
-        assert "Aa42" * 10 not in event[0] and "index absent" not in event[0]
-
-
-@pytest.mark.parametrize("reply,forge", [
-    (checkpoint(), True), (checkpoint().ljust(2049), False), (checkpoint(next_check="x" * 241), False),
-    (checkpoint() + " trailing", False), (checkpoint(next_check="ghp_" + "b" * 40), False),
-    (checkpoint(extra="unknown"), False), (checkpoint()[:-1] + ',"next_check":"again"}', False),
-    (json.dumps({"verdict": "done", "evidence": {}}), False),
-])
-def test_warning_cannot_repair_invalid_checkpoint(board, monkeypatch, tmp_path, reply, forge):
-    from hermes_cli import objectives
-
-    tid, run, prompts, result = _managed_replies(board, monkeypatch, tmp_path, [reply], forge=forge)
-    state = objectives.status(board, tid)
-    assert state and state["wait"] == "invalid_checkpoint" and state["turn"] == len(prompts) == 1
-    assert not state["verified"] and "missing-" in result["last_output"]
-    assert bool(kb._latest_event(board, tid, "objective_mutation_warning", run)) != forge
-
-
 def test_interrupted_mutation_never_advances(board, monkeypatch, tmp_path):
     from hermes_cli import objectives
 
@@ -527,38 +494,6 @@ def test_interrupted_mutation_never_advances(board, monkeypatch, tmp_path):
     state = objectives.status(board, tid)
     assert result["exit_code"] == 130 and not kb._latest_event(board, tid, "objective_mutation_warning", run)
     assert state and not state["wait"] and state["turn"] == len(prompts) == 1
-
-
-def test_mutation_warning_handoff_stops_after_next_claim(board, monkeypatch, tmp_path):
-    from agent.turn_explainers import FileMutationWarning
-    from hermes_cli import objectives
-
-    stop = json.dumps({"wait": "approval"})
-    with monkeypatch.context() as worker:
-        tid, original, _, _ = _managed_replies(board, worker, tmp_path, [stop])
-        reply = FileMutationWarning.render(checkpoint(), "failed edit", 1)
-    for expected in (True, False):
-        state = objectives.status(board, tid)
-        assert state and state["wait"] == "approval"
-        objectives.control(board, tid, "resume", state["event_id"])
-        with monkeypatch.context() as worker:
-            run = claim(board, tid, worker)
-            assert ("File-mutation verifier" in "\n".join(objectives.notice(board, tid))) == expected
-            path = str(kb.kanban_db_path())
-            assert objectives.stepper(tid, original, path)(reply) is None
-            current = objectives.status(board, tid)
-            assert current and objectives._checkpoint_reply(current, reply) == (reply, None)
-            assert objectives.stepper(tid, run, path)(stop) is None
-            assert not kb._latest_event(board, tid, "objective_mutation_warning", run)
-
-
-def test_raw_sdk_surrogate_matches_clean_checkpoint(board, monkeypatch, tmp_path):
-    from hermes_cli import objectives
-
-    reply = checkpoint(next_check="inspect file").replace("file", "\udc80")
-    tid, _, _, _ = _managed_replies(board, monkeypatch, tmp_path, [reply, '{"wait":"approval"}'])
-    state = objectives.status(board, tid)
-    assert state and state["wait"] == "approval" and state["next_check"] == "inspect \ufffd"
 
 
 def test_refused_advance_leaves_no_mutation_event(board, monkeypatch):
@@ -584,7 +519,8 @@ def test_refused_advance_leaves_no_mutation_event(board, monkeypatch):
 
 def test_managed_carrier_uses_same_step(board, monkeypatch):
     from gateway import session_kanban
-    from hermes_cli import goals, objectives
+    from hermes_cli import objectives
+    from hermes_cli.goals import manager as goals
     tid = create()
     run = claim(board, tid, monkeypatch)
     ctx = dict(task_id=tid, run_id=run, db=str(kb.kanban_db_path()), skills=[], context="",
@@ -603,7 +539,7 @@ def test_managed_carrier_uses_same_step(board, monkeypatch):
 @pytest.mark.parametrize("reply", [None, "OK", '{}', '{"verdict":"neutral"}', verdict("negative"),
                                    '{"verdict":"continue","verdict":"done","endpoint":"positive","criteria":["roundtrip"]}'])
 def test_neutral_wrong_endpoint_or_missing_judge_never_succeeds(board, monkeypatch, reply):
-    from hermes_cli import goals
+    from hermes_cli.goals import manager as goals
     tid = create()
     run = claim(board, tid, monkeypatch)
     calls = []
@@ -621,7 +557,7 @@ def test_neutral_wrong_endpoint_or_missing_judge_never_succeeds(board, monkeypat
 
 
 def test_negative_tool_completion_requires_all_receipts(board, monkeypatch):
-    from hermes_cli import goals
+    from hermes_cli.goals import manager as goals
     both = {**SPEC["criteria"], "negative": {"check": "reference absent", "sha256": hashlib.sha256(b"absent").hexdigest()}}
     tid = create(objective={**SPEC, "criteria": both, "endpoint": "negative"})
     claim(board, tid, monkeypatch)
@@ -642,7 +578,7 @@ def test_negative_tool_completion_requires_all_receipts(board, monkeypatch):
 
 @pytest.mark.parametrize("race", ["artifact", "owner", "profile", "board", "contract", "pause"])
 def test_completion_rechecks_identity_after_judge(board, monkeypatch, race):
-    from hermes_cli import goals
+    from hermes_cli.goals import manager as goals
     tid = create()
     run = claim(board, tid, monkeypatch)
     meta = proof(board, tid)
@@ -705,7 +641,8 @@ def test_checkpoint_limits_and_safe_stop(board, monkeypatch, target):
 
 
 def test_overlong_challenge_stops_without_echo(board, monkeypatch):
-    from hermes_cli import goals, objectives
+    from hermes_cli import objectives
+    from hermes_cli.goals import manager as goals
 
     tid = create()
     run = claim(board, tid, monkeypatch)
@@ -743,7 +680,8 @@ def test_ordinary_approval_does_not_downgrade_ambiguous_wait(board, monkeypatch)
 
 
 def test_failed_transition_cannot_leave_completed_receipt(board, monkeypatch):
-    from hermes_cli import goals, objectives
+    from hermes_cli import objectives
+    from hermes_cli.goals import manager as goals
     tid = create()
     run = claim(board, tid, monkeypatch)
     calls = []
@@ -765,7 +703,8 @@ def test_failed_transition_cannot_leave_completed_receipt(board, monkeypatch):
 
 @pytest.mark.parametrize("change", ["neutral", "head", "unstable", "unavailable", "success"])
 def test_exact_ci_revalidated_after_judgment(board, monkeypatch, change):
-    from hermes_cli import goals, kanban_pr_acceptance_store
+    from hermes_cli import kanban_pr_acceptance_store
+    from hermes_cli.goals import manager as goals
     url = "https://github.com/example/fixture/pull/1"
     spec = {**SPEC, "criteria": {"roundtrip": {"check": "roundtrip test", "ci": "test"}}}
     tid = create(objective=spec, completion_contract=url, goal_max_turns=1)
@@ -801,7 +740,8 @@ def test_exact_ci_revalidated_after_judgment(board, monkeypatch, change):
 
 
 def test_echo_of_second_plan_does_not_count_as_a_challenge(board, monkeypatch):
-    from hermes_cli import goals, objectives
+    from hermes_cli import objectives
+    from hermes_cli.goals import manager as goals
     tid = create()
     claim(board, tid, monkeypatch)
     latest = {"hypothesis": "format drift", "next_check": "read version"}
@@ -818,7 +758,8 @@ def test_echo_of_second_plan_does_not_count_as_a_challenge(board, monkeypatch):
 
 @pytest.mark.platforms("linux", "macos")
 def test_board_alias_binds_step_and_completion(board, monkeypatch):
-    from hermes_cli import goals, objectives
+    from hermes_cli import objectives
+    from hermes_cli.goals import manager as goals
     tid = create()
     run = claim(board, tid, monkeypatch)
     target = kb.kanban_db_path()

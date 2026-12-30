@@ -851,7 +851,7 @@ def test_continue_existing_pr_once(kanban_home, monkeypatch):
         assert event["url"] == _PR and event["implementer"] == "dev"
         assert kanban.kanban_command(args) != 0
         assert kbd.dispatch_once(conn, dry_run=True).spawned == [(tid, "dev", "")]
-        assert kbd.dispatch_once(conn, spawn_fn=lambda *_: None).spawned[0][:2] == (tid, "dev")
+        assert kbd.dispatch_once(conn, spawn_fn=lambda *_, **__: None).spawned[0][:2] == (tid, "dev")
         assert f"Continue the existing PR {_PR}" in kb.build_worker_context(conn, tid)
         assert not kbd.dispatch_once(conn, dry_run=True).spawned
         assert kb.reclaim_task(conn, tid)

@@ -322,7 +322,7 @@ def get_messages_page(
                     view=effective_view, lineage_root=SessionId(session_id),
                 )
             )
-    elif (reports and after_id is None and before_cursor is None and tool_preview_chars is None
+    elif (reports and after_id is None and before_cursor is None
             and holder._read_retrying_ioerr(lambda conn: "display_order" in _message_column_names(holder, conn))):
         rows, has_more, next_cursor = _read_report_page(
             holder, session_id, view=effective_view, active_clause=active_clause,

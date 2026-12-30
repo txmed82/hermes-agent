@@ -351,7 +351,7 @@ def endpoint(state, verified):
 def _ask(state, instruction, **inputs):
     """One configured goal_judge call; no free-form legacy verdict coercion."""
     from agent.portal_tags import get_affinity_scope, reset_affinity_scope, set_affinity_scope
-    from hermes_cli import goals
+    from hermes_cli.goals import manager as goals
 
     token = None if get_affinity_scope() else set_affinity_scope("kanban:" + state["task_id"])
     try:

@@ -344,10 +344,12 @@ async def transfer_admitted_steer(authority, ref, admission_id):
     has no steer seam, the admission stays queued and runs as its own turn in FIFO order."""
     from gateway.session_authority import admission_row
     from gateway.session_runtime_workers import tracked_write
+    from gateway.session_control_actions import has_running_goal
     admissions = authority_persistence(authority).admissions
     row = await asyncio.to_thread(admissions.get, admission_id=admission_id)
     if row is None:
         raise AuthorityRefusal('not_found')
+    yield_goal = await asyncio.to_thread(has_running_goal, authority, ref)
     if row.status != 'queued':
         # Exact retry of a steered row: replay the delivery steer_queued performs (a transfer that
         # committed before the process lost the reply; _deliver is idempotent per admission ticket).
@@ -358,7 +360,7 @@ async def transfer_admitted_steer(authority, ref, admission_id):
                     agent = _receiving_agent(authority, ref.session_id, row.generation)
                     if agent is not None:
                         _deliver(authority, ref.session_id, row.generation, agent, admission_id,
-                                 (row.payload or {}).get('text'))
+                                 (row.payload or {}).get('text'), yield_goal)
         return authority._receipt(admission_row(row))
     handle = authority._handle(ref)
     text = (row.payload or {}).get('text')
@@ -383,7 +385,7 @@ async def transfer_admitted_steer(authority, ref, admission_id):
         return authority._receipt(admission_row(current))
     if fresh:
         with live.event_stream.lock:
-            delivered = _deliver(authority, session_id, generation, agent, admission_id, text)
+            delivered, _fresh = _deliver(authority, session_id, generation, agent, admission_id, text, yield_goal)
         if not delivered:
             # The claim ended first: the text reached nobody, so the admission is queued again.
             await tracked_write(authority, partial(admissions.revert_steer, epoch=authority.epoch,

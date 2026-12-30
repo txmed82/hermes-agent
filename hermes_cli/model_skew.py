@@ -45,7 +45,7 @@ _SWITCH_MODULES = (
     "agent.anthropic_thinking_replay", "agent.auxiliary_client", "agent.auxiliary_local_runtime",
     "agent.chat_completion_headers", "agent.chat_completion_helpers", "agent.chat_completion_helpers_relay",
     "agent.chat_completion_helpers_tool_calls", "agent.chat_completion_nonstream", "agent.credential_pool",
-    "agent.i18n", "agent.model_metadata", "agent.models_dev", "agent.native_compaction",
+    "agent.i18n", "agent.model_metadata", "agent.models_dev", "agent.compaction.native_compaction",
     "agent.nous_rate_guard", "agent.opencode_affinity", "agent.output_budget_timeout",
     "agent.prompt_cache_routes", "agent.provider_route_hooks", "agent.reasoning_carriers",
     "agent.route_verdicts",
