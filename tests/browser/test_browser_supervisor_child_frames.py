@@ -318,6 +318,17 @@ def test_subframes_count_every_frame_inside_the_card_frame(env):
     assert sup.frame_subframes(session_id=page, frame_id="pay-in-same") == {"ok": True, "count": 0}
 
 
+def test_a_card_frame_no_longer_in_its_tree_lists_nothing(env):
+    """The OOPIF's session now holds another frame at its root: no count (the caller types nothing)."""
+    sup, cdp = env
+    _checkout(cdp)
+    page = sup.current_page_session()
+    sup.child_frames(page, SHOP, (STRIPE,))
+    cdp.frame_trees["O1"] = _frame("replaced", STRIPE, [_frame("x", STRIPE)])
+    out = sup.frame_subframes(session_id=page, frame_id="O1")
+    assert out["ok"] is False and "not in its frame tree" in out["error"]
+
+
 def test_release_lets_the_frames_go(env):
     sup, cdp = env
     _checkout(cdp)

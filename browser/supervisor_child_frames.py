@@ -343,20 +343,18 @@ class ChildFrameMixin:
             tree = (await self._cdp("Page.getFrameTree", session_id=frame.session_id or session_id, timeout=timeout)
                     ).get("result", {}).get("frameTree") or {}
             nodes = _tree_nodes(tree)
-            # An OOPIF's own tree is rooted at it (Chrome names that root by the target id); a frame in
-            # the page's process is a subtree of the page's tree.
-            anchor = frame_id if frame_id in nodes else ((tree.get("frame") or {}).get("id") if frame.session_id else None)
-            if not anchor:
-                return _fail("the frame is not in the page's frame tree")
-            inside, grew = {anchor}, True
+            # An OOPIF's own tree is rooted at it (registration checked the root is the target's frame); a
+            # frame in the page's process is a subtree of the page's tree. Anything else is no listing.
+            if frame_id not in nodes:
+                return _fail("the frame is not in its frame tree")
+            inside, grew = {frame_id}, True
             while grew:
                 grew = False
                 for fid, (parent, _origin) in nodes.items():
                     if fid not in inside and parent in inside:
                         inside.add(fid)
                         grew = True
-            count = len(inside) - 1
-            inside.add(frame_id)
+            count = len(inside) - 1  # the frames strictly inside the card frame
             targets = (await self._cdp("Target.getTargets", timeout=timeout)).get("result", {}).get("targetInfos", [])
             for target in targets:
                 if target.get("type") != "iframe":
