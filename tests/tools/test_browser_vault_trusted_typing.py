@@ -423,26 +423,88 @@ def test_a_password_only_step_types_nothing(tmp_path):
     assert out["success"] is True and sup.typed == []
 
 
-def test_card_values_are_never_sent_as_keystrokes(tmp_path):
-    """A card number and CVC are secrets like the password: the guarded JS write, never insert_text."""
+_CARD = [{"autocomplete": "cc-number", "formIndex": 0, "index": 0, "label": "", "name": "card", "type": "text"},
+         {"autocomplete": "cc-csc", "formIndex": 0, "index": 1, "label": "", "name": "cvc", "type": "text"}]
+CARD_NUMBER, CVC = "4111111111111111", "987"
+
+
+def _fill_card(sup, tmp_path, *, secret=None):
     from tools import browser_vault_tool
 
-    controls = [{"autocomplete": "cc-number", "formIndex": 0, "index": 0, "label": "", "name": "card", "type": "text"},
-                {"autocomplete": "cc-csc", "formIndex": 0, "index": 1, "label": "", "name": "cvc", "type": "text"}]
-    sup = _Supervisor(controls)
     store = VaultStore(base_dir=tmp_path / "vault")
     meta = store.add_item(kind="payment", label="Visa", origin="https://example.com",
-                          secret={"card_number": "4111111111111111", "exp_month": "7", "exp_year": "2029",
-                                  "cvc": "987"})
+                          secret=secret or {"card_number": CARD_NUMBER, "exp_month": "7", "exp_year": "2029", "cvc": CVC})
     with patch("agent.vault_store.get_vault_store", return_value=store), \
          patch.object(browser_vault_tool, "_ensure_supervisor", return_value=sup), \
          patch.object(browser_vault_tool, "_page_backend", return_value=None), \
          patch.object(browser_vault_tool, "_bot_desktop_browser_session", return_value=False), \
          patch.object(browser_vault_tool, "_confirm_payment_fill", return_value=True), \
          patch.object(browser_vault_tool, "_FILL_VERIFY_STABLE_S", 0):
-        out = json.loads(browser_vault_tool.browser_vault_fill(meta.id, task_id="t"))
-    assert out["success"] is True and out["filled_fields"] == 2, out
+        return json.loads(browser_vault_tool.browser_vault_fill(meta.id, task_id="t"))
+
+
+class _CardPage(_Supervisor):
+    """A card form; ``foreign_frame`` answers the card's frame probe (a rendered frame the fill cannot see into)."""
+
+    def __init__(self, controls, *, foreign_frame=False):
+        super().__init__(controls)
+        self.foreign_frame = foreign_frame
+        self.events: list[tuple[str, Any]] = []
+
+    def _answer(self, expression):
+        if "tags.includes(e.tagName)" in expression:  # _FOREIGN_FRAME_PROBE
+            return self.foreign_frame
+        if 'refused: "focus_lost"' in expression:
+            self.events.append(("focus", int(expression.split('"index": ', 1)[1].split(",", 1)[0]),
+                                "const frames = true" in expression))
+        if "filled }" in expression:
+            self.events.append(("script-write", expression.count('"index"')))
+            self.insert_command = "const insert = true;" in expression
+        return super()._answer(expression)
+
+    def insert_text(self, text, **kwargs):
+        self.events.append(("type", text))
+        return super().insert_text(text, **kwargs)
+
+
+def test_card_fields_are_typed_each_after_its_own_focus_check(tmp_path):
+    """Google Payments keeps a card written by script out of its form; only typed (or pasted) input
+    registers. Each card field is typed as trusted input, right after a focus check on that field that
+    walks same-origin frames, and the result says it was typed."""
+    sup = _CardPage(_CARD)
+    out = _fill_card(sup, tmp_path)
+    assert out["success"] is True and out["filled_fields"] == 2 and out["typed"] is True, out
+    assert sup.typed == [CARD_NUMBER, CVC]
+    keyed = [e for e in sup.events if e[0] in ("focus", "type")]
+    assert keyed == [("focus", 0, True), ("type", CARD_NUMBER), ("focus", 1, True), ("type", CVC)]
+    assert ("script-write", 2) not in sup.events
+    assert CARD_NUMBER not in json.dumps(out) and CVC not in json.dumps(out)
+
+
+def test_a_rendered_frame_the_fill_cannot_see_into_keeps_the_card_off_the_keyboard(tmp_path):
+    """A frame on another origin that is rendered could take the focus between the check and the key,
+    and the card number would be typed into it. Then nothing is typed: the card goes by the guarded
+    script write, and the result says so with a next step."""
+    sup = _CardPage(_CARD, foreign_frame=True)
+    out = _fill_card(sup, tmp_path)
+    assert out["success"] is True and out["typed"] is False and "typed" in out["next"], out
     assert sup.typed == []
+    assert ("script-write", 2) in sup.events
+    assert sup.insert_command is True  # still trusted input, through the browser's insertText command
+
+
+def test_a_two_character_year_box_is_typed_two_digits(tmp_path):
+    """The saved year is 2029; Google's YY box holds two characters. Typed (or written) as 2029 it read
+    "Year is too far into the future". The month box gets the zero-padded month."""
+    controls = [_CARD[0],
+                {"autocomplete": "cc-exp-month", "formIndex": 0, "index": 1, "label": "MM", "name": "", "type": "text",
+                 "maxLength": 2},
+                {"autocomplete": "cc-exp-year", "formIndex": 0, "index": 2, "label": "YY", "name": "", "type": "text",
+                 "maxLength": 2}]
+    sup = _CardPage(controls)
+    out = _fill_card(sup, tmp_path)
+    assert out["success"] is True and out["filled_fields"] == 3, out
+    assert sup.typed == [CARD_NUMBER, "07", "29"]
 
 
 def test_address_values_are_never_sent_as_keystrokes(tmp_path):

@@ -361,29 +361,51 @@ def _current_page_origin(task_id: str) -> Optional[str]:
         return None
 
 
-def _deep_probe(selector: str, *, rendered: bool = True) -> str:
+def _deep_probe(selector: str, *, rendered: bool = True, frames: bool = False) -> str:
     """A JS expression truthy when ``selector`` matches in the document or any open shadow root (the
     inspection and fill scripts reach shadow-root forms, so tab selection must too). With ``rendered``
     only a control the fill could use counts, by the inspection script's own visibility test: a tab
-    whose password box sits in a hidden container (an earlier step of the flow) is not a login tab."""
+    whose password box sits in a hidden container (an earlier step of the flow) is not a login tab.
+    With ``frames`` the documents of same-origin child frames count too, as the checkout fill walks
+    them (Google Payments renders its card form in one)."""
     shown = ("(e) => { const st = getComputedStyle(e); return st.display !== 'none' && st.visibility !== 'hidden'"
              " && e.getClientRects().length !== 0; }") if rendered else "() => true"
-    return ("((s, shown) => { const w = (r) => Array.from(r.querySelectorAll(s)).some(shown) || "
-            "Array.from(r.querySelectorAll('*')).some((e) => e.shadowRoot && w(e.shadowRoot)); return w(document); })("
-            + json.dumps(selector) + ", " + shown + ")")
+    inner = (" || (frames && (e.tagName === 'IFRAME' || e.tagName === 'FRAME') && (() => { try { "
+             "return e.contentWindow.location.origin === window.location.origin && w(e.contentDocument); } "
+             "catch (_) { return false; } })())")
+    return ("((s, shown, frames) => { const w = (r) => Array.from(r.querySelectorAll(s)).some(shown) || "
+            "Array.from(r.querySelectorAll('*')).some((e) => (e.shadowRoot && w(e.shadowRoot))" + inner + "); "
+            "return w(document); })(" + json.dumps(selector) + ", " + shown + ", " + ("true" if frames else "false") + ")")
 
 
 # Per kind: a JS probe that is truthy on a tab holding the form this kind fills.
 _TAB_PROBES = {
     "login": _deep_probe("input[type=password]"),
-    "payment": _deep_probe("input[autocomplete^=cc-], [name*=card i], [placeholder*=card i], [name*=cvc i], [name*=cvv i]"),
-    "address": _deep_probe("input[autocomplete^=address-], [autocomplete=postal-code], [name*=address i], [name*=zip i], [name*=postal i]"),
+    "payment": _deep_probe("input[autocomplete^=cc-], [name*=card i], [placeholder*=card i], [name*=cvc i], [name*=cvv i]",
+                           frames=True),
+    "address": _deep_probe("input[autocomplete^=address-], [autocomplete=postal-code], [name*=address i], [name*=zip i], [name*=postal i]",
+                           frames=True),
 }
 # Input.insertText types into whatever holds focus, and a frame on the page (another origin, its own
 # process) can take focus between the focus check and the keystroke. Such a page gets the JS write,
 # which addresses the stamped control itself; the focus check refuses a frame that appears later. A
 # hidden frame counts too: refusing the keystroke there costs nothing.
 _FRAME_PROBE = _deep_probe("iframe, frame, object, embed", rendered=False)
+# A card is typed (Input.insertText) so the site's own validators register it: Google Payments keeps a
+# value set by script out of its form. Its card form sits in a same-origin child frame, and the page
+# always holds hidden frames of other Google origins, so the login rule (no frame at all) would never
+# let a card be typed there. A card is typed unless a frame that could take the focus is on the page:
+# one the fill cannot see into (another origin, an <object> or <embed>) that is rendered. Same-origin
+# frames are searched the same way, and a frame with no box (display: none) cannot hold focus. The
+# focus check before every key (``build_focus_js(frames=True)``) applies the same rule.
+_FOREIGN_FRAME_PROBE = (
+    "(() => { const tags = ['IFRAME', 'FRAME', 'OBJECT', 'EMBED']; "
+    "const same = (e) => { if (e.tagName !== 'IFRAME' && e.tagName !== 'FRAME') return null; try { "
+    "return e.contentWindow.location.origin === window.location.origin ? e.contentDocument : null; } "
+    "catch (_) { return null; } }; "
+    "const w = (r) => Array.from(r.querySelectorAll('*')).some((e) => (e.shadowRoot && w(e.shadowRoot)) || "
+    "(tags.includes(e.tagName) && (same(e) ? w(same(e)) : e.getClientRects().length !== 0))); "
+    "return w(document); })()")
 
 
 def _focus_bound_origin(task_id: str, origins: str | tuple[str, ...], kind: str) -> Optional[_CheckedPage]:
@@ -849,8 +871,8 @@ def _single_unclassified_box(raw_controls: list[dict[str, Any]], form: Optional[
 
 def _trusted_typing_fill(supervisor: Any, task_id: str, type_fills: list[dict[str, Any]],
                          js_fills: list[dict[str, Any]], page_origin: str, nonce: str,
-                         secret: dict[str, Any]) -> dict[str, Any]:
-    """Fill a login's identifier with CDP TRUSTED typing (``Input.insertText``).
+                         secret: dict[str, Any], *, frames: bool = False) -> dict[str, Any]:
+    """Fill a login's identifier, or a card's text fields, with CDP TRUSTED typing (``Input.insertText``).
 
     A framework-controlled input (React/Vue/MUI) accepts a trusted input event and rejects a
     JS value write: the page sees the same ``input`` event a human keystroke produces.
@@ -863,6 +885,9 @@ def _trusted_typing_fill(supervisor: Any, task_id: str, type_fills: list[dict[st
 
     ``js_fills`` (the password, ``select`` / checkbox / radio controls) go by the guarded JS write
     (``build_fill_js``) on their stamped controls, never by keystroke.
+
+    ``frames=True`` (a card): the fields may sit in a same-origin child frame of the bound page, and
+    every script of the fill walks those frames (``build_focus_js`` follows focus into them).
 
     Returns ``{"ok": True, "filled": n, "landed": n, "reverted": n}`` or
     ``{"ok": False, "success": False, "error_type": ..., "error": ...}``.
@@ -936,7 +961,7 @@ def _trusted_typing_fill(supervisor: Any, task_id: str, type_fills: list[dict[st
     filled = 0
     # The password and non-text controls (select, checkbox, radio) go by the JS write.
     if js_fills:
-        js_result = _script(build_fill_js(js_fills, expected_origin=page_origin, nonce=nonce))
+        js_result = _script(build_fill_js(js_fills, expected_origin=page_origin, nonce=nonce, frames=frames))
         if not isinstance(js_result, dict):
             return _abort("fill_unverified", "The page could not be written to; nothing was filled.")
         if js_result.get("refused") == "origin_changed":
@@ -952,7 +977,8 @@ def _trusted_typing_fill(supervisor: Any, task_id: str, type_fills: list[dict[st
         Returns ``None`` when the field holds exactly the value we typed, or a finished refusal.
         """
         def _verify() -> Any:
-            return _script(build_fill_verify_js([f], nonce=nonce, expected_origin=page_origin, unstamp=False))
+            return _script(build_fill_verify_js([f], nonce=nonce, expected_origin=page_origin, unstamp=False,
+                                                frames=frames))
 
         def _holds(checked: Any) -> bool:
             return (isinstance(checked, dict)
@@ -963,7 +989,7 @@ def _trusted_typing_fill(supervisor: Any, task_id: str, type_fills: list[dict[st
             return _assert_focus(refocus=refocus) or _insert(text, last["document"])
 
         def _assert_focus(*, refocus: bool = True) -> Optional[dict[str, Any]]:
-            focus = _script(build_focus_js([f], nonce, expected_origin=page_origin, refocus=refocus))
+            focus = _script(build_focus_js([f], nonce, expected_origin=page_origin, refocus=refocus, frames=frames))
             if isinstance(focus, dict) and focus.get("focused") == f["index"]:
                 return None
             if isinstance(focus, dict) and focus.get("refused") == "frame_on_page":
@@ -997,7 +1023,7 @@ def _trusted_typing_fill(supervisor: Any, task_id: str, type_fills: list[dict[st
         # the way a person does, then read it back again.
         # Focus is asserted before EVERY key: a page can move it after the first one, and the rest
         # of the value would land in whatever took it. Only the first key may (re)focus the field.
-        _script(build_clear_js([f], nonce, expected_origin=page_origin))
+        _script(build_clear_js([f], nonce, expected_origin=page_origin, frames=frames))
         for position, char in enumerate(str(f["value"])):
             aborted = _focused_insert(char, refocus=position == 0)
             if aborted:
@@ -1059,7 +1085,7 @@ def _typing_channel(task_id: str) -> tuple[Any, Any, Any]:
 
 
 def _js_write(task_id: str, fills: list[dict[str, Any]], page_origin: str, nonce: str,
-              secret: dict[str, str]) -> dict[str, Any]:
+              secret: dict[str, str], *, frames: bool = False, insert: bool = False) -> dict[str, Any]:
     """Write the fields with the JS fill script (no CDP channel: page/plugin backends).
 
     Returns ``{"success": True}`` or a refusal dict ready to be serialised: the caller does not have
@@ -1068,7 +1094,8 @@ def _js_write(task_id: str, fills: list[dict[str, Any]], page_origin: str, nonce
     from agent.vault_login_classifier import build_fill_js
     from agent.vault_store import scrub_secret_from_text
 
-    fill_result = _eval_js_secret(task_id, build_fill_js(fills, expected_origin=page_origin, nonce=nonce))
+    fill_result = _eval_js_secret(task_id, build_fill_js(fills, expected_origin=page_origin, nonce=nonce,
+                                                          frames=frames, insert=insert))
     if not fill_result.get("success"):
         out = {"success": False, "error": scrub_secret_from_text(str(fill_result.get("error") or "fill failed"), secret)}
         if fill_result.get("error_type"):
@@ -1089,7 +1116,8 @@ def _js_write(task_id: str, fills: list[dict[str, Any]], page_origin: str, nonce
     return {"success": True}
 
 
-def _read_back(task_id: str, fills: list[dict[str, Any]], nonce: str, page_origin: str) -> dict[str, Any]:
+def _read_back(task_id: str, fills: list[dict[str, Any]], nonce: str, page_origin: str, *,
+               frames: bool = False) -> dict[str, Any]:
     """Poll the filled controls until the page has kept every value for ``_FILL_VERIFY_STABLE_S``.
 
     A miss resets the window; a fill that has not landed in full by ``_FILL_VERIFY_CEILING_S`` is
@@ -1111,7 +1139,7 @@ def _read_back(task_id: str, fills: list[dict[str, Any]], nonce: str, page_origi
     while True:
         time.sleep(_FILL_VERIFY_INTERVAL_S)
         verify = _eval_js_secret(task_id, build_fill_verify_js(fills, nonce=nonce, expected_origin=page_origin,
-                                                               unstamp=False))
+                                                               unstamp=False, frames=frames))
         moved = _channel_refusal(verify)
         if moved is not None:
             return moved
@@ -1164,7 +1192,10 @@ def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, eff
     from agent.vault_store import ADDRESS_FIELDS, PAYMENT_FIELDS, scrub_secret_from_text
 
     # ── Inspect + classify page controls ────────────────────────────────────
-    inspect = _eval_js(effective_task_id, build_inspection_js(nonce))
+    # A card or address form can sit in a same-origin child frame of the bound page (Google Payments):
+    # a checkout fill walks those frames, a login never does.
+    frames = meta.kind != "login"
+    inspect = _eval_js(effective_task_id, build_inspection_js(nonce, frames=frames))
     if not inspect.get("success"):
         return json.dumps(
             {"success": False, "error": f"Could not inspect page inputs: {inspect.get('error', 'eval failed')}"}
@@ -1219,37 +1250,45 @@ def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, eff
     for value in (secret.values() if meta.kind == "payment" else [secret.get("password", "")]):
         register_vault_redaction_value(value)
 
-    # Trusted typing (CDP ``Input.insertText``) types the identifier when the task's CDP supervisor
-    # is available: a controlled input (React/Vue/MUI) accepts a trusted input event and rejects a
-    # JS value write. ``Input.insertText`` types into whatever holds focus, so the focus is
+    # Trusted typing (CDP ``Input.insertText``) types the identifier and the card's text fields when
+    # the task's CDP supervisor is available: a controlled input (React/Vue/MUI) accepts a trusted
+    # input event and rejects a JS value write, and Google Payments keeps a card written by script
+    # out of its form. ``Input.insertText`` types into whatever holds focus, so the focus is
     # asserted immediately before every single keystroke (build_focus_js) and the value is read
     # back after it. A page backend (plugin browser) has no CDP channel: that path stays on JS.
     supervisor, insert_text, page_backend = _typing_channel(effective_task_id)
     # The trusted path types into the SUPERVISOR's page: only use it when that page is the page the
-    # inspection stamped (no plugin page backend in front of it).
+    # inspection stamped (no plugin page backend in front of it), and only with no frame on the page
+    # that could take the focus between the check and the key: for a login any frame at all, for a
+    # card a rendered frame the fill cannot see into (see ``_FOREIGN_FRAME_PROBE``).
+    frame_probe = _FOREIGN_FRAME_PROBE if meta.kind == "payment" else _FRAME_PROBE
     trusted = (bool(callable(insert_text)) and page_backend is None
-               and _eval_js(effective_task_id, _FRAME_PROBE).get("result") is not True)
-    # Only a login's identifier is typed: Input.insertText lands wherever focus is when the browser
-    # processes it, and a frame inside a closed shadow root (which no page script can see) can take
-    # focus after the check. The password, card and address values go by the guarded JS write,
-    # which addresses the stamped control itself; an address is bound to its site like a card.
+               and _eval_js(effective_task_id, frame_probe).get("result") is not True)
+    # Typed: a login's identifier and a card's text fields. The password goes by the guarded JS write,
+    # which addresses the stamped control itself (Input.insertText lands wherever focus is when the
+    # browser processes it, and a frame inside a closed shadow root, which no page script can see, can
+    # take focus after the check); so do an address and every select, checkbox and radio.
     type_fills = [f for f in fills
                   if f["index"] in type_by_index
                   and type_by_index[f["index"]] not in ("select", "checkbox", "radio")
-                  and meta.kind == "login" and f.get("token") != "current-password"]
+                  and ((meta.kind == "login" and f.get("token") != "current-password") or meta.kind == "payment")]
     js_fills = [f for f in fills if f not in type_fills]
 
-    if trusted and type_fills:
+    typed_input = bool(trusted and type_fills)
+    if typed_input:
         typed = _trusted_typing_fill(supervisor, effective_task_id, type_fills, js_fills,
-                                     page_origin, nonce, secret)
+                                     page_origin, nonce, secret, frames=frames)
         if not typed.get("ok"):
             return json.dumps({k: v for k, v in typed.items() if k != "ok"})
     else:
-        written = _js_write(effective_task_id, fills, page_origin, nonce, secret)
+        # A card that is not typed still goes in as trusted input where the browser allows it: the
+        # script write uses the browser's insertText command on each focused field (``insert``).
+        written = _js_write(effective_task_id, fills, page_origin, nonce, secret, frames=frames,
+                            insert=meta.kind == "payment")
         if not written.get("success"):
             return json.dumps(written)
 
-    checked = _read_back(effective_task_id, fills, nonce, page_origin)
+    checked = _read_back(effective_task_id, fills, nonce, page_origin, frames=frames)
     if not checked.get("success"):
         return json.dumps(checked)
     landed = int(checked["landed"])
@@ -1264,6 +1303,13 @@ def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, eff
         out["next"] = _login_next(meta, identifier_filled=bool(identifier_fill))
     if meta.kind != "login":
         out["fields"] = sorted(f["token"] for f in fills)  # which controls were targeted, never the values
+    if meta.kind == "payment":
+        # Typed as trusted input, or written by script (no CDP channel, or a frame that could take the
+        # focus is on the page): a site that ignores a value written by script still shows it empty.
+        out["typed"] = typed_input
+        if not typed_input:
+            out["next"] = ("The card was written in the page, not typed. If the site still reports the fields "
+                           "empty or invalid, ask the user to type or paste the card details themselves.")
     return json.dumps(out)
 
 
