@@ -354,6 +354,75 @@ class CDPSupervisor(DialogSupervisionMixin, FrameTrackingMixin):
             return _fail(f"Input.insertText failed: {response['error']}")
         return {"ok": True}
 
+    def page_frames(self, session_id: str, *, timeout: float = 5.0) -> dict[str, Any]:
+        """Every frame of the page on ``session_id`` as the BROWSER lists it, whatever its scripts can see.
+
+        A page script cannot see a frame inside a closed shadow root; the browser can. The vault types a
+        card only when the page's scripts account for every frame that could take the focus, so it
+        compares this listing with what its own walk found. Two sources, because neither has them all:
+        ``Page.getFrameTree`` on the page session lists the frames in the page's process (the top frame,
+        same-origin and same-site frames, at every depth), and ``Target.getTargets`` lists the frames in
+        other processes (``type`` iframe) with the frame they hang from (``parentFrameId``, which Chrome
+        reports for iframe targets); only those hanging from a frame of this page count, and a browser
+        that leaves ``parentFrameId`` out gets no listing at all. A frame inside an out-of-process frame is that frame's
+        business: the vault never looks into one.
+
+        Returns ``{"ok": True, "main": <top frame id>, "frames": [{"id", "parent", "origin", "oopif"}]}``
+        (the top frame has ``parent`` None; an out-of-process frame's ``origin`` is read from its URL)
+        or ``{"ok": False, "error", "code"?}``; ``session_changed`` once the supervisor moved off
+        ``session_id``. Never raises.
+        """
+        loop = self._loop
+        if loop is None or not loop.is_running():
+            return _fail("supervisor loop is not running")
+        with self._state_lock:
+            active, current = self._active, self._page_session_id
+        if not active:
+            return _fail("supervisor is not active")
+        if not session_id or session_id != current:
+            return _fail(_SESSION_CHANGED, code="session_changed")
+
+        async def _list() -> dict[str, Any]:
+            from agent.vault_store import normalize_origin
+
+            tree = (await self._cdp("Page.getFrameTree", session_id=session_id, timeout=timeout)
+                    ).get("result", {}).get("frameTree") or {}
+            main = (tree.get("frame") or {}).get("id")
+            if not main:
+                return _fail("the page reported no frame tree")
+            frames: list[dict[str, Any]] = []
+            stack: list[tuple[dict[str, Any], Optional[str]]] = [(tree, None)]
+            while stack:
+                node, parent = stack.pop()
+                frame = node.get("frame") or {}
+                if frame.get("id"):
+                    frames.append({"id": frame["id"], "parent": parent, "origin": str(frame.get("securityOrigin") or ""),
+                                   "oopif": False})
+                stack.extend((child, frame.get("id")) for child in node.get("childFrames") or [])
+            local = {f["id"] for f in frames}
+            targets = (await self._cdp("Target.getTargets", timeout=timeout)).get("result", {}).get("targetInfos", [])
+            for target in targets:
+                if target.get("type") != "iframe":
+                    continue
+                if "parentFrameId" not in target:
+                    # A browser that does not name the frame an out-of-process frame hangs from cannot say
+                    # whether it is on this page: no listing (the vault then types nothing).
+                    return _fail("the browser does not name the parent frame of its out-of-process frames")
+                if target["parentFrameId"] not in local:
+                    continue
+                try:
+                    origin = normalize_origin(str(target.get("url") or ""))
+                except Exception:  # health: allow BLE001 -- about:blank, data: and the like have no origin
+                    origin = ""
+                frames.append({"id": target.get("targetId"), "parent": target["parentFrameId"], "origin": origin,
+                               "oopif": True})
+            return {"ok": True, "main": main, "frames": frames}
+
+        try:
+            return _schedule(_list(), loop, timeout=timeout * 2 + 1)
+        except Exception as exc:  # health: allow BLE001 -- the caller fails closed on any failure
+            return _err(exc)
+
     def set_driven_target(self, target_id: Optional[str]) -> None:
         """Record the CDP target the task's browser_exec session drives (None: unknown)."""
         with self._state_lock:

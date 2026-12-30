@@ -202,23 +202,73 @@ def classify_checkout_control(control: LoginControl) -> Optional[ClassifiedLogin
     return None
 
 
+def _expiry_words(control: LoginControl) -> set[str]:
+    """The words of a control's name and label: ``MM/YY`` reads as ``{"mm", "yy"}``, ``MMYY`` as ``{"mmyy"}``."""
+    return set(_normalize_text(" ".join(part for part in (control.name, control.label) if part)).split())
+
+
+def _format_expiry(token: str, control: LoginControl, month: str, year: str) -> str:
+    """The expiry value in the form ``control`` takes, from the saved month and year.
+
+    A field that holds two characters (``maxlength`` 2 or 3) or says ``YY`` gets a two-digit year: a
+    four-digit year typed into it is cut to ``20`` or, written by script past the limit, rejected as
+    "too far into the future". A field that says ``YYYY`` gets four digits. A month box that holds two
+    characters, says ``MM`` or is a ``<select>`` gets the zero-padded month (``07``, which also names
+    an option ``7``). A combined field gets ``MM/YY``, ``MM/YYYY`` when it says ``YYYY`` (and has room),
+    ``MMYYYY`` when it says so, or ``MMYY`` when it holds four characters or says ``MMYY``. A year field
+    that says nothing gets the year as saved, as before, or four digits when it holds exactly four.
+    """
+    words = _expiry_words(control)
+    limit = control.max_length
+    m2 = month.zfill(2) if month.isdigit() and len(month) <= 2 else month
+    if not year.isdigit() or len(year) not in (2, 4):
+        y4 = y2 = year
+    else:
+        y4 = year if len(year) == 4 else "20" + year
+        y2 = y4[-2:]
+    if token == "cc-exp-month":
+        return m2 if limit == 2 or "mm" in words or control.type == "select" else month
+    if token == "cc-exp-year":
+        if limit is not None and limit < 4:
+            return y2
+        if "yyyy" in words or "mmyyyy" in words:
+            return y4
+        if "yy" in words or "mmyy" in words:
+            return y2
+        return y4 if limit == 4 else year
+    # cc-exp
+    if "mmyyyy" in words:
+        return m2 + y4 if limit is None or limit >= 6 else m2 + y2  # no separator either way
+    if limit == 4 or "mmyy" in words:
+        return m2 + y2
+    if ("yyyy" in words or "mmyyyy" in words) and (limit is None or limit >= 7):
+        return f"{m2}/{y4}"
+    return f"{m2}/{y2}"
+
+
 def select_checkout_fills(classified: list[ClassifiedLoginControl], secret: dict[str, str],
                           field_tokens: dict[str, str]) -> list[dict[str, Any]]:
     """Map a payment/address secret payload onto the best control per autocomplete token.
 
     ``field_tokens`` is ``PAYMENT_FIELDS`` / ``ADDRESS_FIELDS`` (agent/vault_store.py). A combined
-    ``cc-exp`` control gets ``MM/YY`` from exp_month + exp_year and then suppresses the separate
-    month/year fills. Returns ``[{"index", "token", "value"}]``: one control per token, highest
-    score then DOM order.
+    ``cc-exp`` control gets the month and year in the form it takes (``MM/YY`` by default, see
+    ``_format_expiry``) and then suppresses the separate month/year fills; separate month and year
+    controls get them in their own form too (a ``YY`` box gets two digits). Returns
+    ``[{"index", "token", "value"}]``: one control per token, highest score then DOM order.
     """
     values: dict[str, str] = {tok: secret[f] for f, tok in field_tokens.items() if secret.get(f)}
-    if "cc-exp-month" in values and "cc-exp-year" in values:
-        values["cc-exp"] = f"{values['cc-exp-month'].zfill(2)}/{values['cc-exp-year'][-2:]}"
+    expiry = ("cc-exp-month" in values and "cc-exp-year" in values) and (
+        str(values["cc-exp-month"]).strip(), str(values["cc-exp-year"]).strip())
+    if expiry:
+        values["cc-exp"] = ""  # formatted for the control that takes it
     fills: list[dict[str, Any]] = []
     for token, value in values.items():
         candidates = sorted((c for c in classified if c.token == token), key=lambda c: (-c.score, c.control.index))
         if candidates:
-            fills.append({"index": candidates[0].control.index, "token": token, "value": value})
+            best = candidates[0].control
+            if expiry and token in ("cc-exp", "cc-exp-month", "cc-exp-year"):
+                value = _format_expiry(token, best, *expiry)
+            fills.append({"index": best.index, "token": token, "value": value})
     if any(f["token"] == "cc-exp" for f in fills):
         fills = [f for f in fills if f["token"] not in ("cc-exp-month", "cc-exp-year")]
     return fills
@@ -251,8 +301,49 @@ def build_otp_fills(otp_controls: list[ClassifiedLoginControl], code: str) -> li
     return [{"index": best.control.index, "token": "one-time-code", "value": code}]
 
 
-def build_inspection_js(nonce: str) -> str:
-    return _LOGIN_CONTROL_INSPECTION_JS_TEMPLATE.replace("__NONCE__", json.dumps(nonce))
+# Same-origin child frames. Google Payments (and other embedded checkouts) render the card form in an
+# iframe of the bound origin inside the bound page: a script that stops at the top document finds no
+# card field. A checkout fill (``frames=True``) therefore also walks into a child frame whose own
+# origin is exactly the page's (``location`` is unforgeable, so a frame cannot claim another origin),
+# and only into such a frame: a cross-origin frame's document is out of reach, and a frame on the same
+# site under another origin (a subdomain) is not walked either. Each script that carries a value or
+# decides where one is typed asserts the TOP page's origin first (``_ORIGIN_GUARD_JS``), so every frame
+# it walks is on the bound origin and inside the bound page (inspection and stamp removal carry no
+# value). A login never walks frames.
+_SAME_ORIGIN_DOCUMENT_JS = """  const sameOriginDocument = (e) => {
+    if (e.tagName !== "IFRAME" && e.tagName !== "FRAME") return null;
+    try {
+      const w = e.contentWindow;
+      return w && w.location.origin === window.location.origin ? e.contentDocument : null;
+    } catch (_) { return null; }  // another origin: reading its location throws
+  };"""
+
+# The document and every open shadow root (and, with frames, every same-origin child frame's document
+# and its shadow roots) the controls of one operation can live in.
+_ROOTS_JS = """__SAME_ORIGIN_DOCUMENT__
+  const frames = __FRAMES__;
+  const roots = [];
+  (function walk(root) {
+    roots.push(root);
+    for (const e of root.querySelectorAll("*")) {
+      if (e.shadowRoot) walk(e.shadowRoot);
+      const inner = frames ? sameOriginDocument(e) : null;
+      if (inner) walk(inner);
+    }
+  })(document);"""
+
+
+def _roots_js(frames: bool) -> str:
+    return (_ROOTS_JS.replace("__SAME_ORIGIN_DOCUMENT__", _SAME_ORIGIN_DOCUMENT_JS)
+            .replace("__FRAMES__", "true" if frames else "false"))
+
+
+def build_inspection_js(nonce: str, *, frames: bool = False) -> str:
+    """``frames=True`` (a checkout fill) also inspects the controls of same-origin child frames; see
+    ``_SAME_ORIGIN_DOCUMENT_JS``. Controls are numbered across the page and those frames in one walk."""
+    return (_LOGIN_CONTROL_INSPECTION_JS_TEMPLATE.replace("__NONCE__", json.dumps(nonce))
+            .replace("__SAME_ORIGIN_DOCUMENT__", _SAME_ORIGIN_DOCUMENT_JS)
+            .replace("__FRAMES__", "true" if frames else "false"))
 
 
 _LOGIN_CONTROL_INSPECTION_JS_TEMPLATE = """(() => {
@@ -264,11 +355,15 @@ _LOGIN_CONTROL_INSPECTION_JS_TEMPLATE = """(() => {
   // would leave its controls ungrouped (formIndex null) and merge split OTP boxes across forms.
   const elements = [];
   const forms = [];
+__SAME_ORIGIN_DOCUMENT__
+  const frames = __FRAMES__;
   (function walk(root) {
     for (const e of root.querySelectorAll("*")) {
       if (e.tagName === "INPUT" || e.tagName === "SELECT") elements.push(e);
       else if (e.tagName === "FORM") forms.push(e);
       if (e.shadowRoot) walk(e.shadowRoot);
+      const inner = frames ? sameOriginDocument(e) : null;
+      if (inner) walk(inner);
     }
   })(document);
   elements.forEach((element, index) => element.setAttribute("data-hermes-vault-slot-" + nonce, String(index)));
@@ -305,7 +400,8 @@ _LOGIN_CONTROL_INSPECTION_JS_TEMPLATE = """(() => {
 })()"""
 
 
-def build_fill_js(fills: list[dict[str, Any]], expected_origin: str, nonce: str = "") -> str:
+def build_fill_js(fills: list[dict[str, Any]], expected_origin: str, nonce: str = "", *,
+                  frames: bool = False, insert: bool = False) -> str:
     """Build a JS expression that fills the selected controls and reports only a count. The
     returned expression never echoes the values back.
 
@@ -317,11 +413,19 @@ def build_fill_js(fills: list[dict[str, Any]], expected_origin: str, nonce: str 
     requires ``type=password``; ``<select>`` controls (country, state, expiry month) match an option by value or visible text. The stamps stay
     for the read-back; every caller removes them afterwards (``build_unstamp_js``) so later
     model-driven DOM reads cannot address the filled controls deterministically.
+    ``frames=True`` (a checkout fill) also reaches controls in same-origin child frames.
+    ``insert=True`` (a card the fill could not type) writes each text field with the browser's own
+    ``insertText`` editing command on the focused field: the page sees a trusted ``input`` event, as
+    from a paste, where a value set by script and a synthetic event are ignored by some forms (Google
+    Payments). It runs inside this script, right after the field takes focus in its own document, so
+    nothing can move the focus in between; a field it did not reach gets the value setter as before.
     """
     payload = json.dumps(
         [{"index": f["index"], "token": f.get("token", "current-password"), "value": f["value"]} for f in fills]
     )
-    return (_guarded(_FILL_JS_TEMPLATE, expected_origin).replace("__OPTION_MATCH__", _OPTION_MATCH_JS)
+    return (_guarded(_FILL_JS_TEMPLATE, expected_origin).replace("__ROOTS__", _roots_js(frames))
+            .replace("__INSERT__", "true" if insert else "false")
+            .replace("__OPTION_MATCH__", _OPTION_MATCH_JS)
             .replace("__FILLS__", payload).replace("__NONCE__", json.dumps(nonce)))
 
 
@@ -355,9 +459,13 @@ def _guarded(template: str, expected_origin: str) -> str:
 # option this matches; the read-back accepts the selected option only if it matches too, so the two
 # can never disagree about what "the right option" is.
 _OPTION_MATCH_JS = """  const norm = (t) => String(t || "").trim().toLowerCase();
-  const optionMatches = (o, value) => {
+  const optionMatches = (o, value, token) => {
     const want = norm(value);
-    return [o.value, o.textContent].some((t) => norm(t) === want || norm(t) === want.replace(/^0/, ""));
+    // An expiry year list may name 2029 as "29", or 29 as "2029".
+    const year = token === "cc-exp-year" && /^\\d{2}(\\d{2})?$/.test(want)
+      ? (want.length === 4 ? want.slice(2) : "20" + want) : null;
+    return [o.value, o.textContent].some((t) => norm(t) === want || norm(t) === want.replace(/^0/, "")
+      || (year !== null && norm(t) === year));
   };"""
 
 
@@ -365,14 +473,11 @@ _FILL_JS_TEMPLATE = """(() => {
 __ORIGIN_GUARD__
   const fills = __FILLS__;
   const nonce = __NONCE__;
+  const insert = __INSERT__;
   const slot = "data-hermes-vault-slot-" + nonce;
   // Stamped controls may live inside a shadow root (see the inspection script's walk): collect the
   // document and every open shadow root once, then look each stamp up in those roots.
-  const roots = [];
-  (function walk(root) {
-    roots.push(root);
-    for (const e of root.querySelectorAll("*")) if (e.shadowRoot) walk(e.shadowRoot);
-  })(document);
+__ROOTS__
   const find = (selector) => roots.flatMap((r) => Array.from(r.querySelectorAll(selector)));
   let filled = 0;
 __OPTION_MATCH__
@@ -381,18 +486,35 @@ __OPTION_MATCH__
     if (!el || (f.token === "current-password" && el.type !== "password")) continue;
     try {
       if (el.tagName === "SELECT") {
-        const opt = Array.from(el.options).find((o) => optionMatches(o, f.value));
+        const opt = Array.from(el.options).find((o) => optionMatches(o, f.value, f.token));
         if (opt) { el.value = opt.value; el.dispatchEvent(new Event("change", { bubbles: true, composed: true })); filled += 1; }
         continue;
       }
       el.focus();
-      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value");
-      // one-time-code split into single-character boxes: f.value is the slice for THIS box (see build_otp_fills)
-      if (setter && setter.set) { setter.set.call(el, f.value); } else { el.value = f.value; }
-      // composed: a component listening on its shadow host must see the value change too.
-      // data: is what a framework-controlled input reads. React/Vue ignore an InputEvent without it
-      // and leave their own state empty, which reads as a filled DOM field the page still rejects.
-      el.dispatchEvent(new InputEvent("input", { bubbles: true, composed: true, data: f.value, inputType: "insertText" }));
+      // The browser's own editing command, on the field that holds focus in its document (a shadow
+      // root's or a frame's): a trusted input event. Checked and run in this one synchronous script.
+      const doc = el.ownerDocument;
+      const holder = el.getRootNode ? el.getRootNode() : doc;
+      let inserted = false;
+      if (insert && el.tagName === "INPUT" && doc && typeof doc.execCommand === "function" && holder.activeElement === el) {
+        try {
+          // Emptied first (no event: the command's input event then carries the whole value), so an
+          // old value the selection did not cover cannot stay beside the new one.
+          const empty = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value");
+          if (empty && empty.set) empty.set.call(el, ""); else el.value = "";
+          el.select();  // a select handler can move the focus: check again right before the command
+          inserted = holder.activeElement === el && doc.execCommand("insertText", false, f.value) && el.value.length > 0;
+        } catch (e) { inserted = false; }
+      }
+      if (!inserted) {
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value");
+        // one-time-code split into single-character boxes: f.value is the slice for THIS box (see build_otp_fills)
+        if (setter && setter.set) { setter.set.call(el, f.value); } else { el.value = f.value; }
+        // composed: a component listening on its shadow host must see the value change too.
+        // data: is what a framework-controlled input reads. React/Vue ignore an InputEvent without it
+        // and leave their own state empty, which reads as a filled DOM field the page still rejects.
+        el.dispatchEvent(new InputEvent("input", { bubbles: true, composed: true, data: f.value, inputType: "insertText" }));
+      }
       el.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
       if (el.value.length > 0) filled += 1;
     } catch (e) { /* skip */ }
@@ -404,7 +526,7 @@ __OPTION_MATCH__
 
 
 def build_fill_verify_js(fills: list[dict[str, Any]], nonce: str = "", *, expected_origin: str,
-                         unstamp: bool = True) -> str:
+                         unstamp: bool = True, frames: bool = False) -> str:
     """Build a JS expression that reads the filled controls back and removes the inspection stamps.
 
     It carries every expected value (the password too), so it opens with the fill script's origin
@@ -430,13 +552,14 @@ def build_fill_verify_js(fills: list[dict[str, Any]], nonce: str = "", *, expect
     payload = json.dumps(
         [{"index": f["index"], "token": f.get("token", "current-password"), "value": f["value"]} for f in fills]
     )
-    return (_guarded(_VERIFY_JS_TEMPLATE, expected_origin).replace("__OPTION_MATCH__", _OPTION_MATCH_JS)
+    return (_guarded(_VERIFY_JS_TEMPLATE, expected_origin).replace("__ROOTS__", _roots_js(frames))
+            .replace("__OPTION_MATCH__", _OPTION_MATCH_JS)
             .replace("__FILLS__", payload).replace("__NONCE__", json.dumps(nonce))
             .replace("__UNSTAMP__", "true" if unstamp else "false"))
 
 
 def build_focus_js(fills: list[dict[str, Any]], nonce: str = "", *, expected_origin: str,
-                   refocus: bool = True) -> str:
+                   refocus: bool = True, frames: bool = False) -> str:
     """Build a JS expression that focuses ONE stamped field and asserts it really holds focus.
 
     ``Input.insertText`` types into whatever element currently has focus, so the caller MUST
@@ -452,7 +575,14 @@ def build_focus_js(fills: list[dict[str, Any]], nonce: str = "", *, expected_ori
     keystroke goes wherever focus is, so focus is only vouched for on ``expected_origin``.
 
     Takes the same ``fills`` shape as :func:`build_fill_js` but is meant for exactly one field, and
-    never a password: secrets go by :func:`build_fill_js` on their stamped control, not by keystroke.
+    never a password: a password goes by :func:`build_fill_js` on its stamped control, not by keystroke.
+
+    ``frames=True`` (a card fill, typed so the site's own validators register it): the field may sit
+    in a same-origin child frame, and focus is followed into such frames as it is into shadow roots.
+    Only a frame that could take the focus refuses then: a rendered frame the script cannot see into
+    (another origin, ``<object>``, ``<embed>``, ``<fencedframe>``). A same-origin frame is searched instead
+    (a frame inside it is checked the same way), and a frame that is not rendered (``display: none``)
+    cannot hold focus.
     Returns (by value): ``{"focused": <index>}`` or
     ``{"refused": "focus_lost", "tag": <tag>, "found": <active tag or null>}`` /
     ``{"refused": "not_found"}`` / ``{"refused": "origin_changed"}`` /
@@ -461,7 +591,8 @@ def build_focus_js(fills: list[dict[str, Any]], nonce: str = "", *, expected_ori
     payload = json.dumps(
         [{"index": f["index"], "token": f.get("token", "current-password")} for f in fills]
     )
-    return (_guarded(_FOCUS_JS_TEMPLATE, expected_origin).replace("__FILLS__", payload).replace("__NONCE__", json.dumps(nonce))
+    return (_guarded(_FOCUS_JS_TEMPLATE, expected_origin).replace("__ROOTS__", _roots_js(frames))
+            .replace("__FILLS__", payload).replace("__NONCE__", json.dumps(nonce))
             .replace("__REFOCUS__", "true" if refocus else "false"))
 
 
@@ -472,23 +603,37 @@ __ORIGIN_GUARD__
   const slot = "data-hermes-vault-slot-" + nonce;
   const f = fills[0];
   if (!f) return { __proto__: null, refused: "not_found" };
-  const roots = [];
-  (function walk(root) {
-    roots.push(root);
-    for (const e of root.querySelectorAll("*")) if (e.shadowRoot) walk(e.shadowRoot);
-  })(document);
+__ROOTS__
   const find = (selector) => roots.flatMap((r) => Array.from(r.querySelectorAll(selector)));
   const el = find("[" + slot + '="' + f.index + '"]')[0];
   if (!el) return { __proto__: null, refused: "not_found" };
   // Selecting the field's text makes the next Input.insertText replace a prefilled value, not prefix it.
   if (__REFOCUS__) { try { el.focus(); el.select(); } catch (e) { /* focus can throw on a detached node */ } }
   let active = document.activeElement;
-  while (active && active.shadowRoot && active.shadowRoot.activeElement) active = active.shadowRoot.activeElement;
+  for (;;) {
+    if (active && active.shadowRoot && active.shadowRoot.activeElement) { active = active.shadowRoot.activeElement; continue; }
+    // A focused same-origin frame reports its <iframe> as the active element; its document says what is focused.
+    const inner = frames && active ? sameOriginDocument(active) : null;
+    if (inner && inner.activeElement) { active = inner.activeElement; continue; }
+    break;
+  }
   if (active !== el) return { __proto__: null, refused: "focus_lost", tag: el.tagName, found: active ? active.tagName : null };
   // A frame runs in its own process and can take focus between this check and the keystroke, which
-  // Input.insertText then types into the frame's document: another origin.
-  const frameTags = ["IFRAME", "FRAME", "OBJECT", "EMBED"];
-  if (find("*").some((e) => frameTags.includes(e.tagName))) return { __proto__: null, refused: "frame_on_page" };
+  // Input.insertText then types into the frame's document: another origin. With frames, a same-origin
+  // frame is searched the same way and a frame with no box (display: none) cannot take focus; every
+  // other frame still refuses. Walked afresh, after the focus call: a focus handler can add a frame.
+  // (A frame in a closed shadow root is out of every page script's sight: the card fill compares the
+  // browser's own frame listing with what the scripts see before each field, ``_card_frames_clear``.)
+  const frameTags = ["IFRAME", "FRAME", "OBJECT", "EMBED", "FENCEDFRAME"];
+  const rendered = (e) => typeof e.getClientRects !== "function" || e.getClientRects().length !== 0;
+  const mayTakeFocus = (r) => Array.from(r.querySelectorAll("*")).some((e) => {
+    if (e.shadowRoot && mayTakeFocus(e.shadowRoot)) return true;
+    if (!frameTags.includes(e.tagName)) return false;
+    if (!frames) return true;
+    const inner = sameOriginDocument(e);
+    return inner ? mayTakeFocus(inner) : rendered(e);
+  });
+  if (mayTakeFocus(document)) return { __proto__: null, refused: "frame_on_page" };
   return { __proto__: null, focused: f.index };
 })()"""
 
@@ -510,12 +655,11 @@ def build_unstamp_js(nonce: str) -> str:
 
     Every operation removes its own stamps when it ends (a read-back, enter_code, an abort): a stamp
     left behind would let a later read address the control the fill just targeted. Another
-    operation's stamps on the same tab are left alone: it is still using them.
+    operation's stamps on the same tab are left alone: it is still using them. Same-origin child
+    frames are always swept: a checkout fill stamps there, and removing a stamp is harmless.
     """
-    return ("(() => { const slot = " + json.dumps(f"{INSPECTION_STAMP_ATTR}-{nonce}") + "; const roots = []; "
-            "(function walk(root) { roots.push(root); "
-            "for (const e of root.querySelectorAll('*')) if (e.shadowRoot) walk(e.shadowRoot); "
-            "})(document); const find = (s) => roots.flatMap((r) => Array.from(r.querySelectorAll(s))); "
+    return ("(() => { const slot = " + json.dumps(f"{INSPECTION_STAMP_ATTR}-{nonce}") + ";\n" + _roots_js(True)
+            + "\n const find = (s) => roots.flatMap((r) => Array.from(r.querySelectorAll(s))); "
             "find('[' + slot + ']').forEach((n) => n.removeAttribute(slot)); "
             "return { __proto__: null, unstamped: true }; })()")
 
@@ -525,11 +669,7 @@ __ORIGIN_GUARD__
   const fills = __FILLS__;
   const nonce = __NONCE__;
   const slot = "data-hermes-vault-slot-" + nonce;
-  const roots = [];
-  (function walk(root) {
-    roots.push(root);
-    for (const e of root.querySelectorAll("*")) if (e.shadowRoot) walk(e.shadowRoot);
-  })(document);
+__ROOTS__
   const find = (selector) => roots.flatMap((r) => Array.from(r.querySelectorAll(selector)));
   let cleared = 0;
   for (const f of fills) {
@@ -547,7 +687,8 @@ __ORIGIN_GUARD__
 })()"""
 
 
-def build_clear_js(fills: list[dict[str, Any]], nonce: str = "", *, expected_origin: str) -> str:
+def build_clear_js(fills: list[dict[str, Any]], nonce: str = "", *, expected_origin: str,
+                   frames: bool = False) -> str:
     """Build a JS expression that empties stamped text controls so they can be typed again.
 
     A trusted bulk insert can land the wrong value in a field with an input mask (a phone number,
@@ -558,7 +699,8 @@ def build_clear_js(fills: list[dict[str, Any]], nonce: str = "", *, expected_ori
     script of a fill it acts only on ``expected_origin``.
     """
     payload = json.dumps([{"index": f["index"]} for f in fills])
-    return (_guarded(_CLEAR_JS_TEMPLATE, expected_origin).replace("__FILLS__", payload)
+    return (_guarded(_CLEAR_JS_TEMPLATE, expected_origin).replace("__ROOTS__", _roots_js(frames))
+            .replace("__FILLS__", payload)
             .replace("__NONCE__", json.dumps(nonce)))
 
 
@@ -567,11 +709,7 @@ __ORIGIN_GUARD__
   const fills = __FILLS__;
   const nonce = __NONCE__;
   const slot = "data-hermes-vault-slot-" + nonce;
-  const roots = [];
-  (function walk(root) {
-    roots.push(root);
-    for (const e of root.querySelectorAll("*")) if (e.shadowRoot) walk(e.shadowRoot);
-  })(document);
+__ROOTS__
   const find = (selector) => roots.flatMap((r) => Array.from(r.querySelectorAll(selector)));
 __OPTION_MATCH__
   const digitsAndSeparators = (v) => /^[\d\s()+\-./]*$/.test(v) && /\d/.test(v);
@@ -611,7 +749,7 @@ __OPTION_MATCH__
     if (!el) { missing.push(f.index); continue; }
     if (el.tagName === "SELECT") {
       const selected = el.options[el.selectedIndex];
-      if (selected && optionMatches(selected, f.value)) landed += 1; else reverted += 1;
+      if (selected && optionMatches(selected, f.value, f.token)) landed += 1; else reverted += 1;
       continue;
     }
     if (holds(f, String(el.value))) landed += 1; else reverted += 1;

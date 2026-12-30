@@ -67,7 +67,7 @@ class Node {
   focus() { focusOn(this); }
 }
 class Root {
-  constructor(host) { this.host = host; this.children = []; this.activeElement = null; }
+  constructor(host) { this.host = host; this.frameElement = null; this.children = []; this.activeElement = null; }
   all() { const out = []; const walk = (n) => { for (const c of n.children) { out.push(c); walk(c); } }; walk(this); return out; }
   querySelectorAll(sel) {
     const nodes = this.all();
@@ -91,11 +91,29 @@ globalThis.HTMLTextAreaElement = { prototype: {} };
 Object.defineProperty(HTMLInputElement.prototype, "value", { set(v) { this._v = v; }, configurable: true });
 // Focus as the browser reports it: every root's activeElement is the element in that root on the
 // path to the focused node, so a node inside a shadow root shows up as its HOST at document level.
+// A node inside a same-origin frame shows up as its <iframe> in the parent document, the same way.
 function focusOn(node) {
-  const clear = (root) => { root.activeElement = null; for (const n of root.all()) if (n.shadowRoot) clear(n.shadowRoot); };
+  const clear = (root) => {
+    root.activeElement = null;
+    for (const n of root.all()) { if (n.shadowRoot) clear(n.shadowRoot); if (n.__doc) clear(n.__doc); }
+  };
   clear(document);
   let n = node;
-  while (n) { n.root.activeElement = n; n = n.root.host; }
+  while (n) { n.root.activeElement = n; n = n.root.host || n.root.frameElement; }
+}
+// An <iframe> with its own document. ``origin`` is what its location says; ``readable: false`` is
+// another origin: reading its location throws and its document is null, as in a browser.
+function frame(root, origin, opts) {
+  const { rendered = true, readable = true } = opts || {};
+  const f = add(root, "iframe");
+  const doc = new Root(null); doc.frameElement = f; f.__doc = doc;
+  if (readable) { f.contentWindow = { location: { origin } }; f.contentDocument = doc; }
+  else {
+    f.contentWindow = { location: { get origin() { throw new Error("SecurityError: cross-origin frame"); } } };
+    f.contentDocument = null;
+  }
+  f.getClientRects = () => (rendered ? [1] : []);
+  return doc;
 }
 function add(root, tag, props) {
   const n = new Node(tag, props); n.root = root; root.children.push(n); return n;
@@ -520,3 +538,217 @@ class TestForgedVerdicts:
         setup = ((f'stamp(add(document, "input", {{ type: "{control}" }}), 1).focus();' if control
                   else 'add(document, "input", { type: "password" }).focus();') + _LYING_PAGES[page])
         assert _run(setup, build_focus_js(fills, nonce=NONCE, expected_origin=ORIGIN)) == {"refused": refused}
+
+
+def _card_input(root: str, index: int, extra: str = "") -> str:
+    return f'stamp(add({root}, "input", {{ type: "text"{extra} }}), {index})'
+
+
+class TestSameOriginFrames:
+    """Google Payments renders its add-card form in an iframe of the bound origin inside the bound page.
+    A checkout script (``frames=True``) reaches into such a frame, and only such a frame; a login never."""
+
+    _VISIBLE = """
+      globalThis.getComputedStyle = () => ({ display: "block", visibility: "visible" });
+    """
+
+    def test_inspection_finds_the_card_fields_inside_a_same_origin_frame(self):
+        setup = self._VISIBLE + """
+          const inner = frame(document, "https://example.com");
+          const num = add(inner, "input", { type: "text", autocomplete: "" });
+          num.setAttribute("autocomplete", "cc-number"); num.getClientRects = () => [1];
+        """
+        [control] = _run(setup, build_inspection_js(NONCE, frames=True))
+        assert control["autocomplete"] == "cc-number" and control["index"] == 0
+        assert _run(setup, build_inspection_js(NONCE)) == []  # a login never looks into frames
+
+    @pytest.mark.parametrize("opts", ['"https://evil.example", { readable: false }',  # another origin
+                                      '"https://pay.example.com"'])                     # same site, other origin
+    def test_a_frame_on_another_origin_is_not_entered(self, opts):
+        setup = self._VISIBLE + """
+          const inner = frame(document, OPTS);
+          const num = add(inner, "input", { type: "text" });
+          num.setAttribute("autocomplete", "cc-number"); num.getClientRects = () => [1];
+        """.replace("OPTS", opts)
+        assert _run(setup, build_inspection_js(NONCE, frames=True)) == []
+
+    def test_fill_and_read_back_reach_the_stamped_field_in_the_frame(self):
+        setup = """
+          const inner = frame(document, "https://example.com");
+          const num = """ + _card_input("inner", 0) + """;
+          // The fake value setter (HTMLInputElement.prototype) records into _v; read it back as a browser would.
+          Object.defineProperty(num, "value", { get() { return this._v || ""; }, set(v) { this._v = v; } });
+        """
+        fills = [{"index": 0, "token": "cc-number", "value": "4111111111111111"}]
+        expr = ("(() => { const w = " + build_fill_js(fills, expected_origin=ORIGIN, nonce=NONCE, frames=True)
+                + "; const r = " + build_fill_verify_js(fills, nonce=NONCE, expected_origin=ORIGIN, frames=True)
+                + "; return { w, r }; })()")
+        assert json.loads(_node(setup, expr)) == {"w": {"filled": 1}, "r": {"landed": 1, "reverted": 0, "missing": []}}
+        without = build_fill_js(fills, expected_origin=ORIGIN, nonce=NONCE)
+        assert _run(setup, without) == {"filled": 0}
+
+    def test_focus_inside_a_same_origin_frame_is_followed(self):
+        setup = """
+          const inner = frame(document, "https://example.com");
+          """ + _card_input("inner", 0) + """;
+        """
+        fills = [{"index": 0, "token": "cc-number"}]
+        assert _run(setup, build_focus_js(fills, nonce=NONCE, expected_origin=ORIGIN, frames=True)) == {"focused": 0}
+        # A login's check never looks into the frame (and would refuse any frame at all).
+        assert _run(setup, build_focus_js(fills, nonce=NONCE, expected_origin=ORIGIN)) == {"refused": "not_found"}
+
+    def test_focus_moved_to_another_field_of_the_frame_is_refused(self):
+        setup = """
+          const inner = frame(document, "https://example.com");
+          const num = """ + _card_input("inner", 0) + """;
+          const other = add(inner, "input", { type: "text" });
+          num.focus = () => focusOn(other);
+        """
+        js = build_focus_js([{"index": 0, "token": "cc-number"}], nonce=NONCE, expected_origin=ORIGIN, frames=True)
+        assert _run(setup, js)["refused"] == "focus_lost"
+
+    @pytest.mark.parametrize("where", ["document", "inner"])
+    def test_a_rendered_frame_on_another_origin_refuses_the_keystroke(self, where):
+        """It could take the focus after the check, and the card number would be typed into it;
+        a frame nested in the same-origin frame counts the same."""
+        setup = """
+          const inner = frame(document, "https://example.com");
+          """ + _card_input("inner", 0) + """;
+          frame(WHERE, "https://ads.example.net", { readable: false });
+        """.replace("WHERE", where)
+        js = build_focus_js([{"index": 0, "token": "cc-number"}], nonce=NONCE, expected_origin=ORIGIN, frames=True)
+        assert _run(setup, js) == {"refused": "frame_on_page"}
+
+    def test_a_hidden_frame_on_another_origin_cannot_take_the_focus(self):
+        """Google pages always hold a display:none accounts frame; a frame with no box cannot be focused."""
+        setup = """
+          const inner = frame(document, "https://example.com");
+          """ + _card_input("inner", 0) + """;
+          frame(document, "https://accounts.example.net", { readable: false, rendered: false });
+        """
+        js = build_focus_js([{"index": 0, "token": "cc-number"}], nonce=NONCE, expected_origin=ORIGIN, frames=True)
+        assert _run(setup, js) == {"focused": 0}
+
+    def test_a_frame_never_answers_for_a_top_page_on_another_origin(self):
+        """The origin asserted is the top page's: on a page that left the bound origin the script
+        refuses before it looks at any frame, even one on the bound origin."""
+        setup = """
+          window.location.origin = "https://evil.example";
+          const inner = frame(document, "https://example.com");
+          """ + _card_input("inner", 0) + """;
+        """
+        fills = [{"index": 0, "token": "cc-number", "value": "4111111111111111"}]
+        out = _run(setup, build_fill_js(fills, expected_origin=ORIGIN, nonce=NONCE, frames=True))
+        assert out["refused"] == "origin_changed"
+
+    def test_unstamp_sweeps_same_origin_frames(self):
+        setup = """
+          const inner = frame(document, "https://example.com");
+          """ + _card_input("inner", 0) + """;
+        """
+        expr = ("(() => { " + build_unstamp_js(NONCE) + "; return { left: inner.all().filter((n) => "
+                "Object.keys(n.attrs).some((k) => k.startsWith('data-hermes-vault-slot'))).length }; })()")
+        assert json.loads(_node(setup, expr)) == {"left": 0}
+
+    @pytest.mark.parametrize("value, options", [("2029", [["29", "29"]]), ("29", [["2029", "2029"]])])
+    def test_a_year_list_names_the_year_in_two_or_four_digits(self, value, options):
+        setup = """
+          const s = select(document, OPTIONS.concat([["x", "x"]]), OPTIONS.length);
+          stamp(s, 0);
+        """.replace("OPTIONS", json.dumps(options))
+        fills = [{"index": 0, "token": "cc-exp-year", "value": value}]
+        expr = ("(() => { const w = " + build_fill_js(fills, expected_origin=ORIGIN, nonce=NONCE)
+                + "; const r = " + build_fill_verify_js(fills, nonce=NONCE, expected_origin=ORIGIN)
+                + "; return { w, r }; })()")
+        assert json.loads(_node(setup, expr)) == {"w": {"filled": 1}, "r": {"landed": 1, "reverted": 0, "missing": []}}
+
+
+class TestInsertCommand:
+    """A card the fill could not type goes in through the browser's insertText command on the focused
+    field (a trusted input event), in the same script that focused it; anything else keeps the setter."""
+
+    _PAGE = """
+      const doc = { calls: [], activeElement: null,
+                    execCommand(cmd, ui, value) { this.calls.push(cmd); num._v = value; return true; } };
+      const num = stamp(add(document, "input", { type: "text" }), 0);
+      Object.defineProperty(num, "value", { get() { return this._v || ""; }, set(v) { this._v = v; } });
+      num.ownerDocument = doc; num.getRootNode = () => doc; num.select = () => {};
+      num.focus = () => { doc.activeElement = FOCUS; };
+    """
+
+    def _write(self, focus: str, insert: bool) -> dict:
+        fills = [{"index": 0, "token": "cc-number", "value": "4111111111111111"}]
+        expr = ("(() => { const w = " + build_fill_js(fills, expected_origin=ORIGIN, nonce=NONCE, insert=insert)
+                + "; return { w, calls: doc.calls, value: num.value }; })()")
+        return json.loads(_node(self._PAGE.replace("FOCUS", focus), expr))
+
+    def test_a_focused_card_field_gets_the_insert_command(self):
+        assert self._write("num", insert=True) == {"w": {"filled": 1}, "calls": ["insertText"], "value": "4111111111111111"}
+
+    def test_a_field_that_did_not_take_focus_gets_the_setter(self):
+        """The command types into whatever holds focus in that document; never run it elsewhere."""
+        # (the fake value setter of HTMLInputElement.prototype writes the value the page reads back)
+        assert self._write("null", insert=True) == {"w": {"filled": 1}, "calls": [], "value": "4111111111111111"}
+
+    def test_an_old_value_is_emptied_before_the_command(self):
+        """A field holding a value the selection does not cover would keep it beside the new one."""
+        fills = [{"index": 0, "token": "cc-number", "value": "4111111111111111"}]
+        page = self._PAGE.replace("FOCUS", "num").replace(
+            "execCommand(cmd, ui, value) { this.calls.push(cmd); num._v = value; return true; }",
+            "execCommand(cmd, ui, value) { this.calls.push(cmd); num._v = (num._v || '') + value; return true; }")
+        expr = ("(() => { num._v = '4000'; const w = " + build_fill_js(fills, expected_origin=ORIGIN, nonce=NONCE, insert=True)
+                + "; return { w, calls: doc.calls, value: num.value }; })()")
+        assert json.loads(_node(page, expr)) == {"w": {"filled": 1}, "calls": ["insertText"], "value": "4111111111111111"}
+
+    def test_a_select_handler_that_moves_the_focus_gets_the_setter(self):
+        """Selecting the field's text runs page code (a select listener) that can move the focus; the
+        command would then type into whatever took it."""
+        fills = [{"index": 0, "token": "cc-number", "value": "4111111111111111"}]
+        page = self._PAGE.replace("FOCUS", "num").replace("num.select = () => {};", "num.select = () => { doc.activeElement = null; };")
+        expr = ("(() => { const w = " + build_fill_js(fills, expected_origin=ORIGIN, nonce=NONCE, insert=True)
+                + "; return { w, calls: doc.calls, value: num.value }; })()")
+        assert json.loads(_node(page, expr)) == {"w": {"filled": 1}, "calls": [], "value": "4111111111111111"}
+
+    def test_without_insert_the_setter_writes_as_before(self):
+        assert self._write("num", insert=False) == {"w": {"filled": 1}, "calls": [], "value": "4111111111111111"}
+
+
+class TestCardFrameProbe:
+    """The card's frame probe (``_FOREIGN_FRAME_PROBE``), run on the fake DOM: it counts every frame
+    element the scripts can see and flags a rendered one they cannot see into."""
+
+    @staticmethod
+    def _probe(setup: str) -> dict:
+        from tools.browser_vault_tool import _FOREIGN_FRAME_PROBE
+        return _run(setup, _FOREIGN_FRAME_PROBE)
+
+    def test_google_payments_shape_is_clear(self):
+        """The card form in a same-origin frame, a hidden accounts frame beside it."""
+        setup = """
+          const inner = frame(document, "https://example.com");
+          frame(document, "https://accounts.example.net", { readable: false, rendered: false });
+        """
+        assert self._probe(setup) == {"risky": False, "seen": 2}
+
+    @pytest.mark.parametrize("where", ["document", "inner", "shadowHost(document).shadowRoot"])
+    def test_a_rendered_frame_it_cannot_see_into_is_flagged(self, where):
+        setup = """
+          const inner = frame(document, "https://example.com");
+          frame(WHERE, "https://ads.example.net", { readable: false });
+        """.replace("WHERE", where)
+        assert self._probe(setup) == {"risky": True, "seen": 2}
+
+    @pytest.mark.parametrize("tag", ["object", "embed", "fencedframe"])
+    def test_a_rendered_object_embed_or_fenced_frame_is_flagged(self, tag):
+        setup = f"""
+          const o = add(document, "{tag}"); o.getClientRects = () => [1];
+        """
+        assert self._probe(setup) == {"risky": True, "seen": 0}
+
+    @pytest.mark.parametrize("tag", ["object", "embed", "fencedframe"])
+    def test_a_hidden_object_embed_or_fenced_frame_is_not_counted(self, tag):
+        """Counted, it could stand in for a frame hidden in a closed shadow root that the browser lists."""
+        setup = f"""
+          const o = add(document, "{tag}"); o.getClientRects = () => [];
+        """
+        assert self._probe(setup) == {"risky": False, "seen": 0}

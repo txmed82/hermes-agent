@@ -423,26 +423,216 @@ def test_a_password_only_step_types_nothing(tmp_path):
     assert out["success"] is True and sup.typed == []
 
 
-def test_card_values_are_never_sent_as_keystrokes(tmp_path):
-    """A card number and CVC are secrets like the password: the guarded JS write, never insert_text."""
+_CARD = [{"autocomplete": "cc-number", "formIndex": 0, "index": 0, "label": "", "name": "card", "type": "text"},
+         {"autocomplete": "cc-csc", "formIndex": 0, "index": 1, "label": "", "name": "cvc", "type": "text"}]
+CARD_NUMBER, CVC = "4111111111111111", "987"
+
+
+def _fill_card(sup, tmp_path, *, secret=None):
     from tools import browser_vault_tool
 
-    controls = [{"autocomplete": "cc-number", "formIndex": 0, "index": 0, "label": "", "name": "card", "type": "text"},
-                {"autocomplete": "cc-csc", "formIndex": 0, "index": 1, "label": "", "name": "cvc", "type": "text"}]
-    sup = _Supervisor(controls)
     store = VaultStore(base_dir=tmp_path / "vault")
     meta = store.add_item(kind="payment", label="Visa", origin="https://example.com",
-                          secret={"card_number": "4111111111111111", "exp_month": "7", "exp_year": "2029",
-                                  "cvc": "987"})
+                          secret=secret or {"card_number": CARD_NUMBER, "exp_month": "7", "exp_year": "2029", "cvc": CVC})
     with patch("agent.vault_store.get_vault_store", return_value=store), \
          patch.object(browser_vault_tool, "_ensure_supervisor", return_value=sup), \
          patch.object(browser_vault_tool, "_page_backend", return_value=None), \
          patch.object(browser_vault_tool, "_bot_desktop_browser_session", return_value=False), \
          patch.object(browser_vault_tool, "_confirm_payment_fill", return_value=True), \
          patch.object(browser_vault_tool, "_FILL_VERIFY_STABLE_S", 0):
-        out = json.loads(browser_vault_tool.browser_vault_fill(meta.id, task_id="t"))
-    assert out["success"] is True and out["filled_fields"] == 2, out
+        return json.loads(browser_vault_tool.browser_vault_fill(meta.id, task_id="t"))
+
+
+class _CardPage(_Supervisor):
+    """A card form. ``foreign_frame``: the card's frame probe finds a rendered frame it cannot see into.
+    ``seen`` is how many frame elements the probe counted, ``frames`` what the browser lists under the top
+    frame ``F0`` (``page_frames``)."""
+
+    def __init__(self, controls, *, foreign_frame=False, seen=0, frames=()):
+        super().__init__(controls)
+        self.foreign_frame, self.seen, self.frames = foreign_frame, seen, list(frames)
+        self.events: list[tuple[str, Any]] = []
+
+    def page_frames(self, session_id, **kwargs):
+        self.events.append(("listing",))
+        if session_id != self.sid:
+            return {"ok": False, "error": "the page session changed since it was validated", "code": "session_changed"}
+        return {"ok": True, "main": "F0", "frames": [{"id": "F0", "parent": None, "origin": "https://example.com",
+                                                      "oopif": False}, *self.frames]}
+
+    def _answer(self, expression):
+        if "tags.includes(e.tagName)" in expression:  # _FOREIGN_FRAME_PROBE
+            self.events.append(("probe",))
+            return {"risky": self.foreign_frame, "seen": self.seen}
+        if 'refused: "focus_lost"' in expression:
+            self.events.append(("focus", int(expression.split('"index": ', 1)[1].split(",", 1)[0]),
+                                "const frames = true" in expression))
+        if "filled }" in expression:
+            self.events.append(("script-write", expression.count('"index"')))
+            self.insert_command = "const insert = true;" in expression
+        return super()._answer(expression)
+
+    def insert_text(self, text, **kwargs):
+        self.events.append(("type", text))
+        return super().insert_text(text, **kwargs)
+
+
+def test_card_fields_are_typed_each_after_its_own_focus_check(tmp_path):
+    """Google Payments keeps a card written by script out of its form; only typed (or pasted) input
+    registers. Each card field is typed as trusted input, right after a focus check on that field that
+    walks same-origin frames, and the result says it was typed."""
+    sup = _CardPage(_CARD)
+    out = _fill_card(sup, tmp_path)
+    assert out["success"] is True and out["filled_fields"] == 2 and out["typed"] is True, out
+    assert sup.typed == [CARD_NUMBER, CVC]
+    keyed = [e for e in sup.events if e[0] in ("focus", "type")]
+    assert keyed == [("focus", 0, True), ("type", CARD_NUMBER), ("focus", 1, True), ("type", CVC)]
+    # The focus check is the very last thing before each key; the frame listing runs ahead of it.
+    for i, event in enumerate(sup.events):
+        if event[0] == "type":
+            assert sup.events[i - 1][0] == "focus" and ("listing",) in sup.events[:i - 1], sup.events
+    assert ("script-write", 2) not in sup.events
+    assert CARD_NUMBER not in json.dumps(out) and CVC not in json.dumps(out)
+
+
+def test_a_rendered_frame_the_fill_cannot_see_into_keeps_the_card_off_the_keyboard(tmp_path):
+    """A frame on another origin that is rendered could take the focus between the check and the key,
+    and the card number would be typed into it. Then nothing is typed: the card goes by the guarded
+    script write, and the result says so with a next step."""
+    sup = _CardPage(_CARD, foreign_frame=True)
+    out = _fill_card(sup, tmp_path)
+    assert out["success"] is True and out["typed"] is False and "typed" in out["next"], out
     assert sup.typed == []
+    assert ("script-write", 2) in sup.events
+    assert sup.insert_command is True  # still trusted input, through the browser's insertText command
+
+
+def test_a_frame_the_page_scripts_cannot_see_keeps_the_card_off_the_keyboard(tmp_path):
+    """A frame inside a closed shadow root is out of every page script's sight, so the probe cannot
+    vouch for it; the browser still lists it. More frames listed than the probe counted: not typed."""
+    hidden = {"id": "X1", "parent": "F0", "origin": "https://ads.example.net", "oopif": True}
+    sup = _CardPage(_CARD, seen=0, frames=[hidden])
+    out = _fill_card(sup, tmp_path)
+    assert out["success"] is True and out["typed"] is False, out
+    assert sup.typed == [] and sup.insert_command is True
+
+
+def test_a_hidden_object_does_not_make_room_for_a_frame_hidden_from_the_scripts(tmp_path):
+    """The probe counts <iframe>/<frame> only: a hidden <object> that holds no frame must not stand in
+    for a frame inside a closed shadow root (one listed by the browser, counted by nobody)."""
+    hidden = {"id": "X1", "parent": "F0", "origin": "https://ads.example.net", "oopif": True}
+    sup = _CardPage(_CARD, seen=0, frames=[hidden])  # the page's only frame-ish element is a hidden <object>
+    out = _fill_card(sup, tmp_path)
+    assert out["typed"] is False and sup.typed == [], out
+
+
+def test_a_counted_frame_the_browser_does_not_list_is_no_either(tmp_path):
+    """Counts cannot name frames, so a counted element the browser does not list could stand in for a
+    frame that hides from the scripts: any difference keeps the card off the keyboard."""
+    sup = _CardPage(_CARD, seen=1, frames=[])
+    out = _fill_card(sup, tmp_path)
+    assert out["typed"] is False and sup.typed == [], out
+
+
+def test_frames_the_scripts_see_let_the_card_be_typed(tmp_path):
+    """Google's page: the card form in a same-origin frame (walked) and a hidden accounts frame. The
+    browser lists both, plus a frame inside the form frame; the probe counted all three."""
+    frames = [{"id": "form", "parent": "F0", "origin": "https://example.com", "oopif": False},
+              {"id": "acct", "parent": "F0", "origin": "https://accounts.example.com", "oopif": False},
+              {"id": "inner", "parent": "form", "origin": "https://accounts.example.com", "oopif": False},
+              # inside the accounts frame, which the scripts never walk: not theirs to count
+              {"id": "deep", "parent": "acct", "origin": "https://accounts.example.com", "oopif": False}]
+    sup = _CardPage(_CARD, seen=3, frames=frames)
+    out = _fill_card(sup, tmp_path)
+    assert out["success"] is True and out["typed"] is True and sup.typed == [CARD_NUMBER, CVC], out
+
+
+def test_a_hidden_frame_added_after_the_first_field_stops_the_typing(tmp_path):
+    """The listing is checked again before every field: the CVC is not typed once a frame appears."""
+    sup = _CardPage(_CARD)
+    real_insert = sup.insert_text
+
+    def insert(text, **kwargs):
+        sup.frames.append({"id": "X9", "parent": "F0", "origin": "https://ads.example.net", "oopif": True})
+        return real_insert(text, **kwargs)
+
+    sup.insert_text = insert
+    out = _fill_card(sup, tmp_path)
+    assert out["success"] is False and out["error_type"] == "frame_on_page", out
+    assert sup.typed == [CARD_NUMBER]
+    assert CARD_NUMBER not in json.dumps(out)
+
+
+def test_a_frame_added_during_a_key_by_key_retype_stops_the_next_key(tmp_path):
+    """The listing is checked right before every insert, the keys of a masked retype included."""
+    sup = _CardPage(_CARD[:1])
+    reads = {"n": 0}
+    answer = sup._answer
+
+    def mangled_once(expression):
+        if "reverted" in expression:
+            reads["n"] += 1
+            if reads["n"] == 1:  # the bulk insert reads back wrong: retype key by key
+                return {"landed": 0, "reverted": 1, "missing": []}
+        return answer(expression)
+
+    sup._answer = mangled_once
+    real_insert = sup.insert_text
+
+    def insert(text, **kwargs):
+        out = real_insert(text, **kwargs)
+        if len(sup.typed) == 3:  # the bulk insert and two keys went; then a frame shows up
+            sup.frames.append({"id": "X9", "parent": "F0", "origin": "https://ads.example.net", "oopif": True})
+        return out
+
+    sup.insert_text = insert
+    with patch("tools.browser_vault_tool._TYPE_PER_KEY_DELAY_S", 0):
+        out = _fill_card(sup, tmp_path)
+    assert out["success"] is False and out["error_type"] == "frame_on_page", out
+    assert sup.typed == [CARD_NUMBER, CARD_NUMBER[0], CARD_NUMBER[1]]
+
+
+def test_a_card_of_selects_only_never_asks_for_the_frame_listing(tmp_path):
+    controls = [{"autocomplete": "cc-exp-month", "formIndex": 0, "index": 0, "label": "", "name": "m", "type": "select"},
+                {"autocomplete": "cc-exp-year", "formIndex": 0, "index": 1, "label": "", "name": "y", "type": "select"}]
+    sup = _CardPage(controls)
+    calls = []
+    real = sup.page_frames
+    sup.page_frames = lambda *a, **k: calls.append(1) or real(*a, **k)
+    out = _fill_card(sup, tmp_path)
+    assert out["success"] is True and calls == [] and out["typed"] is False, out
+
+
+def test_a_supervisor_that_cannot_list_frames_does_not_type_a_card(tmp_path):
+    sup = _CardPage(_CARD)
+    sup.page_frames = lambda *a, **k: {"ok": False, "error": "no frame tree"}
+    out = _fill_card(sup, tmp_path)
+    assert out["success"] is True and out["typed"] is False and sup.typed == [], out
+
+
+def test_a_login_keeps_every_script_off_frames_and_the_insert_command(tmp_path):
+    """Frames and the insert command are for a card. A login's scripts stay as they were."""
+    sup = _FramedPage(_LOGIN)
+    out = _fill(sup, tmp_path)
+    assert out["success"] is True, out
+    # (stamp removal always sweeps same-origin frames: it carries no value and removes only its own stamps)
+    flagged = [s for s in sup.scripts if "const frames = " in s and "unstamped" not in s]
+    assert flagged and all("const frames = false" in s for s in flagged)
+    assert all("const insert = false" in s for s in sup.scripts if "filled }" in s)
+
+
+def test_a_two_character_year_box_is_typed_two_digits(tmp_path):
+    """The saved year is 2029; Google's YY box holds two characters. Typed (or written) as 2029 it read
+    "Year is too far into the future". The month box gets the zero-padded month."""
+    controls = [_CARD[0],
+                {"autocomplete": "cc-exp-month", "formIndex": 0, "index": 1, "label": "MM", "name": "", "type": "text",
+                 "maxLength": 2},
+                {"autocomplete": "cc-exp-year", "formIndex": 0, "index": 2, "label": "YY", "name": "", "type": "text",
+                 "maxLength": 2}]
+    sup = _CardPage(controls)
+    out = _fill_card(sup, tmp_path)
+    assert out["success"] is True and out["filled_fields"] == 3, out
+    assert sup.typed == [CARD_NUMBER, "07", "29"]
 
 
 def test_address_values_are_never_sent_as_keystrokes(tmp_path):
