@@ -977,8 +977,9 @@ def _enter_code_on_page(backend: Any, handle: str, meta: Any, origin: str, effec
     """Find the page's code field (stamping under ``nonce``) and write the code (minted, else asked of the
     user) there. Where: a box the page declares or labels as a one-time code, in the page itself, else in a
     frame on an origin ``code_frame_origins`` allows for the page; only when there is no such box anywhere,
-    a looser match (a box labelled just "Code", an unlabelled digit widget), the page first. A loose match
-    on the page never hides a real code box in the frame."""
+    a looser match (a box labelled just "Code", an unlabelled digit widget) in such a frame. The top page
+    itself only ever gets a strict match: a loose one there could be any one-character widget or "code"
+    box, while an allowed frame is a verification form by the origin rule."""
     from agent.vault_login_classifier import classify_code_controls
 
     page_controls = _inspect_controls(effective_task_id, nonce)
@@ -993,6 +994,8 @@ def _enter_code_on_page(backend: Any, handle: str, meta: Any, origin: str, effec
                 parts.append((frame, _inspect_controls(effective_task_id, nonce)))
         for loose in (False, True):
             for frame, controls in parts:
+                if loose and frame is None:
+                    continue
                 found = classify_code_controls(controls, loose=loose)
                 if found:
                     with _in_frame(frame):
@@ -1039,7 +1042,7 @@ def _enter_code_into(backend: Any, handle: str, meta: Any, origin: str, task_id:
         if submitted is not None:
             out.update(submitted)
         pressed = bool(out.get("submitted"))
-        text = _result_text(task_id, frame, origin, before, code,
+        text = _result_text(task_id, frame, origin, before, code, split_widget=len(fills) > 1,
                             wait=_CODE_RESULT_WAIT_S if pressed else _CODE_SETTLE_S)
         if text:
             out["result_text"] = text
@@ -1129,7 +1132,6 @@ _CODE_RESULT_POLL_S = 0.25
 _CODE_RESULT_STABLE_S = 1.0
 _RESULT_TEXT_MAX = 400
 _SHORT_CODE = 4
-_DIGITS_ONLY = re.compile(r"[\d\s•*·.,:/-]+")
 
 
 def _offer_code_submit(task_id: str, fills: list[dict[str, Any]], part_origin: str, nonce: str,
@@ -1225,20 +1227,33 @@ def _code_scrubbed(text: str, code: str) -> str:
     return re.sub(pattern, "[REDACTED]", text, flags=re.IGNORECASE)
 
 
-def _result_text(task_id: str, frame: Optional[_FrameCtx], origin: str, before: tuple[Optional[str], Optional[str]],
-                 code: str, *, wait: float) -> str:
-    """The lines the page shows now that it did not show before the code went in (the code's part first,
-    then the page), once they stop changing or ``wait`` runs out. A part whose text could not be read
-    before is not reported (everything in it would look new). Never the code itself."""
-    def typed_digits(line: str) -> bool:
-        # A widget that draws each typed digit (or a few) in its own box shows pieces of the code as lines of
-        # digits alone, too short for the scrub to recognise: a digits-only line that is part of the code is
-        # dropped. Any other line, a numeric reference or order number included, is kept (and scrubbed).
-        bare = re.sub(r"[^0-9A-Za-z]", "", line)
-        return bool(_DIGITS_ONLY.fullmatch(line)) and (not bare or bare.lower() in code.lower())
+def _page_line(line: str, code: str, *, split: bool) -> str:
+    """One line of the page's answer as ``result_text`` may carry it, or ``""`` to drop it. The code in any
+    grouping becomes ``[REDACTED]`` (``_code_scrubbed``), and so does any run of three or more digits that is
+    a piece of it. After a per-digit widget, which may draw the typed digits one by one, every run of one or
+    two digits becomes ``#`` as well. A line left with no letter or digit outside those marks says nothing
+    and is dropped (a box's digit, a masked placeholder); a numeric reference the page answers with stays."""
+    text = _code_scrubbed(line, code)
 
+    def digits(m: re.Match[str]) -> str:
+        run = m.group(0)
+        if len(run) >= 3 and run in code:
+            return "[REDACTED]"
+        return "#" if split and len(run) <= 2 else run
+
+    text = re.sub(r"\d+", digits, text)
+    if not re.search(r"[A-Za-z0-9]", text.replace("[REDACTED]", "")):
+        return ""
+    return text
+
+
+def _result_text(task_id: str, frame: Optional[_FrameCtx], origin: str, before: tuple[Optional[str], Optional[str]],
+                 code: str, *, wait: float, split_widget: bool = False) -> str:
+    """The lines the page shows now that it did not show before the code went in (the code's part first,
+    then the page), once they stop changing or ``wait`` runs out, each through ``_page_line``. A part whose
+    text could not be read before is not reported (everything in it would look new). Never the code."""
     def lines(text: Optional[str]) -> list[str]:
-        return [ln.strip() for ln in (text or "").splitlines() if ln.strip() and not typed_digits(ln.strip())]
+        return [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
 
     if len(code) < _SHORT_CODE:  # a short code cannot be told apart from the page's own numbers
         return ""
@@ -1258,7 +1273,7 @@ def _result_text(task_id: str, frame: Optional[_FrameCtx], origin: str, before: 
             break
     # Scrubbed line by line and cut at a whole line, so the cap never splits a line or a [REDACTED] mark.
     kept: list[str] = []
-    for line in (_code_scrubbed(ln, code) for ln in last):
+    for line in filter(None, (_page_line(ln, code, split=split_widget) for ln in last)):
         if len(" / ".join([*kept, line])) > _RESULT_TEXT_MAX:
             if not kept:  # one line longer than the cap: cut at a word, never inside a [REDACTED] mark
                 cut = line[:_RESULT_TEXT_MAX]

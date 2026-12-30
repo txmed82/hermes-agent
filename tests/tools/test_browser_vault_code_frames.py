@@ -242,10 +242,9 @@ def test_the_google_payments_code_box_gets_the_code_typed_and_verify_pressed_on_
     assert prompts and prompts[0][0] == "ads.google.com" and "payments.google.com" in prompts[0][1]
     assert consents == [("Verify", "payments.google.com")]
     assert sup.pressed == 1 and out["submitted"] is True and out["submit_button"] == "Verify"
-    # The page's own answer comes back; the code and the per-digit lines never do.
+    # The page's own answer comes back; the code never does.
     assert out["result_text"].startswith("That code didn't work. Try again.")
     assert CODE not in raw and "[REDACTED]" in out["result_text"]
-    assert not any(part in out["result_text"].split(" / ") for part in ("6", "0", "4"))
     # Stamps removed in the frame and the frames let go.
     assert any("unstamped" in e for e in _frame_scripts(sup, "P1"))
     assert sup.released == ["S1"]
@@ -262,11 +261,14 @@ def test_verify_is_not_pressed_without_consent():
 
 def test_split_six_boxes_in_the_frame_get_one_digit_each():
     sup = _Sup([], [{"frame_id": "P1", "origin": PAYMENTS, "oopif": True}], frame_controls=_SPLIT)
+    # A widget that draws the typed digits: alone on a line, or beside a word.
+    sup.after_press = "That code didn't work.\n6\n04\nDigit 1: 6\nReference 839201"
     raw = _enter(sup, answer="604 217")
     out = json.loads(raw)
     assert out["success"] is True and out["filled_fields"] == 6, out
     assert sup.frame_typed == [("P1", ch) for ch in CODE]
     assert CODE not in raw
+    assert out["result_text"].split(" / ") == ["That code didn't work.", "Digit #: #", "Reference 839201"]
 
 
 def test_a_frame_holding_its_own_frame_gets_the_in_page_insert_instead_of_keys():
@@ -417,12 +419,20 @@ def test_a_loose_match_on_the_page_never_hides_a_real_code_box_in_the_frame():
     assert sup.frame_typed == [("P1", CODE)] and sup.page_typed == []
 
 
-def test_with_only_loose_matches_the_page_comes_first():
+def test_a_loose_match_on_the_top_page_is_never_used():
+    """The top page gets strict matches only: a box labelled just "Code" there loses to the payments frame's
+    loose box, and alone it is no code field at all."""
     page_box = [{"autocomplete": "", "formIndex": 0, "index": 0, "label": "Code", "name": "", "type": "text"}]
     sup = _Sup(page_box, [{"frame_id": "P1", "origin": PAYMENTS, "oopif": True}])
     out = json.loads(_enter(sup, submit=False))
-    assert out["success"] is True and "frame" not in out
-    assert sup.frame_typed == [] and not any(CODE in e for e in _frame_scripts(sup))
+    assert out["success"] is True and out["frame"] == PAYMENTS and sup.frame_typed == [("P1", CODE)]
+    assert sup.page_typed == [] and not any(CODE in e for w, _f, e in sup.log if w == "page")
+    widget = [{"autocomplete": "", "formIndex": 0, "index": i, "label": "", "name": "", "type": "tel", "maxLength": 1}
+              for i in range(6)]
+    for controls in (page_box, widget):
+        alone = _Sup(controls, [])
+        prompts: list = []
+        assert json.loads(_enter(alone, prompts=prompts))["error_type"] == "no_code_field" and prompts == []
 
 
 def test_a_digit_widget_whose_box_count_is_not_the_codes_length_gets_nothing():
@@ -514,10 +524,10 @@ def _enter_raw(sup, answer=CODE):
 
 def test_a_numeric_answer_that_is_not_part_of_the_code_is_kept():
     sup = _Sup([], [{"frame_id": "P1", "origin": PAYMENTS, "oopif": True}])
-    sup.after_press = "Verified. Reference:\n839-201\n6\n04"
+    sup.after_press = "Verified. Reference:\n839-201\n604"
     out = json.loads(_enter(sup))
     parts = out["result_text"].split(" / ")
-    assert "839-201" in parts and "6" not in parts and "04" not in parts
+    assert "839-201" in parts and "604" not in parts  # a piece of the code alone on a line is dropped
 
 
 def test_a_press_the_page_refused_without_a_reason_is_press_refused_not_a_decline():
