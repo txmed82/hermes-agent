@@ -252,7 +252,7 @@ def test_direct_delegation_checks_the_effective_model(tmp_path, monkeypatch, con
     from agent.subagent_lifecycle import SubagentLaunchRequest, SubagentLifecycleError, SubagentLifecycleService
 
     _isolated_home(tmp_path, monkeypatch)
-    monkeypatch.setenv("ANTHROPIC_API_KEY", SPENT)
+    monkeypatch.setenv("ANTHROPIC_TOKEN", SPENT)  # OAuth only (#31)
     _bench(SPENT, "seven_day_opus", 1)
     parent_model = FABLE if configured and not requested else OPUS
     parent = SimpleNamespace(model=parent_model, base_url="https://parent.example", api_key="parent")

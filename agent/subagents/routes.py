@@ -287,7 +287,7 @@ def _credentials_or_declared_backup(route: dict[str, Any], parent_agent: Any) ->
     returned route carries that entry as its provider and the entries after it as its chain. Same walk as the
     main agent's resolution-time fallback; a misconfiguration (no ``AuthError``) still fails the task."""
     try:
-        return _resolve_delegation_credentials(route, parent_agent), route
+        creds = _resolve_delegation_credentials(route, parent_agent)
     except ValueError as primary_exc:
         from hermes_cli.auth import AuthError
         chain = route.get("fallback_providers")
@@ -311,6 +311,18 @@ def _credentials_or_declared_backup(route: dict[str, Any], parent_agent: Any) ->
                            route.get("provider"), primary_exc.__cause__, entry["provider"], entry["model"])
             return creds, backup
         raise
+    # The resolver walked the chain itself (resolve_runtime_with_fallback): the route takes the entry that
+    # answered as its provider and only the entries after it as its chain, as the walk above does.
+    chain = route.get("fallback_providers")
+    used = (creds.get("provider"), creds.get("model"))
+    if isinstance(chain, list) and used[0] and used[0] != route.get("provider"):
+        for index, entry in enumerate(chain):
+            if isinstance(entry, dict) and (entry.get("provider"), entry.get("model")) == used:
+                backup = {k: v for k, v in route.items() if k not in _ENTRY_ROUTE_KEYS}
+                backup.update({k: entry[k] for k in _ENTRY_ROUTE_KEYS if entry.get(k) not in (None, "")})
+                backup["fallback_providers"] = chain[index + 1:]
+                return creds, backup
+    return creds, route
 
 
 def _route_to_task_route(route: dict[str, Any], parent_agent: Any, cache: dict[str, TaskRoute],
