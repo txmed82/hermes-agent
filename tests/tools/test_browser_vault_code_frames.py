@@ -537,3 +537,21 @@ def test_code_frame_rules_must_stay_in_the_regex_subset_javascript_reads_alike()
     for bad in (r"(?P<host>ads)\.google\.com", r"(?i)google\.com", r"\Agoogle\.com\Z", r"ads\.google\.com(?=x)"):
         with pytest.raises(ValueError, match="portable subset"):
             _check_portable(((_re.compile(bad), (PAYMENTS,)),))
+
+
+def test_a_code_that_does_not_fit_its_box_is_not_cut():
+    short = [{"autocomplete": "", "formIndex": 0, "index": 0, "label": "Code", "name": "", "type": "text", "maxLength": 4}]
+    sup = _Sup([], [{"frame_id": "P1", "origin": PAYMENTS, "oopif": True}], frame_controls=short)
+    raw = _enter(sup)
+    out = json.loads(raw)
+    assert out["success"] is False and out["error_type"] == "code_length_mismatch" and "4 characters" in out["error"]
+    assert sup.frame_typed == [] and CODE not in raw
+
+
+def test_the_result_text_cap_cuts_at_a_whole_line():
+    sup = _Sup([], [{"frame_id": "P1", "origin": PAYMENTS, "oopif": True}])
+    sup.after_press = "\n".join(f"Line {i} mentions {CODE} again and again" for i in range(40))
+    out = json.loads(_enter(sup))
+    text = out["result_text"]
+    assert len(text) <= 400 and text.count("[REDACTED]") == len(text.split(" / "))
+    assert all(part.endswith("again and again") for part in text.split(" / "))

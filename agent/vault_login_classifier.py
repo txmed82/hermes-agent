@@ -761,8 +761,9 @@ def build_clear_js(fills: list[dict[str, Any]], nonce: str = "", *, expected_ori
 
 
 # The submit control ``enter_code`` may press after the code is in, found from the first code box: in a
-# <form>, the one rendered button of that form (or tied to it by ``form=``) that says
-# verify/submit/confirm/continue/next/done/ok/send; in a widget with no form, the one such button in the
+# <form>, the one rendered button of that form (or tied to it by ``form=``) that says verify/submit/confirm,
+# else the one that says continue/next/done/ok/send ("Send code again" beside "Verify" is not a second
+# candidate); in a widget with no form, the one such button in the
 # nearest enclosing element that has any. Two candidates at the same level press nothing, and nothing
 # outside the code's own form is ever a candidate. The button found is stamped ``slot="submit"`` under the
 # operation's own nonce and its label returned (cut to 40 characters; no value ever comes back). The press
@@ -793,15 +794,24 @@ __ROOTS__
   }
   const first = fills.length ? find("[" + slot + '="' + fills[0].index + '"]')[0] : null;
   if (!first) return { __proto__: null, found: false };
-  const words = /\b(verify|submit|confirm|continue|next|done|ok|send)\b/i;
+  // A word that submits the code outranks one that may also mean something else ("Send code again").
+  const ranks = [/\b(verify|submit|confirm)\b/i, /\b(continue|next|done|ok|send)\b/i];
   const sel = "button, input[type=submit], input[type=button], [role=button]";
-  const candidates = (list) => list.filter((b) => shown(b) && words.test(labelOf(b)));
+  const candidates = (list) => {
+    const shownList = list.filter(shown);
+    for (const words of ranks) {
+      const hits = shownList.filter((b) => words.test(labelOf(b)));
+      if (hits.length) return hits;
+    }
+    return [];
+  };
   let found = [];
   if (first.form) {
     const own = Array.from(first.form.querySelectorAll(sel));
     const tied = first.form.id ? Array.from(first.ownerDocument.querySelectorAll(sel)).filter((b) => b.getAttribute("form") === first.form.id) : [];
     found = candidates(Array.from(new Set([...own, ...tied])));
   } else {
+    // An outer scope holds everything an inner one does: the nearest scope with a candidate decides.
     for (let scope = first.parentElement, depth = 0; scope && depth < 8; depth += 1, scope = scope.parentElement) {
       found = candidates(Array.from(scope.querySelectorAll(sel)));
       if (found.length) break;

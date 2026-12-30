@@ -1001,13 +1001,16 @@ def _enter_code_into(backend: Any, handle: str, meta: Any, origin: str, task_id:
         register_vault_redaction_value(code)
         secret = {"code": code}
         fills = build_otp_fills(controls, code)
-        boxes = [c for c in controls if c.control.max_length == 1]
-        if len(boxes) > 1 and len(fills) == 1 and len(boxes) == len(controls):
-            # A per-digit widget whose box count is not the code's length: the whole code would land in one
-            # one-character box.
+        target = {c.control.index: c.control for c in controls}
+        limit = target[fills[0]["index"]].max_length if len(fills) == 1 and fills[0]["index"] in target else None
+        if limit is not None and limit < len(code):
+            # The code does not fit the one box it would go to: a per-digit widget whose box count is not the
+            # code's length, or a box too short for it. Nothing is written rather than a cut code.
+            boxes = sum(1 for c in controls if c.control.max_length == 1)
+            where = f"{boxes} one-digit code boxes" if boxes > 1 else f"a code box for {limit} characters"
             return json.dumps({"success": False, "error_type": "code_length_mismatch",
-                               "error": (f"The page has {len(boxes)} one-digit code boxes but the code entered has "
-                                         f"{len(code)} characters. Nothing was entered; ask the user to check the code.")})
+                               "error": (f"The page has {where} but the code entered has {len(code)} characters. "
+                                         "Nothing was entered; ask the user to check the code.")})
         before = _visible_texts(task_id, frame, origin)
         written = _write_code(task_id, fills, part_origin, nonce, secret)
         if not written.get("success"):
@@ -1231,7 +1234,15 @@ def _result_text(task_id: str, frame: Optional[_FrameCtx], origin: str, before: 
         # A page answers in steps ("Verifying..." first): the answer is what holds for _CODE_RESULT_STABLE_S.
         if (last and time.monotonic() - since >= _CODE_RESULT_STABLE_S) or time.monotonic() >= deadline:
             break
-    return _code_scrubbed(" / ".join(last), code)[:_RESULT_TEXT_MAX]
+    # Scrubbed line by line and cut at a whole line, so the cap never splits a line or a [REDACTED] mark.
+    kept: list[str] = []
+    for line in (_code_scrubbed(ln, code) for ln in last):
+        if len(" / ".join([*kept, line])) > _RESULT_TEXT_MAX:
+            if not kept:
+                kept.append(line[:_RESULT_TEXT_MAX].rsplit(" ", 1)[0])
+            break
+        kept.append(line)
+    return " / ".join(kept)
 
 
 @plugin_errors_as_refusal
