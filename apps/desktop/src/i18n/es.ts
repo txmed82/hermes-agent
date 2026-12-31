@@ -6019,7 +6019,9 @@ export const esOverrides = {
     vaultCodeFootnote:
       'Consejo: guarda la clave del autenticador con este acceso en Configuración → Contraseñas e inicios de sesión y Hermes introducirá los códigos por ti.',
     vaultCodeSkip: 'Omitir',
-    vaultCodeConfirm: 'Introducir código'
+    vaultCodeConfirm: 'Introducir código',
+    vaultCodePressAfter: (label: string) => `Pulsar «${label}» después de introducir el código`,
+    vaultCodeConfirmAndPress: (label: string) => `Introducir código y pulsar ${label}`
   },
   desktop: {
     audioReadFailed: 'No se pudo leer el audio grabado',

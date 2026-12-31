@@ -4742,6 +4742,8 @@ export interface Translations extends NoticeTranslations, BillingTranslations {
     vaultCodeFootnote: string
     vaultCodeSkip: string
     vaultCodeConfirm: string
+    vaultCodePressAfter: (label: string) => string
+    vaultCodeConfirmAndPress: (label: string) => string
     vaultUnlockPlaceholder: string
     vaultUnlockKeepLocked: string
     vaultUnlockConfirm: string

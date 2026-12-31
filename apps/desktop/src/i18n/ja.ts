@@ -4298,7 +4298,9 @@ export const jaOverrides = {
     vaultCodeFootnote:
       'ヒント：「設定 → パスワードとログイン」でこのログインに認証キーを保存すると、Hermes がコードを自動入力します。',
     vaultCodeSkip: 'スキップ',
-    vaultCodeConfirm: 'コードを入力'
+    vaultCodeConfirm: 'コードを入力',
+    vaultCodePressAfter: label => `コード入力後に「${label}」を押す`,
+    vaultCodeConfirmAndPress: label => `コードを入力して${label}を押す`
   },
 
   desktop: {

@@ -437,7 +437,13 @@ const vaultCode: Handler = ctx => {
   }
 
   rememberServerRequest(ctx.request)
-  setVaultCodeRequest({ hint: str(p.hint), requestId: ctx.request.id, sessionId: ctx.sessionId || null, site })
+  setVaultCodeRequest({
+    hint: str(p.hint),
+    requestId: ctx.request.id,
+    sessionId: ctx.sessionId || null,
+    site,
+    submitLabel: str(p.submit_label)
+  })
   markNeedsInput(ctx)
   notifyInput(ctx, translateNow('prompts.vaultCodeTitle', site))
 }

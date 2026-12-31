@@ -19,7 +19,14 @@ import {
   waitForBotChatReply
 } from '@hermes/plugin-sdk'
 
-import { $openBotChat, $pendingBotOpen, $selectedBot, lastToastedPreview, saveSelectedRosterBot } from './bot-state'
+import {
+  $botsPaneVisible,
+  $openBotChat,
+  $pendingBotOpen,
+  $selectedBot,
+  lastToastedPreview,
+  saveSelectedRosterBot
+} from './bot-state'
 import { isStaleBotChatTile, notifyBotOpenFailure, openBotCanonicalChat, prepareBotSource } from './canonical-chat'
 import type { BotChatOpenIntent } from './canonical-chat'
 import { $botMeta, $lastRoster, botActivitySession, botRosterKey, botSelectionKey } from './data'
@@ -769,6 +776,85 @@ function focusExistingBotTab(bot: RosterRow): null | { registryId: string; store
   } catch {
     return null
   }
+}
+
+let bootBotChatFocusSettled = false
+// Stamped by the first roster answer, not at import: a slow wake/reconnect can
+// take longer than the window before any roster answer is possible.
+let bootBotChatFocusStartedAt: null | number = null
+
+/** How long after the first roster answer the restore may still act. A tile
+ *  the layout has not re-docked yet cannot be fronted, so a miss retries on the
+ *  next roster answer inside this window; past it, the screen belongs to
+ *  whatever the user did. */
+export const BOOT_BOT_CHAT_FOCUS_WINDOW_MS = 60_000
+
+/** Test-only: let the next roster hydration run the boot restore again. */
+export function resetBootBotChatFocus(now: null | number = null): void {
+  bootBotChatFocusSettled = false
+  bootBotChatFocusStartedAt = now
+}
+
+/** After a relaunch, put the selected bot's Bot Chat back on screen when the
+ *  Bots rail still shows that bot but the layout restore fronted another chat.
+ *  The reload re-docks every persisted tile and can land on main, which holds
+ *  whatever ordinary thread the route remembered; the user, seeing the bot
+ *  still selected, typed into that thread. Decided once per window and only
+ *  just after the first roster answer, which settles it (a launch into
+ *  Sessions, the Bot Chat already focused, or a user open all settle it as a
+ *  no-op), except that a canonical tab the layout has not re-docked yet is
+ *  retried on later answers within BOOT_BOT_CHAT_FOCUS_WINDOW_MS. Presentation
+ *  only: it fronts an ALREADY-OPEN canonical tab (focusExistingBotTab) and
+ *  never resolves, opens or mints anything. Returns the fronted stored id, or
+ *  null. */
+export function restoreSelectedBotChatFocus(bot: null | RosterRow | undefined, now = Date.now()): null | string {
+  if (bootBotChatFocusSettled) {
+    return null
+  }
+
+  bootBotChatFocusStartedAt ??= now
+
+  if (now - bootBotChatFocusStartedAt > BOOT_BOT_CHAT_FOCUS_WINDOW_MS) {
+    bootBotChatFocusSettled = true
+
+    return null
+  }
+
+  const canonicalIds = [bot?.canonical_session?.id, bot?.canonical_session?.resolved_id].filter(Boolean).map(String)
+  const focused = String(host.state.focusedStoredSessionId?.get?.() || '')
+
+  // Acts only before the person has done anything in this window: an open
+  // through any door, or any pointer press or key (a tab click opens nothing
+  // but is still their choice). Focus the app moves on its own (the route
+  // resume landing main on the remembered thread, a tile re-dock) is not input,
+  // so it never stands the restore down. A shell that cannot tell refuses.
+  const userChose = typeof host.userActedSinceLaunch !== 'function' || host.userActedSinceLaunch()
+
+  if (
+    userChose ||
+    typeof host.focusOpenWorkspaceSession !== 'function' ||
+    !bot ||
+    !$botsPaneVisible.get() ||
+    $pendingBotOpen.get() ||
+    $openBotChat.get() ||
+    $groupChatWorkspace.get() ||
+    canonicalIds.length === 0 ||
+    canonicalIds.includes(focused)
+  ) {
+    bootBotChatFocusSettled = true
+
+    return null
+  }
+
+  const fronted = focusExistingBotTab(bot)?.storedSessionId ?? null
+
+  // Fronted: done. Not fronted: the tab may simply not be docked yet, so the
+  // next roster answer inside the window tries again.
+  if (fronted) {
+    bootBotChatFocusSettled = true
+  }
+
+  return fronted
 }
 
 /** Select one exact roster owner and open its canonical Bot Chat — the same

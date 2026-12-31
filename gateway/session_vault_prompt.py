@@ -60,7 +60,7 @@ def vault_prompt_scope(turn, agent):
         live = authority.sessions.get(session_id)
         return live is not None and bool(live.event_stream.fanout.transports())
 
-    def ask(method, params, timeout):
+    def ask_result(method, params, timeout):
         # A request no viewer answered (none attached, every one declined with an error, a timeout) is not
         # a decline: the tool must not tell the agent the user declined a card they were never shown.
         from gateway.session_server_requests import ask_viewer_result
@@ -70,6 +70,10 @@ def vault_prompt_scope(turn, agent):
             cancelled=lambda: bool(getattr(agent, "_interrupt_requested", False)))
         if result is None:
             raise unlock.VaultPromptUnavailable
+        return result
+
+    def ask(method, params, timeout):
+        result = ask_result(method, params, timeout)
         return result.get("value") if isinstance(result.get("value"), str) else ""
 
     def unlock_prompt(backend, display_name):
@@ -84,8 +88,12 @@ def vault_prompt_scope(turn, agent):
             return None
         return data if isinstance(data, dict) and data.get("password") else None
 
-    def code_prompt(site, hint):
-        return ask("vault.code", {"site": site, "hint": hint}, CODE_TIMEOUT_S)
+    def code_prompt(site, hint, submit_label=""):
+        # One card for the code and "press <submit_label> after entering it": the answer is {value, submit}.
+        params = {"site": site, "hint": hint, **({"submit_label": submit_label} if submit_label else {})}
+        result = ask_result("vault.code", params, CODE_TIMEOUT_S)
+        answer = unlock.code_answer(result if isinstance(result, dict) else {})
+        return answer if submit_label else answer.code
 
     previous = (unlock.get_unlock_prompt_callback(), unlock.get_save_login_prompt_callback(),
                 unlock.get_code_prompt_callback(), unlock.get_current_session_id(), unlock.get_viewer_reach())

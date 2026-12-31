@@ -328,9 +328,19 @@ server_request("vault.save_login", params=VaultSaveLoginRequestParams, result=Va
 class VaultCodeRequestParams(ServerRequestParams):
     site: str | None = None
     hint: str | None = None
+    # The code form's own button (e.g. "Verify"): the card also asks whether to press it once the code is in.
+    submit_label: str | None = None
 
 
-server_request("vault.code", params=VaultCodeRequestParams, result=ValueResult,
+class VaultCodeResult(Result):
+    """The code (``''`` = skipped) and, when the request named ``submit_label``, whether to press that button
+    after the code is entered (absent: the card did not ask)."""
+
+    value: str
+    submit: bool | None = None
+
+
+server_request("vault.code", params=VaultCodeRequestParams, result=VaultCodeResult,
                doc="A one-time / 2FA code the user reads from their device.")
 
 

@@ -35,6 +35,7 @@ import { isBackfilledFacePng } from './avatar-image'
 import {
   $botChatFocused,
   $focusedBotOwner,
+  $focusedChatStoredId,
   $pendingBotOpen,
   $selectedRosterKey,
   focusedRosterOwner,
@@ -136,6 +137,7 @@ export function BotRow({ bot, onDelete, onEdit, onGroup, onNewSection, showHandl
   const pendingOpenKey = useValue($pendingBotOpen)?.key
   const isOpening = pendingOpenKey === botRosterKey(bot)
   const botChatFocused = useValue($botChatFocused)
+  const focusedChatStoredId = useValue($focusedChatStoredId)
   const activeGroup = useValue($groupChatWorkspace)
   const allMeta = useValue($botMeta)
   const meta = botRosterMeta(bot, allMeta)
@@ -153,12 +155,20 @@ export function BotRow({ bot, onDelete, onEdit, onGroup, onNewSection, showHandl
   // A selected group chat suppresses every bot-row highlight: the group row
   // owns the selection then (#88979).
   const activeConnectionId = String(host.state.connectionId?.get?.() || 'local').trim()
+
   // The highlight follows whoever owns the MAIN workspace. While a chat owns
   // it, that chat's profile wins (a stale roster click must not key the
   // highlight to a bot you are not reading). With no focused chat, the
   // source-qualified selection is the owner — and it is the only rule that
   // can highlight a remote row, which has no focusable local chat.
-  const isActive = botRowOwnsWorkspace(bot, activeGroup, botChatFocused, focusedOwner, selectedRosterKey)
+  const isActive = botRowOwnsWorkspace(
+    bot,
+    activeGroup,
+    botChatFocused,
+    focusedOwner,
+    selectedRosterKey,
+    focusedChatStoredId
+  )
 
   const { shape, color, image } = botAppearance(bot.name, meta)
   // Keep user photos/pets. Drop the 160px SVG backfill so the math face can move.

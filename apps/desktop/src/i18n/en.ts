@@ -5292,7 +5292,9 @@ export const en: Translations = {
     vaultCodeFootnote:
       'Tip: save the authenticator key with this login in Settings → Passwords & Logins and Hermes enters codes for you.',
     vaultCodeSkip: 'Skip',
-    vaultCodeConfirm: 'Enter code'
+    vaultCodeConfirm: 'Enter code',
+    vaultCodePressAfter: label => `Press “${label}” after entering the code`,
+    vaultCodeConfirmAndPress: label => `Enter code and press ${label}`
   },
 
   desktop: {

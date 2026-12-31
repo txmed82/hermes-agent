@@ -42,8 +42,46 @@ def get_unlock_prompt_callback() -> Optional[UnlockPrompt]:
     return getattr(_callback_tls, "prompt", None)
 
 
-# (site, hint) -> the one-time code the user reads off their phone/email/app, "" when declined.
-CodePrompt = Callable[[str, str], str]
+# (site, hint) -> the one-time code the user reads off their phone/email/app, "" when declined. A surface that
+# can also ask "press <button> after entering it" in the same card takes a ``submit_label`` keyword and returns
+# a ``CodeAnswer`` (see ``ask_code``).
+CodePrompt = Callable[..., object]
+
+
+class CodeAnswer(NamedTuple):
+    """The code card's answer: the code (``""`` = declined) and the user's choice to press the code form's
+    own button (``submit_label``) once it is in. ``submit`` is None when the surface did not ask."""
+    code: str
+    submit: Optional[bool] = None
+
+
+def _takes_submit_label(prompt: Callable) -> bool:
+    import inspect
+    try:
+        params = inspect.signature(prompt).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(p.name == "submit_label" and p.kind is not inspect.Parameter.POSITIONAL_ONLY for p in params)
+
+
+def code_answer(raw: object) -> CodeAnswer:
+    """A code card's answer frame ``{value, submit?}`` (or a surface's plain string) as a ``CodeAnswer``.
+    Only a real boolean ``submit`` counts as the user's choice."""
+    if isinstance(raw, CodeAnswer):
+        return raw
+    if isinstance(raw, dict):
+        value, submit = raw.get("value"), raw.get("submit")
+        return CodeAnswer(value if isinstance(value, str) else "", submit if isinstance(submit, bool) else None)
+    return CodeAnswer(raw if isinstance(raw, str) else "", None)
+
+
+def ask_code(prompt: Callable, site: str, hint: str, *, submit_label: str = "") -> CodeAnswer:
+    """Ask the surface's code card for the code; with ``submit_label`` the same card asks whether to press
+    that button once the code is in (a surface that cannot ask leaves ``submit`` None). Raises
+    ``VaultPromptUnavailable`` when nobody answered."""
+    if submit_label and _takes_submit_label(prompt):
+        return code_answer(prompt(site, hint, submit_label=submit_label))
+    return code_answer(prompt(site, hint))
 
 
 def set_code_prompt_callback(cb: Optional[CodePrompt]) -> None:

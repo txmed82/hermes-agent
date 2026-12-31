@@ -24,6 +24,7 @@ from browser.supervisor_dialogs import (
     DEFAULT_DIALOG_POLICY, DEFAULT_DIALOG_TIMEOUT_S, RECENT_DIALOGS_MAX, _VALID_POLICIES, DialogRecord,
     DialogSupervisionMixin, PendingDialog,
 )
+from browser.supervisor_child_frames import ChildFrame, ChildFrameMixin, runtime_value
 from browser.supervisor_frames import FrameInfo, FrameTrackingMixin
 
 # ``websockets`` costs ~22 ms at import and is only needed once a supervisor connects.
@@ -79,6 +80,21 @@ def _err(exc: BaseException) -> dict[str, Any]:
     return _fail(f"{type(exc).__name__}: {exc}")
 
 
+def _opened_from(target_id: Optional[str], targets: list[dict[str, Any]]) -> list[str]:
+    """``target_id`` and every page target opened from it, directly or through another of them
+    (``TargetInfo.openerId``: a ``window.open`` popup), nearest first. ``[]`` for no target."""
+    if not target_id:
+        return []
+    family, i = [target_id], 0
+    while i < len(family):
+        for t in targets:
+            tid = t.get("targetId")
+            if t.get("type") == "page" and t.get("openerId") == family[i] and tid and tid not in family:
+                family.append(tid)
+        i += 1
+    return family
+
+
 @dataclass(frozen=True)
 class SupervisorSnapshot:
     """Read-only snapshot of supervisor state for tool handlers."""
@@ -98,7 +114,7 @@ class SupervisorSnapshot:
         return out
 
 
-class CDPSupervisor(DialogSupervisionMixin, FrameTrackingMixin):
+class CDPSupervisor(DialogSupervisionMixin, FrameTrackingMixin, ChildFrameMixin):
     """One supervisor per (task_id, cdp_url) pair. ``start()`` spawns a daemon thread
     running its own asyncio loop, connects, attaches to the first page target, enables
     domains and auto-attach. ``snapshot()`` / ``respond_to_dialog()`` / ``evaluate_runtime()``
@@ -134,6 +150,17 @@ class CDPSupervisor(DialogSupervisionMixin, FrameTrackingMixin):
         # ``evaluate_runtime`` reports the count its script was sent under; ``insert_text`` refuses
         # once it moved, so a keystroke checked on one document never lands in the next one.
         self._documents: dict[str, int] = {}
+        # Per frame id: how many documents it has committed, on whichever session reported it. A frame
+        # keystroke (``insert_text_frame``) refuses once its frame moved past the checked count.
+        self._frame_navs: dict[str, int] = {}
+        # Cross-origin child frames the vault registered (``child_frames``), by (page session, frame id),
+        # and the iframe targets it is attaching right now (their attach event is its own, not a frame
+        # for ``_frames``).
+        self._child_frames: dict[tuple[str, str], ChildFrame] = {}
+        self._frame_attach_pending: set[str] = set()
+        # The sessions the vault attached to card frames: their Page events count frame documents but
+        # never become a frame's routing session in ``_frames`` (their detach would clear it).
+        self._vault_frame_sessions: set[str] = set()
         # The tab the task's browser_exec daemon last drove (``set_driven_target``); ``focus_page`` prefers it.
         self._driven_target_id: Optional[str] = None
         # Dialog auto-dismiss watchdog handles (per dialog id) + id generator.
@@ -269,24 +296,12 @@ class CDPSupervisor(DialogSupervisionMixin, FrameTrackingMixin):
             except Exception as exc2:
                 return _err(exc2)
 
-        # Response: {"result": {"result": {"type", "value", ...}, "exceptionDetails"?}}
-        result_payload = response.get("result", {}) if isinstance(response, dict) else {}
-        exception_details = result_payload.get("exceptionDetails")
-        if exception_details:
-            exc_text = exception_details.get("text") or "JavaScript exception"
-            description = (exception_details.get("exception") or {}).get("description")
-            return _fail(f"{exc_text}: {description}" if description else exc_text)
-
-        result_obj = result_payload.get("result", {})
-        result_type = result_obj.get("type", "undefined")
-        if "value" in result_obj:
-            value = result_obj["value"]
-        elif result_type == "undefined":
-            value = None
-        else:
-            # Non-serializable (functions, DOM nodes…) — give the model the browser's description.
-            value = result_obj.get("description") or result_obj.get("unserializableValue")
-        return {"ok": True, "result": value, "result_type": result_type, "document": document}
+        # Response: {"result": {"result": {"type", "value", ...}, "exceptionDetails"?}}; a
+        # non-serializable value (functions, DOM nodes…) comes back as the browser's description.
+        out = runtime_value(response)
+        if out.get("ok"):
+            out["document"] = document
+        return out
 
     def _document_of(self, session_id: Optional[str]) -> int:
         with self._state_lock:
@@ -354,6 +369,75 @@ class CDPSupervisor(DialogSupervisionMixin, FrameTrackingMixin):
             return _fail(f"Input.insertText failed: {response['error']}")
         return {"ok": True}
 
+    def page_frames(self, session_id: str, *, timeout: float = 5.0) -> dict[str, Any]:
+        """Every frame of the page on ``session_id`` as the BROWSER lists it, whatever its scripts can see.
+
+        A page script cannot see a frame inside a closed shadow root; the browser can. The vault types a
+        card only when the page's scripts account for every frame that could take the focus, so it
+        compares this listing with what its own walk found. Two sources, because neither has them all:
+        ``Page.getFrameTree`` on the page session lists the frames in the page's process (the top frame,
+        same-origin and same-site frames, at every depth), and ``Target.getTargets`` lists the frames in
+        other processes (``type`` iframe) with the frame they hang from (``parentFrameId``, which Chrome
+        reports for iframe targets); only those hanging from a frame of this page count, and a browser
+        that leaves ``parentFrameId`` out gets no listing at all. A frame inside an out-of-process frame is that frame's
+        business: the vault never looks into one.
+
+        Returns ``{"ok": True, "main": <top frame id>, "frames": [{"id", "parent", "origin", "oopif"}]}``
+        (the top frame has ``parent`` None; an out-of-process frame's ``origin`` is read from its URL)
+        or ``{"ok": False, "error", "code"?}``; ``session_changed`` once the supervisor moved off
+        ``session_id``. Never raises.
+        """
+        loop = self._loop
+        if loop is None or not loop.is_running():
+            return _fail("supervisor loop is not running")
+        with self._state_lock:
+            active, current = self._active, self._page_session_id
+        if not active:
+            return _fail("supervisor is not active")
+        if not session_id or session_id != current:
+            return _fail(_SESSION_CHANGED, code="session_changed")
+
+        async def _list() -> dict[str, Any]:
+            from agent.vault_store import normalize_origin
+
+            tree = (await self._cdp("Page.getFrameTree", session_id=session_id, timeout=timeout)
+                    ).get("result", {}).get("frameTree") or {}
+            main = (tree.get("frame") or {}).get("id")
+            if not main:
+                return _fail("the page reported no frame tree")
+            frames: list[dict[str, Any]] = []
+            stack: list[tuple[dict[str, Any], Optional[str]]] = [(tree, None)]
+            while stack:
+                node, parent = stack.pop()
+                frame = node.get("frame") or {}
+                if frame.get("id"):
+                    frames.append({"id": frame["id"], "parent": parent, "origin": str(frame.get("securityOrigin") or ""),
+                                   "oopif": False})
+                stack.extend((child, frame.get("id")) for child in node.get("childFrames") or [])
+            local = {f["id"] for f in frames}
+            targets = (await self._cdp("Target.getTargets", timeout=timeout)).get("result", {}).get("targetInfos", [])
+            for target in targets:
+                if target.get("type") != "iframe":
+                    continue
+                if "parentFrameId" not in target:
+                    # A browser that does not name the frame an out-of-process frame hangs from cannot say
+                    # whether it is on this page: no listing (the vault then types nothing).
+                    return _fail("the browser does not name the parent frame of its out-of-process frames")
+                if target["parentFrameId"] not in local:
+                    continue
+                try:
+                    origin = normalize_origin(str(target.get("url") or ""))
+                except Exception:  # health: allow BLE001 -- about:blank, data: and the like have no origin
+                    origin = ""
+                frames.append({"id": target.get("targetId"), "parent": target["parentFrameId"], "origin": origin,
+                               "oopif": True})
+            return {"ok": True, "main": main, "frames": frames}
+
+        try:
+            return _schedule(_list(), loop, timeout=timeout * 2 + 1)
+        except Exception as exc:  # health: allow BLE001 -- the caller fails closed on any failure
+            return _err(exc)
+
     def set_driven_target(self, target_id: Optional[str]) -> None:
         """Record the CDP target the task's browser_exec session drives (None: unknown)."""
         with self._state_lock:
@@ -369,7 +453,10 @@ class CDPSupervisor(DialogSupervisionMixin, FrameTrackingMixin):
         one. When the tab browser_exec drives (``set_driven_target``) is on one of the origins it is the
         only candidate, probe or not: on a shared CDP browser another matching tab can be another
         session's or a stale one, and that holds across all the origins at once (a tab on the first
-        saved site never outranks the driven tab on the second). Returns
+        saved site never outranks the driven tab on the second). A popup the driven tab opened
+        (``openerId``, at any depth) counts as the driven tab's own: with ``accept`` the driven tab is
+        tried first and its popups after it, so a code or sign-in form a page opens in a window of its
+        own (Google's "Confirm it's you") is found while the agent still drives the page. Returns
         ``{"ok": True, "url", "session_id"}`` (the session it attached, for the caller to pin) or
         ``{"ok": False, "error"}``; on failure the previous session stays."""
         wanted = (origin,) if isinstance(origin, str) else tuple(origin)
@@ -399,11 +486,18 @@ class CDPSupervisor(DialogSupervisionMixin, FrameTrackingMixin):
                     continue
             with self._state_lock:
                 driven = self._driven_target_id
-            probe = accept
-            if own := [c for c in candidates if c[0] == driven]:
-                # Focus our own tab even before its form renders (the fill then finds no field) rather
-                # than let the probe fall through to another session's tab on the same origin.
-                candidates, probe = own, None
+            family = _opened_from(driven, targets)
+            probe, fallback = accept, None
+            if own := sorted((c for c in candidates if c[0] in family), key=lambda c: family.index(c[0])):
+                # The driven tab and the popups it opened (window.open: Google's "Confirm it's you", an OAuth
+                # sign-in) are the only candidates: on a shared CDP browser another matching tab can be another
+                # session's. The driven tab wins while its form probe passes (or when it opened nothing); else
+                # the first of its popups whose probe passes. When none does, the first of them is focused
+                # anyway, even before its form renders (the fill then finds no field), rather than let the probe
+                # fall through to another session's tab on the same origin.
+                candidates, fallback = own, own[0]
+                if len(own) == 1 and own[0][0] == driven:
+                    probe = None
             for target_id, url in candidates:
                 sid = await _attach(target_id)
                 if probe:
@@ -415,6 +509,11 @@ class CDPSupervisor(DialogSupervisionMixin, FrameTrackingMixin):
                 with self._state_lock:
                     self._page_session_id = sid
                 return {"ok": True, "url": url, "session_id": sid}
+            if fallback is not None:
+                sid = await _attach(fallback[0])
+                with self._state_lock:
+                    self._page_session_id = sid
+                return {"ok": True, "url": fallback[1], "session_id": sid}
             return _fail(f"no open page on {', '.join(o for o in wanted if o) or 'any site'}" + (" with the expected form" if accept and candidates else ""))
 
         try:

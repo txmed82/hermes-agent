@@ -553,11 +553,13 @@ export interface VaultSaveLoginRequest extends KeyedPrompt {
 const vaultSave = keyedPromptStore<VaultSaveLoginRequest>()
 
 // Second-factor code for the page the agent is on: `vault.code` server request,
-// answered `{value: code}`; "" skips.
+// answered `{value: code}`; "" skips. With `submitLabel` (the form's own button, e.g. "Verify") the same
+// card asks whether to press it once the code is in, answered `{value, submit}`.
 export interface VaultCodeRequest extends KeyedPrompt {
   site: string
   hint: string
   requestId: string
+  submitLabel?: string
 }
 
 const vaultCode = keyedPromptStore<VaultCodeRequest>()

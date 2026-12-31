@@ -1229,9 +1229,14 @@ describe('startFreshSessionDraft', () => {
     render(<Harness navigate={navigate} onReady={value => (handle = value)} requestGateway={requestGateway} />)
     await waitFor(() => expect(handle).not.toBeNull())
 
+    vi.mocked(noteActiveTreeGroup).mockClear()
     act(() => handle!.startFreshSessionDraft({ preserveRoute: true, workspaceTarget: null }))
 
     expect(revealTreePane).toHaveBeenCalledWith('workspace')
+    // The new chat takes focus too: the selection listener no longer homes on
+    // a null edge (reconnects clear the selection as well), so focus must not
+    // stay on a tile in another zone.
+    expect(noteActiveTreeGroup).toHaveBeenCalledWith(null)
     expect($terminalTakeover.get()).toBe(true)
   })
 })

@@ -282,8 +282,19 @@ def _wire_callbacks(sid: str):
             "vault.save_login", sid, {"origin": origin, "site": site}, timeout=180)))
 
     set_save_login_prompt_callback(save_login_cb)
-    set_code_prompt_callback(lambda site, hint: _vault_answer(server_requests.send(
-        "vault.code", sid, {"site": site, "hint": hint}, timeout=180)))
+
+    def code_cb(site, hint, submit_label=""):
+        # One card for the code and "press <submit_label> after entering it": the answer is {value, submit}.
+        params = {"site": site, "hint": hint, **({"submit_label": submit_label} if submit_label else {})}
+        result = server_requests.send("vault.code", sid, params, timeout=180)
+        if result is None:
+            from agent.vault_backends.unlock import VaultPromptUnavailable
+            raise VaultPromptUnavailable
+        from agent.vault_backends.unlock import code_answer
+        answer = code_answer(result)
+        return answer if submit_label else answer.code
+
+    set_code_prompt_callback(code_cb)
 
 
 def _vault_answer(result: dict | None) -> str:
