@@ -33,6 +33,7 @@ autofill (kernel-login-autofill.ts / fill_from_vault.ts).
 
 from __future__ import annotations
 
+import itertools
 import json
 import re
 import subprocess
@@ -1200,12 +1201,16 @@ _SHORT_CODE = 4
 
 
 def _submit_probe_fills(controls: list) -> list[dict[str, Any]]:
-    """The box the code form's button is looked up from before the code is known: the first one-digit box of a
-    split widget, else the box a whole code would go to (``build_otp_fills``' pick)."""
-    singles = sorted(c.control.index for c in controls if c.control.max_length == 1)
-    if len(singles) > 1:
-        return [{"index": singles[0]}]
-    return [{"index": max(controls, key=lambda c: c.score).control.index}] if controls else []
+    """The box the code form's button is looked up from before the code is known: the first box of a split
+    widget (``build_otp_fills``' rule: one-digit boxes, one form, adjacent in DOM order), else the box a whole
+    code would go to."""
+    if not controls:
+        return []
+    singles = sorted((c.control for c in controls if c.control.max_length == 1), key=lambda c: c.index)
+    if (len(singles) > 1 and len({c.form_index for c in singles}) == 1
+            and all(b.index - a.index == 1 for a, b in itertools.pairwise(singles))):
+        return [{"index": singles[0].index}]
+    return [{"index": max(controls, key=lambda c: c.score).control.index}]
 
 
 def _find_code_submit(task_id: str, fills: list[dict[str, Any]], part_origin: str, nonce: str, *,

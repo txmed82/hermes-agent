@@ -252,3 +252,20 @@ def test_a_card_frame_still_needs_no_frames_at_all():
                       return_value={"success": True, "result": json.dumps({"risky": False, "seen": 1, "shown": 0})}):
         assert browser_vault_tool._card_frame_typing_clear("t", sup, "S1", frame) is False
         assert browser_vault_tool._card_frame_typing_clear("t", sup, "S1", frame, hidden_frames_ok=True) is True
+
+
+def test_the_button_is_looked_up_from_the_box_the_code_will_go_to():
+    """A stray one-character box elsewhere (another form, not adjacent) is not a split widget: the lookup starts
+    from the code box itself, as the write will."""
+    from agent.vault_login_classifier import ClassifiedLoginControl, LoginControl
+    from tools.browser_vault_tool import _submit_probe_fills
+
+    def box(index, form, max_length, score=50):
+        return ClassifiedLoginControl(LoginControl(autocomplete="", form_index=form, index=index, label="", name="",
+                                                   type="text", max_length=max_length), score, "one-time-code")
+
+    stray_and_code = [box(0, 0, 1, score=40), box(5, 1, 1, score=40), box(7, 1, 6, score=100)]
+    assert _submit_probe_fills(stray_and_code) == [{"index": 7}]
+    split = [box(i, 2, 1, score=40) for i in range(3, 9)]
+    assert _submit_probe_fills(split) == [{"index": 3}]
+    assert _submit_probe_fills([]) == []
