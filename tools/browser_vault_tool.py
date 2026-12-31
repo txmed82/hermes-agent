@@ -964,6 +964,18 @@ _NO_CODE_FIELD = {"success": False, "error_type": "no_code_field",
                             "page to move on.")}
 
 
+# A rendered box a visitor can type into that the control inspection does not report (it reads <input> and
+# <select> only): a <textarea> or an editable region, in the page, its open shadow roots or same-origin frames.
+_OTHER_TYPING_AREA_PROBE = _deep_probe("textarea, [contenteditable]:not([contenteditable=false i])", frames=True)
+
+
+def _page_has_other_typing_area(task_id: str) -> bool:
+    """True when the current part shows a textarea or an editable region (or the answer cannot be read): a page
+    with one is not a page that is only a code step, whatever its one <input> says."""
+    res = _eval_js(task_id, _OTHER_TYPING_AREA_PROBE)
+    return not (res.get("success") and _parse_json_result(res.get("result")) is False)
+
+
 def _inspect_controls(task_id: str, nonce: str) -> list:
     """Every control of the current part (the page, or inside ``_in_frame`` one frame), stamped under
     ``nonce``; same-origin frames of the part are walked too. ``[]`` when it cannot be read."""
@@ -1015,6 +1027,8 @@ def _enter_code_on_page(backend: Any, handle: str, meta: Any, origin: str, effec
     # Last, a page that is only a code step: its one box, labelled just "Code" or "PIN" (Google's "Verify it's
     # you" window: "Enter the code"), on a page that says a code was sent. Never ahead of a frame's box.
     sole = classify_sole_code_box(page_controls, _visible_texts(effective_task_id, None, origin)[1] or "")
+    if sole and _page_has_other_typing_area(effective_task_id):
+        sole = []  # a rendered textarea or editable region: the page is more than a code step
     if sole:
         return _enter_code_into(backend, handle, meta, origin, effective_task_id, nonce, sole, None)
     return json.dumps(_NO_CODE_FIELD)

@@ -61,6 +61,7 @@ class _Sup:
         self.press_answer: Optional[dict] = None
         self.frame_text = "Confirm your payment method\nCode\nVerify"
         self.page_text = "Google Ads\nBilling"
+        self.typing_area = False
         self.after_press = "That code didn't work. Try again.\n6\n0\n4\nYour code " + CODE + " was checked"
 
     def current_page_session(self):
@@ -75,6 +76,8 @@ class _Sup:
         self.log.append(("page", None, expression))
         if "location.href" in expression:
             return {"ok": True, "result": self.top + "/aw/billing/verification", "document": 1}
+        if "contenteditable" in expression:  # the textarea/editable-region probe of the sole-box rule
+            return {"ok": True, "result": self.typing_area, "document": 1}
         if 'refused: "focus_lost"' in expression:
             index = int(expression.split('"index": ', 1)[1].split(",", 1)[0].rstrip("}]"))
             return {"ok": True, "result": {"focused": index}, "document": 1}
@@ -433,6 +436,9 @@ def test_a_loose_match_on_the_top_page_is_used_only_when_it_is_the_pages_one_tex
     alone.page_text = "Verify it's you\nEnter the 6-digit code Google just sent to your phone\nNext"
     out = json.loads(_enter(alone, submit=False))
     assert out["success"] is True and "frame" not in out and alone.page_typed == [CODE]
+    message = _Sup(page_box, [])  # the same page with a message textarea is more than a code step
+    message.page_text, message.typing_area = alone.page_text, True
+    assert json.loads(_enter(message))["error_type"] == "no_code_field" and message.page_typed == []
     redeem = _Sup(page_box, [])
     redeem.page_text = "Redeem your code\nEnter the code on your card\nRedeem"  # says no code was sent
     assert json.loads(_enter(redeem))["error_type"] == "no_code_field" and redeem.page_typed == []

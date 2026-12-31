@@ -265,3 +265,23 @@ def test_the_code_tab_probe_knows_googles_box_by_its_name_alone(chrome, site):
         assert driver.value(popup, renamed) is False
     finally:
         driver.ws.close()
+
+
+def test_a_popup_with_a_textarea_beside_the_box_is_more_than_a_code_step(chrome, site):
+    """The inspection reads <input> and <select> only; a rendered textarea beside the one box still means the
+    page is not just a code step, so nothing is asked and nothing is typed."""
+    from browser.supervisor import _SupervisorRegistry
+
+    driver = _Driver(chrome)
+    registry = _SupervisorRegistry()
+    try:
+        opener, popup = _open_popup(driver, site.opener)
+        driver.value(popup, "document.querySelector('form').appendChild(document.createElement('textarea')) && true")
+        sup = registry.get_or_start("t", chrome, start_timeout=10)
+        sup.set_driven_target(opener)
+        out = _enter_code(sup)
+        assert out["success"] is False and out["error_type"] == "no_code_field" and out["asked"] == []
+        assert driver.value(popup, "document.getElementById('idvPin').value") == ""
+    finally:
+        registry.stop_all()
+        driver.ws.close()
