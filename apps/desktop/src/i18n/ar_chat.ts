@@ -380,7 +380,9 @@ export const arChat = {
     vaultCodeFootnote:
       'تلميح: احفظ مفتاح المصادقة مع بيانات الدخول هذه في الإعدادات ← كلمات المرور وتسجيلات الدخول وسيُدخل Hermes الرموز نيابةً عنك.',
     vaultCodeSkip: 'تخطٍ',
-    vaultCodeConfirm: 'إدخال الرمز'
+    vaultCodeConfirm: 'إدخال الرمز',
+    vaultCodePressAfter: label => `اضغط «${label}» بعد إدخال الرمز`,
+    vaultCodeConfirmAndPress: label => `إدخال الرمز والضغط على ${label}`
   },
   desktop: {
     audioReadFailed: 'فشلت قراءة الصوت',

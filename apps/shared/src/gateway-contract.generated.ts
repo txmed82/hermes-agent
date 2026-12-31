@@ -5872,6 +5872,12 @@ export interface VaultCodeRequestParams {
   session_id: string
   site?: string | null
   hint?: string | null
+  submit_label?: string | null
+}
+/** The code (``''`` = skipped) and, when the request named ``submit_label``, whether to press that button after the code is entered (absent: the card did not ask). */
+export interface VaultCodeResult {
+  value: string
+  submit?: boolean | null
 }
 export interface ReadRangeRequestParams {
   session_id: string
@@ -7468,7 +7474,7 @@ export interface ServerRequestMap {
   /** Drive a guided tour highlight in the desktop renderer. */
   tour: { params: TourRequestParams; result: ValueResult }
   /** A one-time / 2FA code the user reads from their device. */
-  'vault.code': { params: VaultCodeRequestParams; result: ValueResult }
+  'vault.code': { params: VaultCodeRequestParams; result: VaultCodeResult }
   /** Save a login for a site the agent is about to fill; the answer is JSON {identifier, password}. */
   'vault.save_login': { params: VaultSaveLoginRequestParams; result: ValueResult }
   /** Master password to unlock an external password manager for this session. */

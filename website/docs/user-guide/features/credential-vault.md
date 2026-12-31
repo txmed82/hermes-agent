@@ -78,9 +78,16 @@ Sites that ask for a code after the password are handled the same way:
   `payments.google.com`, and a saved login's code may also go into a frame on
   another of that login's saved sites. A frame from any other site is never
   read or typed into. When the form has its own Verify (or Submit, Confirm,
-  Continue) button, Hermes asks you once the code is in whether to press it,
-  and then reports what the page said ("Your payment method is verified",
-  "That code didn't work"), never the code.
+  Continue) button, the code prompt also shows "Press Verify after entering
+  the code", ticked: one answer enters the code and presses the button (untick
+  it to only enter the code). Hermes then reports what the page said ("Your
+  payment method is verified", "That code didn't work"), never the code. An
+  app whose code prompt has no such box (an older phone app) gets a separate
+  question about the button once the code is in.
+  The prompt goes to the apps open on this chat. If none can show it (only a
+  phone app without code prompts is attached), Hermes says so and types
+  nothing; an answer that is not a one-time code (letters and digits, at most
+  12) is never typed either.
 - **Passkeys, hardware keys, app approvals** ("tap Approve in Duo"): nothing
   to type. The agent tells you to complete it on your device and waits for
   the page to move on.

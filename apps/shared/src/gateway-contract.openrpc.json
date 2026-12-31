@@ -49061,12 +49061,51 @@
             ],
             "default": null,
             "title": "Hint"
+          },
+          "submit_label": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Submit Label"
           }
         },
         "required": [
           "session_id"
         ],
         "title": "VaultCodeRequestParams",
+        "type": "object"
+      },
+      "VaultCodeResult": {
+        "additionalProperties": false,
+        "description": "The code (``''`` = skipped) and, when the request named ``submit_label``, whether to press that button\nafter the code is entered (absent: the card did not ask).",
+        "properties": {
+          "value": {
+            "title": "Value",
+            "type": "string"
+          },
+          "submit": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Submit"
+          }
+        },
+        "required": [
+          "value"
+        ],
+        "title": "VaultCodeResult",
         "type": "object"
       },
       "VaultItem": {
@@ -52473,7 +52512,7 @@
       "result": {
         "name": "result",
         "schema": {
-          "$ref": "#/components/schemas/ValueResult"
+          "$ref": "#/components/schemas/VaultCodeResult"
         }
       }
     },

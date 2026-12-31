@@ -5479,7 +5479,9 @@ export const frOverrides = {
     vaultCodeFootnote:
       "Astuce : enregistrez la clé d'authentification avec cet identifiant dans Paramètres → Mots de passe et identifiants ; Hermes saisira alors les codes pour vous.",
     vaultCodeSkip: 'Ignorer',
-    vaultCodeConfirm: 'Saisir le code'
+    vaultCodeConfirm: 'Saisir le code',
+    vaultCodePressAfter: label => `Appuyer sur « ${label} » après la saisie du code`,
+    vaultCodeConfirmAndPress: label => `Saisir le code et appuyer sur ${label}`
   },
   desktop: {
     audioReadFailed: "Impossible de lire l'audio enregistré",
