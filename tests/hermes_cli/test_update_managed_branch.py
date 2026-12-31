@@ -92,3 +92,37 @@ def test_prefixes_come_from_updates_config(monkeypatch, configured, expected):
 
 def test_no_git_checkout_is_not_refused(tmp_path):
     assert managed_branch_refusal(tmp_path) is None
+
+
+def test_docker_heuristic_keeps_its_update_guidance_over_a_managed_branch(repo, monkeypatch):
+    """A container install with a bind-mounted .git is still updated by pulling its image."""
+    import hermes_cli.config as config
+    import hermes_cli.steward as steward
+
+    _git(repo, "checkout", "-q", "-b", "colin/live-base-v1.1.2")
+    monkeypatch.setattr("hermes_cli.image_provenance.IMAGE_PROVENANCE_PATH", repo.parent / "absent.json")
+    monkeypatch.setattr(steward, "sealed_steward", lambda *a, **k: None)
+    monkeypatch.setattr(config, "detect_install_method", lambda *a, **k: "docker")
+    refusal = evaluate_update_admission(repo)
+    assert refusal is not None and refusal.code == "docker"
+
+
+def test_update_check_payload_is_not_applyable_on_a_managed_branch(repo, monkeypatch):
+    import asyncio
+
+    from hermes_cli import version_info
+    from hermes_cli.web_routers import actions
+
+    _git(repo, "checkout", "-q", "-b", "colin/live-base-v1.1.2")
+    monkeypatch.setattr("hermes_cli.image_provenance.IMAGE_PROVENANCE_PATH", repo.parent / "absent.json")
+    monkeypatch.setattr(actions, "_server_path", lambda name: repo)
+    monkeypatch.setattr(actions, "_dashboard_local_update_managed_externally", lambda: False)
+    monkeypatch.setattr(actions, "is_commit_build", lambda root: False)
+    version_info._reset_version_info_cache()
+    payload = asyncio.run(actions._build_update_check_payload(force=True, profile=None))
+    assert payload["can_apply"] is False
+    assert payload["update_available"] is False
+    assert payload["channel_selectable"] is False
+    assert "colin/live-base-v1.1.2" in payload["message"]
+    assert "deploy_live.py" in payload["update_command"]
+    assert actions._UPDATE_REFUSAL_ERROR_CODES["managed-branch"] == "managed_branch_update_required"

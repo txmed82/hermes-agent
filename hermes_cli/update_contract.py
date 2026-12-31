@@ -205,14 +205,6 @@ def evaluate_update_admission(project_root: Path) -> Optional[UpdateRefusal]:
     except Exception as exc:
         logger.debug("Image provenance check failed (using heuristics): %s", exc)
 
-    # After the image marker (authoritative for image installs): a reviewed live-base source checkout.
-    try:
-        refusal = managed_branch_refusal(project_root)
-        if refusal is not None:
-            return refusal
-    except Exception as exc:
-        logger.debug("Managed-branch admission check failed: %s", exc)
-
     # Layer 2: install stamp / steward classification. A sealed tree (no
     # ``.git``) belongs to a steward — the desktop app bundle, a Docker
     # image, the Nix store — and only the steward updates it. This is the
@@ -249,6 +241,16 @@ def evaluate_update_admission(project_root: Path) -> Optional[UpdateRefusal]:
             return _refusal(method if method == "apt" else "nix", method)
     except Exception as exc:
         logger.debug("Install-method admission check failed: %s", exc)
+
+    # After the image/package heuristics: a reviewed live-base git checkout. A container or package
+    # install with a bind-mounted .git keeps its own update guidance; only a plain source checkout is
+    # refused here with the reviewed deploy route.
+    try:
+        refusal = managed_branch_refusal(project_root)
+        if refusal is not None:
+            return refusal
+    except Exception as exc:
+        logger.debug("Managed-branch admission check failed: %s", exc)
 
     # Last: a sealed install keeps its own guidance. Otherwise its dependency sync is refused
     # (pm.environments.refuse_dependency_change), and only after the pull.

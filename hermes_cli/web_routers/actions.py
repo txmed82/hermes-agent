@@ -78,7 +78,7 @@ _MANAGED_EXTERNALLY_MESSAGE = "Hermes updates are managed outside this dashboard
 _UPDATE_REFUSAL_ERROR_CODES = {
     "docker": "docker_update_unsupported", "image-marker": "docker_update_unsupported",
     "image-marker-invalid": "docker_update_unsupported", "apt": "apt_update_required",
-    "nix": "nix_update_unsupported",
+    "nix": "nix_update_unsupported", "managed-branch": "managed_branch_update_required",
 }
 
 
@@ -520,14 +520,18 @@ async def _build_update_check_payload(*, force: bool, profile: Optional[str]) ->
     from hermes_cli.update_contract import evaluate_update_admission
 
     refusal = evaluate_update_admission(root)
-    if refusal is not None and refusal.code == "launcher-environment":
+    if refusal is not None:
+        launcher = refusal.code == "launcher-environment"
+        install_method = "launcher-environment" if launcher else detect_install_method(root)
         return {
-            "install_method": "launcher-environment",
+            "install_method": install_method,
             "current_version": get_version_info().derived_version,
             "behind": None,
             "update_available": False, "can_apply": False,
             "channel_selectable": False,
-            "update_command": "", "message": refusal.message,
+            "update_command": "" if launcher else (
+                refusal.update_command or recommended_update_command_for_method(install_method)),
+            "message": refusal.message,
         }
 
     install_method = detect_install_method(root)
