@@ -20,7 +20,6 @@ import json
 import os
 import shutil
 import subprocess
-import tempfile
 import threading
 import time
 from contextlib import ExitStack
@@ -88,7 +87,7 @@ def site():
 
 @pytest.fixture
 def chrome(tmp_path):
-    profile = tempfile.mkdtemp(prefix="hermes-vault-popup-")
+    profile = str(tmp_path / "chrome-profile")
     proc = subprocess.Popen([_chrome(), "--remote-debugging-port=0", f"--user-data-dir={profile}", "--no-first-run",
                              "--no-default-browser-check", "--headless=new", "--disable-gpu"],
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -112,7 +111,6 @@ def chrome(tmp_path):
             proc.wait(timeout=5)
         except Exception:  # noqa: BLE001
             proc.kill()
-        shutil.rmtree(profile, ignore_errors=True)
 
 
 class _Driver:
@@ -248,4 +246,22 @@ def test_a_saved_login_for_the_openers_site_never_reaches_the_popup(chrome, site
         assert driver.value(popup, "document.getElementById('idvPin').value") == ""
     finally:
         registry.stop_all()
+        driver.ws.close()
+
+
+def test_the_code_tab_probe_knows_googles_box_by_its_name_alone(chrome, site):
+    """The probe that picks a code tab matches a box named like Google's (``Pin``/``idvPin``) even with no
+    label, and a run-together name that only contains "pin" ("shippingInfo") does not make a code tab."""
+    from tools.browser_vault_tool import _TAB_PROBES
+
+    driver = _Driver(chrome)
+    try:
+        _opener, popup = _open_popup(driver, site.opener)
+        probe = _TAB_PROBES["otp"]
+        unlabelled = "(document.getElementById('idvPin').removeAttribute('aria-label'), " + probe + ")"
+        assert driver.value(popup, unlabelled) is True
+        renamed = ("(() => { const e = document.getElementById('idvPin'); e.removeAttribute('aria-label'); "
+                   "e.name = 'shippingInfo'; e.id = 'shippingInfo'; return " + probe + "; })()")
+        assert driver.value(popup, renamed) is False
+    finally:
         driver.ws.close()

@@ -174,6 +174,24 @@ def test_no_form_anywhere_in_the_family_focuses_the_driven_tab(supervisor):
     assert "T-other" not in cdp.attached
 
 
+def test_a_popup_outlives_the_driven_tab_that_opened_it(supervisor):
+    """The driven tab closed (Google closes nothing, but a site may); its popup still names it as opener."""
+    sup, cdp = supervisor
+    _with_popups(cdp, ("T-popup", f"{_POPUP}/verify", "T-own"))
+    cdp.tabs = [t for t in cdp.tabs if t["targetId"] != "T-own"]
+    sup.set_driven_target("T-own")
+    assert sup.focus_page(_POPUP, accept=_PROBE)["session_id"] == "S-T-popup"
+    assert cdp.attached == ["T-popup"]
+
+
+def test_without_a_probe_the_driven_tab_wins_over_its_popups(supervisor):
+    sup, cdp = supervisor
+    _with_popups(cdp, ("T-popup", f"{_ORIGIN}/verify", "T-own"))
+    sup.set_driven_target("T-own")
+    assert sup.focus_page(_ORIGIN)["session_id"] == "S-T-own"
+    assert cdp.attached == ["T-own"]
+
+
 def test_opened_from_walks_openers_nearest_first_and_ignores_cycles():
     from browser.supervisor import _opened_from
 

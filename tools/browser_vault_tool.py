@@ -1012,9 +1012,9 @@ def _enter_code_on_page(backend: Any, handle: str, meta: Any, origin: str, effec
                 if found:
                     with _in_frame(frame):
                         return _enter_code_into(backend, handle, meta, origin, effective_task_id, nonce, found, frame)
-    # Last, a page that is only a code step: its one text box labelled just "Code" or "PIN" (Google's "Verify
-    # it's you" window: "Enter the code"). Never ahead of a frame's box, and never on a page with other boxes.
-    sole = classify_sole_code_box(page_controls)
+    # Last, a page that is only a code step: its one box, labelled just "Code" or "PIN" (Google's "Verify it's
+    # you" window: "Enter the code"), on a page that says a code was sent. Never ahead of a frame's box.
+    sole = classify_sole_code_box(page_controls, _visible_texts(effective_task_id, None, origin)[1] or "")
     if sole:
         return _enter_code_into(backend, handle, meta, origin, effective_task_id, nonce, sole, None)
     return json.dumps(_NO_CODE_FIELD)

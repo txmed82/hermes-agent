@@ -223,24 +223,39 @@ def classify_code_controls(controls: list[LoginControl], *, loose: bool = True) 
     return []
 
 
-# The inputs a page's own scripts can type a code into, for ``classify_sole_code_box``: what a visitor sees as
-# a text box. A <select> or a checkbox is never counted (the inspection drops buttons and toggles already).
-_TEXT_BOX_TYPES = ("text", "tel", "number", "email", "password", "search", "url", "")
+# What a page that is only a code step says around its box (``classify_sole_code_box``): that a code was sent,
+# or that it verifies the visitor. Read on the page's normalized visible text. A "Redeem your code" or "Enter the
+# code shown on your TV" page says neither.
+_RE_CODE_STEP_TEXT = re.compile(r"\b(?:verify|verification|sent|texted|emailed|2 step|two step|authenticator|"
+                                r"one time)\b")
+# Words that name a code that is not a one-time code inside a run-together name ("giftcardPin",
+# "promoCodeInput"), where the word-bounded exclusion of ``classify_code_controls`` cannot see them.
+_RE_RUN_TOGETHER_NOT_A_CODE = re.compile(r"gift|promo|coupon|voucher|redeem|referral|discount|card|invite|activat")
 
 
-def classify_sole_code_box(controls: list[LoginControl]) -> list[ClassifiedLoginControl]:
-    """The top page's code box when the page is a verification step and nothing else: its ONLY text box,
-    named or labelled just ``code`` or ``PIN`` (the loose rule of ``classify_code_controls``, so never a
-    promo, postal, account or card code). Google's "Verify it's you" window labels its box "Enter the code",
-    which the strict rule does not take. On a page with any other text box a bare "Code" box stays no match:
-    it could be anything there. A per-digit widget never counts here. The box's name and id are read with
-    their camelCase words apart, as Google names it (``idvPin``)."""
-    boxes = [c for c in controls if c.type in _TEXT_BOX_TYPES]
-    if len(boxes) != 1 or boxes[0].type in ("email", "password", "search", "url"):
+def _camel_words(value: str) -> str:
+    return re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", value)
+
+
+def classify_sole_code_box(controls: list[LoginControl], page_text: str) -> list[ClassifiedLoginControl]:
+    """The top page's code box when the page is a verification step and nothing else: the ONLY box a visitor
+    can type into (every inspected control but a <select> counts, so a date or a second text box disqualifies
+    the page), a text/tel/number box that ``classify_code_controls`` takes (strict, or the loose "Code"/"PIN"
+    rule that never takes a promo, postal, account or card code), on a page whose visible text
+    (``page_text``) says a code was sent or that it verifies the visitor. Google's "Verify it's you" window
+    ("Enter the 6-digit code Google just sent", one box labelled "Enter the code") is such a page; the strict
+    rule alone does not take its box. A per-digit widget never counts here. The box's name, id and label are
+    read with their camelCase words apart, as Google names it (``idvPin``)."""
+    if not _RE_CODE_STEP_TEXT.search(_normalize_text(page_text or "")):
         return []
-    box = boxes[0]
-    split = replace(box, name=re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", box.name))
-    return [ClassifiedLoginControl(box, c.score, c.token) for c in classify_code_controls([split]) if c.score == 50]
+    typed = [c for c in controls if c.type != "select"]
+    if len(typed) != 1 or typed[0].type not in ("text", "tel", "number", ""):
+        return []
+    box = typed[0]
+    if _RE_RUN_TOGETHER_NOT_A_CODE.search(f"{box.name} {box.label}".lower()):
+        return []
+    split = replace(box, name=_camel_words(box.name), label=_camel_words(box.label))
+    return [ClassifiedLoginControl(box, c.score, c.token) for c in classify_code_controls([split])]
 
 
 def select_password_fill(

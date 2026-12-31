@@ -60,6 +60,7 @@ class _Sup:
         self.pressed = 0
         self.press_answer: Optional[dict] = None
         self.frame_text = "Confirm your payment method\nCode\nVerify"
+        self.page_text = "Google Ads\nBilling"
         self.after_press = "That code didn't work. Try again.\n6\n0\n4\nYour code " + CODE + " was checked"
 
     def current_page_session(self):
@@ -81,7 +82,7 @@ class _Sup:
             return {"ok": True, "result": {"landed": expression.count('"index"'), "reverted": 0, "missing": []},
                     "document": 1}
         if "innerText" in expression:
-            return {"ok": True, "result": {"text": "Google Ads\nBilling"}, "document": 1}
+            return {"ok": True, "result": {"text": self.page_text}, "document": 1}
         if "ok: true" in expression:
             return {"ok": True, "result": {"ok": True}, "document": 1}
         if "risky, seen" in expression:  # a rendered payments frame is one the page scripts cannot see into
@@ -429,13 +430,18 @@ def test_a_loose_match_on_the_top_page_is_used_only_when_it_is_the_pages_one_tex
     assert out["success"] is True and out["frame"] == PAYMENTS and sup.frame_typed == [("P1", CODE)]
     assert sup.page_typed == [] and not any(CODE in e for w, _f, e in sup.log if w == "page")
     alone = _Sup(page_box, [])
+    alone.page_text = "Verify it's you\nEnter the 6-digit code Google just sent to your phone\nNext"
     out = json.loads(_enter(alone, submit=False))
     assert out["success"] is True and "frame" not in out and alone.page_typed == [CODE]
+    redeem = _Sup(page_box, [])
+    redeem.page_text = "Redeem your code\nEnter the code on your card\nRedeem"  # says no code was sent
+    assert json.loads(_enter(redeem))["error_type"] == "no_code_field" and redeem.page_typed == []
     email = {"autocomplete": "", "formIndex": 0, "index": 1, "label": "Email", "name": "email", "type": "email"}
     widget = [{"autocomplete": "", "formIndex": 0, "index": i, "label": "", "name": "", "type": "tel", "maxLength": 1}
               for i in range(6)]
     for controls in (page_box + [email], widget):
         busy = _Sup(controls, [])
+        busy.page_text = alone.page_text
         prompts: list = []
         assert json.loads(_enter(busy, prompts=prompts))["error_type"] == "no_code_field" and prompts == []
         assert busy.page_typed == []
