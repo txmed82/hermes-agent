@@ -46,3 +46,11 @@ def test_xai_route_detection_by_host_and_verbatim_none():
     assert route_effort("xhigh", "custom", "grok-5-beta", None, "https://api.x.ai/v1") == "max"
     assert route_effort("none", "xai-oauth", "grok-5-beta") == "none"
     assert effort_display_label("none", "xai-oauth", "grok-5-beta") == "none"
+
+
+def test_chat_completions_clamp_keeps_explicit_none_on_xai_routes():
+    """A chat-completions request to the xAI host keeps thinking off instead of escalating it to low."""
+    from agent.reasoning_effort import clamp_chat_reasoning
+
+    cfg = {"enabled": True, "effort": "none"}
+    assert clamp_chat_reasoning(cfg, "grok-5-beta", "https://api.x.ai/v1") == cfg

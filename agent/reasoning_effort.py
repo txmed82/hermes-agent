@@ -648,6 +648,8 @@ def clamp_reasoning_config(
     if not isinstance(reasoning_config, dict):
         return reasoning_config
     effort = str(reasoning_config.get("effort") or "").strip().lower()
+    if effort == "none":
+        return reasoning_config  # thinking off is never a level to clamp/escalate
     clamped = clamp_effort(effort, supported, overrides) if effort else effort
     return {**reasoning_config, "effort": clamped} if clamped != effort else reasoning_config
 
