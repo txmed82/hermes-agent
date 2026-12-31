@@ -30,17 +30,21 @@ _REFUSAL = json.dumps({"success": False, "error": "No Hermes Desktop window is s
 
 
 class _FramedSup(_Sup):
-    """The payments frame holds ``helpers`` frames of its own; ``rendered`` says whether one has a box."""
+    """The payments frame holds ``helpers`` frames of its own; ``rendered`` says whether one has a box, and
+    ``same_origin`` whether that one is a payments.google.com frame its scripts walk into (never "risky")."""
 
-    def __init__(self, *a, helpers: int = 0, rendered: bool = False, **k):
+    def __init__(self, *a, helpers: int = 0, rendered: bool = False, same_origin: bool = False, **k):
         super().__init__(*a, **k)
         self.subframes = helpers
         self.rendered = rendered
+        self.same_origin = same_origin
 
     def evaluate_frame(self, expression, *, session_id, frame_id):
         if "risky, seen" in expression:
             self.log.append(("frame", frame_id, expression))
-            return {"ok": True, "result": {"risky": self.rendered, "seen": self.subframes}, "document": 3}
+            probe = {"risky": self.rendered and not self.same_origin, "seen": self.subframes,
+                     "shown": 1 if self.rendered else 0}
+            return {"ok": True, "result": probe, "document": 3}
         return super().evaluate_frame(expression, session_id=session_id, frame_id=frame_id)
 
 
@@ -141,6 +145,27 @@ def test_a_card_that_cannot_ask_about_the_button_falls_back_to_the_consent_card(
     assert sup.pressed == 1 and out["submitted"] is True
 
 
+@pytest.mark.parametrize("agreed", [False, True])
+def test_a_short_code_in_the_offered_button_label_never_comes_back(agreed):
+    """The card's label is read before the code is known; a decline (or a button gone by press time) returns
+    it, and a code too short to scrub that appears in it leaves only "Submit"."""
+    from agent.vault_backends.unlock import CodeAnswer
+
+    short = "407"
+    sup = _payments()
+    sup.frame_controls = [dict(_box, maxLength=3) for _box in sup.frame_controls]
+    sup.button = {"found": True, "label": f"Verify {short}", "enabled": True}
+
+    def prompt(site, hint, submit_label=""):
+        if agreed:
+            sup.button = {"found": False}  # gone once the code is in: the offered label is what comes back
+        return CodeAnswer(short, agreed)
+
+    raw = _enter(sup, prompt)
+    out = json.loads(raw)
+    assert out["success"] is True and out["submit_button"] == "Submit" and short not in raw
+
+
 def test_no_button_means_the_card_is_not_asked_about_one():
     from agent.vault_backends.unlock import CodeAnswer
 
@@ -198,6 +223,14 @@ def test_a_rendered_frame_inside_the_code_frame_gets_the_insert_command_instead(
     assert out["success"] is True and out["typed"] is False and sup.frame_typed == []
 
 
+def test_a_rendered_same_origin_frame_inside_the_code_frame_gets_the_insert_command():
+    """The scripts walk into a payments.google.com frame (so it is not "risky"), but rendered it can still
+    take the focus between the focus check and the key."""
+    sup = _payments(helpers=1, rendered=True, same_origin=True)
+    out = json.loads(_enter(sup, lambda site, hint: CODE, consent=lambda label, host: False))
+    assert out["success"] is True and out["typed"] is False and sup.frame_typed == []
+
+
 def test_a_frame_the_browser_lists_but_the_scripts_do_not_see_gets_the_insert_command():
     sup = _payments(helpers=1)
 
@@ -216,6 +249,6 @@ def test_a_card_frame_still_needs_no_frames_at_all():
     sup = _payments(helpers=1)
     frame = browser_vault_tool._FrameCtx(frame_id="P1", origin=PAYMENTS, page_origin=ADS)
     with patch.object(browser_vault_tool, "_eval_js",
-                      return_value={"success": True, "result": json.dumps({"risky": False, "seen": 1})}):
+                      return_value={"success": True, "result": json.dumps({"risky": False, "seen": 1, "shown": 0})}):
         assert browser_vault_tool._card_frame_typing_clear("t", sup, "S1", frame) is False
         assert browser_vault_tool._card_frame_typing_clear("t", sup, "S1", frame, hidden_frames_ok=True) is True

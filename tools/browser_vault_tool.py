@@ -532,15 +532,15 @@ _FRAME_PROBE = _deep_probe("iframe, frame, object, embed", rendered=False)
 # would let a frame hidden elsewhere pass on its place (a rendered one is ``risky`` anyway, and a hidden
 # one that holds a frame is listed without being counted, which refuses).
 _FOREIGN_FRAME_PROBE = (
-    "(() => { const tags = ['IFRAME', 'FRAME', 'OBJECT', 'EMBED', 'FENCEDFRAME']; let seen = 0, risky = false; "
+    "(() => { const tags = ['IFRAME', 'FRAME', 'OBJECT', 'EMBED', 'FENCEDFRAME']; let seen = 0, shown = 0, risky = false; "
     "const same = (e) => { if (e.tagName !== 'IFRAME' && e.tagName !== 'FRAME') return null; try { "
     "return e.contentWindow.location.origin === window.location.origin ? e.contentDocument : null; } "
     "catch (_) { return null; } }; "
     "const w = (r) => { for (const e of r.querySelectorAll('*')) { if (e.shadowRoot) w(e.shadowRoot); "
     "if (!tags.includes(e.tagName)) continue; if (e.tagName === 'IFRAME' || e.tagName === 'FRAME') seen += 1; "
-    "const inner = same(e); "
-    "if (inner) w(inner); else if (e.getClientRects().length !== 0) risky = true; } }; "
-    "w(document); return { __proto__: null, risky, seen }; })()")
+    "const inner = same(e); const box = e.getClientRects().length !== 0; if (box) shown += 1; "
+    "if (inner) w(inner); else if (box) risky = true; } }; "
+    "w(document); return { __proto__: null, risky, seen, shown }; })()")
 
 
 def _card_frames_clear(task_id: str, page_origin: str, *, hidden_frames_ok: bool = False) -> bool:
@@ -598,8 +598,9 @@ def _card_frame_typing_clear(task_id: str, supervisor: Any, session: Optional[st
     frame gets the in-page write instead. Any doubt is a no.
 
     ``hidden_frames_ok`` (a one-time code's verification frame, which like Google Payments' carries hidden
-    helper frames of its own): frames inside it are allowed when none is rendered (a frame with no box
-    cannot hold focus) and the browser lists exactly as many as its scripts counted (none hides from them)."""
+    helper frames of its own): frames inside it are allowed when none is rendered, of any origin (a frame
+    with no box cannot hold focus), and the browser lists exactly as many as its scripts counted (none
+    hides from them)."""
     count = getattr(supervisor, "frame_subframes", None)
     if not session or not callable(count):
         return False
@@ -607,6 +608,8 @@ def _card_frame_typing_clear(task_id: str, supervisor: Any, session: Optional[st
     seen = probe.get("seen") if isinstance(probe, dict) else None
     if not isinstance(probe, dict) or probe.get("risky") is not False or not isinstance(seen, int) \
             or isinstance(seen, bool) or (seen != 0 and not hidden_frames_ok):
+        return False
+    if seen != 0 and probe.get("shown") != 0:  # a rendered frame inside, even a same-origin one, can take focus
         return False
     listed = count(session_id=session, frame_id=frame.frame_id)
     return isinstance(listed, dict) and listed.get("ok") is True and listed.get("count") == seen \
@@ -1223,11 +1226,18 @@ def _find_code_submit(task_id: str, fills: list[dict[str, Any]], part_origin: st
     if not isinstance(found, dict) or found.get("found") is not True:
         return None
     raw_label = str(found.get("label") or "")
-    # The label is the page's text: it is shown to the user and returned, so it never carries the code.
-    shown = raw_label if not code or (len(code) < _SHORT_CODE and code not in raw_label) \
-        else _code_scrubbed(raw_label, code)
-    label = re.sub(r"[^\w .,!?&()'/\[\]-]", "", shown).strip()[:40] or "Submit"
-    return {"raw_label": raw_label, "label": label, "enabled": found.get("enabled") is not False}
+    return {"raw_label": raw_label, "label": _button_label(raw_label, code),
+            "enabled": found.get("enabled") is not False}
+
+
+def _button_label(raw_label: str, code: str = "") -> str:
+    """A button's page text as it is shown to the user and returned: without the code (a code too short to
+    scrub that appears in it leaves only "Submit"), and only ordinary characters."""
+    if code and len(code) < _SHORT_CODE:
+        shown = "" if code in raw_label else raw_label
+    else:
+        shown = _code_scrubbed(raw_label, code) if code else raw_label
+    return re.sub(r"[^\w .,!?&()'/\[\]-]", "", shown).strip()[:40] or "Submit"
 
 
 def _press_code_submit(task_id: str, fills: list[dict[str, Any]], part_origin: str, nonce: str, raw_label: str,
@@ -1258,11 +1268,13 @@ def _press_agreed_submit(task_id: str, fills: list[dict[str, Any]], part_origin:
     (``agreed``) and it is still the same button with the same label now that the code is in."""
     if offer is None:
         return None
+    # The label the card showed was read before the code was known: it is returned only without the code.
+    offered = _button_label(offer["raw_label"], code)
     if not agreed:
-        return {"submit_button": offer["label"], "submitted": False, "submit_declined": True}
+        return {"submit_button": offered, "submitted": False, "submit_declined": True}
     found = _find_code_submit(task_id, fills, part_origin, nonce, code=code)
     if found is None:
-        return {"submit_button": offer["label"], "submitted": False, "submit_error": "not_found"}
+        return {"submit_button": offered, "submitted": False, "submit_error": "not_found"}
     if found["raw_label"] != offer["raw_label"]:
         # The user agreed to press another button than the one the form shows now: nothing is pressed.
         return {"submit_button": found["label"], "submitted": False, "submit_error": "changed"}
