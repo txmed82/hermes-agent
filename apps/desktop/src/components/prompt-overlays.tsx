@@ -4,6 +4,7 @@ import { useStore } from '@nanostores/react'
 import { type FormEvent, useCallback, useEffect, useMemo, useState } from 'react'
 
 import { Button } from '@/components/ui/button'
+import { Checkbox } from '@/components/ui/checkbox'
 import {
   Dialog,
   DialogContent,
@@ -54,8 +55,13 @@ import { forgetServerRequest, hasOpenServerRequest, respondToServerRequest } fro
  *  card's catch keeps it up to answer again instead of closing as if the reply had gone. A cancel
  *  (empty value) needs no answer: it abandons the request so the card closes and the backend times
  *  it out as a refusal; throwing there would trap the user behind a modal until the socket returns. */
-function sendCardAnswer(requestId: string, value: string, offline: string): boolean {
-  if (respondToServerRequest(requestId, { value })) {
+function sendCardAnswer(
+  requestId: string,
+  value: string,
+  offline: string,
+  extra: Record<string, unknown> = {}
+): boolean {
+  if (respondToServerRequest(requestId, { value, ...extra })) {
     return true
   }
 
@@ -505,7 +511,9 @@ function VaultSaveLoginDialog({ sessionId }: { sessionId: string | null }) {
 
 /** One-time-code card: the site asked for a second factor and no authenticator key is saved. The code
  *  is shown as typed (a 6-digit code is not worth masking and typos must be visible) and goes to the
- *  page over the vault socket; the model never sees it. Closing answers "" (skip). */
+ *  page over the vault socket; the model never sees it. Closing answers "" (skip). When the form has its
+ *  own button (`submitLabel`, e.g. "Verify"), the same card asks whether to press it after the code is
+ *  in: one consent for both, answered `{value, submit}`. */
 function VaultCodeDialog({ sessionId }: { sessionId: string | null }) {
   const { t } = useI18n()
   const copy = t.prompts
@@ -514,14 +522,16 @@ function VaultCodeDialog({ sessionId }: { sessionId: string | null }) {
   const gateway = useStore($gateway)
   const [code, setCode] = useState('')
   const [submitting, setSubmitting] = useState(false)
+  const [pressAfter, setPressAfter] = useState(true)
 
   useEffect(() => {
     setCode('')
     setSubmitting(false)
+    setPressAfter(true)
   }, [request?.requestId])
 
   const send = useCallback(
-    async (value: string) => {
+    async (value: string, submit?: boolean) => {
       if (!request) {
         return
       }
@@ -535,7 +545,12 @@ function VaultCodeDialog({ sessionId }: { sessionId: string | null }) {
       setSubmitting(true)
 
       try {
-        sendCardAnswer(request.requestId, value, copy.gatewayDisconnected)
+        sendCardAnswer(
+          request.requestId,
+          value,
+          copy.gatewayDisconnected,
+          value && request.submitLabel ? { submit: submit === true } : {}
+        )
         triggerHaptic('submit')
         clearVaultCodeRequest(request.sessionId, request.requestId)
       } catch (error) {
@@ -559,6 +574,7 @@ function VaultCodeDialog({ sessionId }: { sessionId: string | null }) {
   }
 
   const trimmed = code.replace(/[\s-]/g, '')
+  const submitLabel = request.submitLabel || ''
 
   return (
     <Dialog onOpenChange={open => !open && !submitting && void send('')} open>
@@ -574,7 +590,7 @@ function VaultCodeDialog({ sessionId }: { sessionId: string | null }) {
             event.preventDefault()
 
             if (trimmed) {
-              void send(trimmed)
+              void send(trimmed, pressAfter)
             }
           }}
         >
@@ -590,13 +606,30 @@ function VaultCodeDialog({ sessionId }: { sessionId: string | null }) {
               value={code}
             />
           </Field>
+          {submitLabel ? (
+            <label className="flex items-center gap-2 text-sm" htmlFor="vault-code-press">
+              <Checkbox
+                checked={pressAfter}
+                disabled={submitting}
+                id="vault-code-press"
+                onCheckedChange={value => setPressAfter(value === true)}
+              />
+              {copy.vaultCodePressAfter(submitLabel)}
+            </label>
+          ) : null}
           <p className="text-xs text-muted-foreground">{copy.vaultCodeFootnote}</p>
           <DialogFooter>
             <Button disabled={submitting} onClick={() => void send('')} type="button" variant="ghost">
               {copy.vaultCodeSkip}
             </Button>
             <Button disabled={submitting || !trimmed} type="submit">
-              {submitting ? <Loader2 className="size-3.5 animate-spin" /> : copy.vaultCodeConfirm}
+              {submitting ? (
+                <Loader2 className="size-3.5 animate-spin" />
+              ) : submitLabel && pressAfter ? (
+                copy.vaultCodeConfirmAndPress(submitLabel)
+              ) : (
+                copy.vaultCodeConfirm
+              )}
             </Button>
           </DialogFooter>
         </form>

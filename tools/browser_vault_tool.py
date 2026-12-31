@@ -543,7 +543,7 @@ _FOREIGN_FRAME_PROBE = (
     "w(document); return { __proto__: null, risky, seen }; })()")
 
 
-def _card_frames_clear(task_id: str, page_origin: str) -> bool:
+def _card_frames_clear(task_id: str, page_origin: str, *, hidden_frames_ok: bool = False) -> bool:
     """True when a card may be typed on the pinned page: no rendered frame the page scripts cannot see
     into, and no frame the scripts cannot see at all.
 
@@ -561,7 +561,7 @@ def _card_frames_clear(task_id: str, page_origin: str) -> bool:
     supervisor = _ensure_supervisor(task_id)
     frame = _frame_ctx.get()
     if frame is not None:
-        return _card_frame_typing_clear(task_id, supervisor, session, frame)
+        return _card_frame_typing_clear(task_id, supervisor, session, frame, hidden_frames_ok=hidden_frames_ok)
     listing = getattr(supervisor, "page_frames", None)
     if not session or not callable(listing):
         return False
@@ -590,20 +590,26 @@ def _card_frames_clear(task_id: str, page_origin: str) -> bool:
     return expected == probe["seen"]
 
 
-def _card_frame_typing_clear(task_id: str, supervisor: Any, session: Optional[str], frame: _FrameCtx) -> bool:
+def _card_frame_typing_clear(task_id: str, supervisor: Any, session: Optional[str], frame: _FrameCtx, *,
+                             hidden_frames_ok: bool = False) -> bool:
     """True when a card may be typed into the card frame ``frame``: it holds no frame of its own, as
     its scripts see it (no <iframe>/<frame>, no rendered <object>/<embed>) and as the browser lists it.
     Any frame inside it could take the focus between the focus check and the keystroke; such a card
-    frame gets the in-page write instead. Any doubt is a no."""
+    frame gets the in-page write instead. Any doubt is a no.
+
+    ``hidden_frames_ok`` (a one-time code's verification frame, which like Google Payments' carries hidden
+    helper frames of its own): frames inside it are allowed when none is rendered (a frame with no box
+    cannot hold focus) and the browser lists exactly as many as its scripts counted (none hides from them)."""
     count = getattr(supervisor, "frame_subframes", None)
     if not session or not callable(count):
         return False
     probe = _parse_json_result(_eval_js(task_id, _FOREIGN_FRAME_PROBE).get("result"))
-    if not isinstance(probe, dict) or probe.get("risky") is not False or probe.get("seen") != 0 \
-            or isinstance(probe.get("seen"), bool):
+    seen = probe.get("seen") if isinstance(probe, dict) else None
+    if not isinstance(probe, dict) or probe.get("risky") is not False or not isinstance(seen, int) \
+            or isinstance(seen, bool) or (seen != 0 and not hidden_frames_ok):
         return False
     listed = count(session_id=session, frame_id=frame.frame_id)
-    return isinstance(listed, dict) and listed.get("ok") is True and listed.get("count") == 0 \
+    return isinstance(listed, dict) and listed.get("ok") is True and listed.get("count") == seen \
         and not isinstance(listed.get("count"), bool)
 
 
@@ -1009,13 +1015,14 @@ def _enter_code_into(backend: Any, handle: str, meta: Any, origin: str, task_id:
     current part (``frame``, or the page when None)."""
     from agent.redact import register_vault_redaction_value
     # health: allow PLC0415 -- the vault store costs ~30 ms at tool discovery; only a vault call needs it
-    from agent.vault_backends.unlock import VaultPromptUnavailable, can_prompt_here, get_code_prompt_callback
+    from agent.vault_backends.unlock import (VaultPromptUnavailable, ask_code, can_prompt_here,
+                                             get_code_prompt_callback)
     from agent.vault_login_classifier import build_otp_fills
 
     site = origin.split("://", 1)[-1]
     part_origin = frame.origin if frame is not None else origin
 
-    def write(code: str, source: str) -> str:
+    def write(code: str, source: str, offer: Optional[dict[str, Any]] = None, agreed: Optional[bool] = None) -> str:
         register_vault_redaction_value(code)
         secret = {"code": code}
         fills = build_otp_fills(controls, code)
@@ -1033,12 +1040,20 @@ def _enter_code_into(backend: Any, handle: str, meta: Any, origin: str, task_id:
         written = _write_code(task_id, fills, part_origin, nonce, secret)
         if not written.get("success"):
             return json.dumps(written)
+        logger.info("vault enter_code: wrote %d box(es) in %s, typed=%s", written["filled"], part_origin,
+                    written["typed"])
         out: dict[str, Any] = {"success": True, "filled_fields": written["filled"], "origin": origin,
                                "source": source, "typed": written["typed"]}
         if frame is not None:
             out["frame"] = frame.origin
         # Only a code the user typed: they are at the prompt already. A minted code is entered silently.
-        submitted = _offer_code_submit(task_id, fills, part_origin, nonce, frame or site, code) if source == "user" else None
+        submitted = None
+        if source == "user":
+            if agreed is None:
+                # The card could not ask about the button (an older app): its own consent card asks now.
+                submitted = _offer_code_submit(task_id, fills, part_origin, nonce, frame or site, code)
+            else:
+                submitted = _press_agreed_submit(task_id, fills, part_origin, nonce, code, offer, agreed)
         if submitted is not None:
             out.update(submitted)
         pressed = bool(out.get("submitted"))
@@ -1051,6 +1066,9 @@ def _enter_code_into(backend: Any, handle: str, meta: Any, origin: str, task_id:
         elif out.get("submit_error"):
             out["next"] = (f"The code is entered but '{out['submit_button']}' could not be pressed "
                            f"({out['submit_error']}). Ask the user to press it.")
+        elif out.get("submit_declined"):
+            out["next"] = (f"The user chose not to press '{out['submit_button']}' in the code card. Do not press it "
+                           "unless they ask.")
         elif out.get("submit_button"):
             # Not pressed: a decline, or no approval surface could ask (both answer "decline"); never assume which.
             out["next"] = (f"'{out['submit_button']}' was not pressed: the user declined, or no approval card could be "
@@ -1074,16 +1092,52 @@ def _enter_code_into(backend: Any, handle: str, meta: Any, origin: str, task_id:
                            "error": (f"{site} asks for a one-time code and this session cannot ask the user (headless/cron/API). "
                                      "Save an authenticator key for this login so codes can be generated automatically.")})
     hint = f"The code box is in the {frame.origin.split('://', 1)[-1]} form on this page." if frame is not None else ""
+    # The form's own button, found before asking, so one card asks for the code AND whether to press it.
+    offer = _find_code_submit(task_id, _submit_probe_fills(controls), part_origin, nonce, wait_enabled=False)
     try:
-        # Codes are letters and digits; whatever the user grouped them with ("604 217", "604.217") goes.
-        code = re.sub(r"[^0-9A-Za-z]", "", prompt(site, hint) or "")
+        answer = ask_code(prompt, site, hint, submit_label=offer["label"] if offer else "")
     except VaultPromptUnavailable:
-        return _prompt_unavailable("one-time-code", "enter the code on the page themselves, or save an "
-                                                    "authenticator key for this login")
+        logger.info("vault enter_code: no attached app could show the code card for %s", site)
+        return _prompt_unavailable("one-time-code", "open this chat in Hermes Desktop (or a Pantheon app that shows "
+                                                    "code cards) and retry, enter the code on the page themselves, or "
+                                                    "save an authenticator key for this login")
+    code, problem = _clean_code(answer.code)
+    logger.info("vault enter_code: code card answered for %s: %s, submit=%s", site, _code_shape(answer.code),
+                answer.submit)
+    if problem is not None:
+        return json.dumps({"success": False, "error_type": "code_invalid", "error": problem})
     if not code:
         return json.dumps({"success": False, "error_type": "code_declined",
                            "error": "The user did not enter a code. Do not ask again this turn."})
-    return write(code, "user")
+    return write(code, "user", offer, answer.submit if offer else None)
+
+
+# A one-time code is letters and digits; a person may group it with spaces, hyphens, dots or slashes ("604 217").
+_CODE_GROUPING = re.compile(r"[\s.\-/()]")
+_CODE_MAX = 12
+
+
+def _clean_code(raw: str) -> tuple[str, Optional[str]]:
+    """``(code, None)`` for an answer that is a one-time code (``""`` = declined), else ``("", reason)``.
+    Anything but a short run of letters and digits (after the user's grouping) is not a code a person
+    typed (a message, a refusal text), and nothing is entered."""
+    code = _CODE_GROUPING.sub("", raw or "")
+    if not code:
+        return "", None
+    if not code.isascii() or not code.isalnum() or len(code) > _CODE_MAX:
+        return "", (f"The answer is not a one-time code ({_code_shape(raw)}). Nothing was entered; ask the user to "
+                    "enter the code again.")
+    return code, None
+
+
+def _code_shape(raw: str) -> str:
+    """A code answer described for logs and errors without its value: length and character classes."""
+    raw = raw or ""
+    kinds = [name for name, test in (("digits", str.isdigit), ("letters", str.isalpha), ("spaces", str.isspace))
+             if any(test(ch) for ch in raw)]
+    if any(not (ch.isalnum() or ch.isspace()) for ch in raw):
+        kinds.append("symbols")
+    return f"{len(raw)} characters ({', '.join(kinds) or 'empty'})"
 
 
 def _write_code(task_id: str, fills: list[dict[str, Any]], part_origin: str, nonce: str,
@@ -1096,8 +1150,15 @@ def _write_code(task_id: str, fills: list[dict[str, Any]], part_origin: str, non
     from agent.vault_store import scrub_secret_from_text
 
     supervisor, insert_text, page_backend = _typing_channel(task_id)
-    if callable(insert_text) and page_backend is None and _card_frames_clear(task_id, part_origin):
-        typed = _trusted_typing_fill(supervisor, task_id, fills, [], part_origin, nonce, secret, frames=True)
+    # A code frame may hold hidden helper frames of its own (Google Payments' does): they cannot take focus.
+    clear = callable(insert_text) and page_backend is None and _card_frames_clear(task_id, part_origin,
+                                                                                  hidden_frames_ok=True)
+    if not clear:
+        logger.info("vault enter_code: %s cannot be typed into (a frame that could take focus, or no trusted input "
+                    "channel); the browser's insert command writes the code", part_origin)
+    if clear:
+        typed = _trusted_typing_fill(supervisor, task_id, fills, [], part_origin, nonce, secret, frames=True,
+                                     hidden_frames_ok=True)
         if not typed.get("ok"):
             return {k: v for k, v in typed.items() if k not in ("ok", "filled_fields")}
         return {"success": True, "filled": int(typed.get("filled", 0) or 0), "typed": True}
@@ -1135,16 +1196,24 @@ _RESULT_TEXT_MAX = 400
 _SHORT_CODE = 4
 
 
-def _offer_code_submit(task_id: str, fills: list[dict[str, Any]], part_origin: str, nonce: str,
-                       where: Any, code: str) -> Optional[dict[str, Any]]:
-    """Find the code form's own Verify/Submit button and, if the user agrees, press it. None when there is no
-    such button; else ``{"submit_button": <label>, "submitted": bool}`` plus ``submit_error`` when it could not
-    be pressed (still disabled, changed, gone, or the press was refused), which is never reported as the
-    user's decline. ``where`` names the part for the consent card (the frame, or the page's host)."""
+def _submit_probe_fills(controls: list) -> list[dict[str, Any]]:
+    """The box the code form's button is looked up from before the code is known: the first one-digit box of a
+    split widget, else the box a whole code would go to (``build_otp_fills``' pick)."""
+    singles = sorted(c.control.index for c in controls if c.control.max_length == 1)
+    if len(singles) > 1:
+        return [{"index": singles[0]}]
+    return [{"index": max(controls, key=lambda c: c.score).control.index}] if controls else []
+
+
+def _find_code_submit(task_id: str, fills: list[dict[str, Any]], part_origin: str, nonce: str, *,
+                      wait_enabled: bool = True, code: str = "") -> Optional[dict[str, Any]]:
+    """The code form's own Verify/Submit button beside ``fills``, stamped for a press: ``{"raw_label", "label",
+    "enabled"}`` or None. ``wait_enabled`` gives a form a moment to enable it once it has validated the code.
+    ``label`` is the page's text as shown to the user: without the code, and only ordinary characters."""
     from agent.vault_login_classifier import build_code_submit_js
 
     found: Any = None
-    for attempt in range(_SUBMIT_ENABLE_TRIES):  # a form often enables its button once it has validated the code
+    for attempt in range(_SUBMIT_ENABLE_TRIES if wait_enabled else 1):
         if attempt:
             time.sleep(_SUBMIT_ENABLE_WAIT_S)
         found = _parse_json_result(_eval_js(task_id, build_code_submit_js(fills, nonce, expected_origin=part_origin,
@@ -1155,13 +1224,18 @@ def _offer_code_submit(task_id: str, fills: list[dict[str, Any]], part_origin: s
         return None
     raw_label = str(found.get("label") or "")
     # The label is the page's text: it is shown to the user and returned, so it never carries the code.
-    shown = raw_label if len(code) < _SHORT_CODE and code not in raw_label else _code_scrubbed(raw_label, code)
+    shown = raw_label if not code or (len(code) < _SHORT_CODE and code not in raw_label) \
+        else _code_scrubbed(raw_label, code)
     label = re.sub(r"[^\w .,!?&()'/\[\]-]", "", shown).strip()[:40] or "Submit"
-    if found.get("enabled") is False:
-        return {"submit_button": label, "submitted": False, "submit_error": "button_disabled"}
-    host = where.origin.split("://", 1)[-1] if isinstance(where, _FrameCtx) else str(where)
-    if not _confirm_code_submit(label, host):
-        return {"submit_button": label, "submitted": False}
+    return {"raw_label": raw_label, "label": label, "enabled": found.get("enabled") is not False}
+
+
+def _press_code_submit(task_id: str, fills: list[dict[str, Any]], part_origin: str, nonce: str, raw_label: str,
+                       label: str) -> dict[str, Any]:
+    """Press the stamped button labelled ``raw_label``: ``{"submit_button", "submitted"}`` plus ``submit_error``
+    when the press was refused."""
+    from agent.vault_login_classifier import build_code_submit_js
+
     # A write to the page: the secret path's admissions (the checked channel, a human holding the screen, and
     # in a frame the embedding page's origin) apply to the press.
     pressed = _eval_js_secret(task_id, build_code_submit_js(fills, nonce, expected_origin=part_origin, frames=True,
@@ -1176,6 +1250,44 @@ def _offer_code_submit(task_id: str, fills: list[dict[str, Any]], part_origin: s
     reason = reason or pressed.get("error_type")
     return {"submit_button": label, "submitted": False,
             "submit_error": str(reason) if reason in _PRESS_REASONS else "press_refused"}
+
+
+def _press_agreed_submit(task_id: str, fills: list[dict[str, Any]], part_origin: str, nonce: str, code: str,
+                         offer: Optional[dict[str, Any]], agreed: bool) -> Optional[dict[str, Any]]:
+    """The button the code card asked about (``offer``), pressed only when the user ticked it there
+    (``agreed``) and it is still the same button with the same label now that the code is in."""
+    if offer is None:
+        return None
+    if not agreed:
+        return {"submit_button": offer["label"], "submitted": False, "submit_declined": True}
+    found = _find_code_submit(task_id, fills, part_origin, nonce, code=code)
+    if found is None:
+        return {"submit_button": offer["label"], "submitted": False, "submit_error": "not_found"}
+    if found["raw_label"] != offer["raw_label"]:
+        # The user agreed to press another button than the one the form shows now: nothing is pressed.
+        return {"submit_button": found["label"], "submitted": False, "submit_error": "changed"}
+    if not found["enabled"]:
+        return {"submit_button": found["label"], "submitted": False, "submit_error": "button_disabled"}
+    return _press_code_submit(task_id, fills, part_origin, nonce, found["raw_label"], found["label"])
+
+
+def _offer_code_submit(task_id: str, fills: list[dict[str, Any]], part_origin: str, nonce: str,
+                       where: Any, code: str) -> Optional[dict[str, Any]]:
+    """Find the code form's own Verify/Submit button and, if the user agrees on the session's consent card,
+    press it: the path for a code card that could not ask about the button itself (an older app). None when
+    there is no such button; else ``{"submit_button": <label>, "submitted": bool}`` plus ``submit_error`` when
+    it could not be pressed (still disabled, changed, gone, or the press was refused), which is never reported
+    as the user's decline. ``where`` names the part for the consent card (the frame, or the page's host)."""
+    found = _find_code_submit(task_id, fills, part_origin, nonce, code=code)
+    if found is None:
+        return None
+    label = found["label"]
+    if not found["enabled"]:
+        return {"submit_button": label, "submitted": False, "submit_error": "button_disabled"}
+    host = where.origin.split("://", 1)[-1] if isinstance(where, _FrameCtx) else str(where)
+    if not _confirm_code_submit(label, host):
+        return {"submit_button": label, "submitted": False}
+    return _press_code_submit(task_id, fills, part_origin, nonce, found["raw_label"], label)
 
 
 # The causes a press can report (the press script's own, the in-page origin guard's, and the refusals of
@@ -1415,7 +1527,8 @@ def _single_unclassified_box(raw_controls: list[dict[str, Any]], form: Optional[
 
 def _trusted_typing_fill(supervisor: Any, task_id: str, type_fills: list[dict[str, Any]],
                          js_fills: list[dict[str, Any]], page_origin: str, nonce: str,
-                         secret: dict[str, Any], *, frames: bool = False) -> dict[str, Any]:
+                         secret: dict[str, Any], *, frames: bool = False,
+                         hidden_frames_ok: bool = False) -> dict[str, Any]:
     """Fill a login's identifier, or a card's text fields, with CDP TRUSTED typing (``Input.insertText``).
 
     A framework-controlled input (React/Vue/MUI) accepts a trusted input event and rejects a
@@ -1545,7 +1658,7 @@ def _trusted_typing_fill(supervisor: Any, task_id: str, type_fills: list[dict[st
             # A card key goes only while the browser still lists no frame the scripts cannot see and the
             # page holds no rendered frame they cannot see into: checked before EVERY insert (the bulk
             # one and each key of a retype), ahead of the focus check, which re-walks the visible frames.
-            if not frames or _card_frames_clear(task_id, page_origin):
+            if not frames or _card_frames_clear(task_id, page_origin, hidden_frames_ok=hidden_frames_ok):
                 return None
             return _abort("frame_on_page", "Refused: a frame that could take the focus is on the page; "
                                            "nothing further was typed.")

@@ -111,3 +111,81 @@ def test_code_and_unlock_prompts_report_an_unanswered_card_as_unavailable(wired,
     wired(response)
     out = call()
     assert (out["success"], out["error_type"]) == (False, error_type)
+
+
+@pytest.fixture
+def phone_only(monkeypatch):
+    """The session's only attached client is a phone app without the vault cards: it declines every vault
+    request with NOT_SHOWN_CODE (Pantheon before 1.12.0). Yields the frames the server sent."""
+    from hermes_cli import banner
+
+    monkeypatch.setattr(banner, "prefetch_update_check", lambda: None)
+    monkeypatch.setattr(sys, "stdout", sys.stdout)
+    monkeypatch.setattr(sys, "excepthook", sys.excepthook)
+    monkeypatch.setattr(threading, "excepthook", threading.excepthook)
+    from tui_gateway import server, server_requests
+    from agent.vault_backends import unlock
+    from tools import project_tools, skills_tool, terminal_tool
+
+    monkeypatch.setattr(terminal_tool, "_callback_tls", threading.local())
+    monkeypatch.setattr(unlock, "_callback_tls", threading.local())
+    monkeypatch.setattr(unlock, "_current_session_tls", threading.local())
+    monkeypatch.setattr(project_tools, "_workspace_callback", None)
+    monkeypatch.setattr(skills_tool, "_secret_capture_callback", None)
+    sid = "vault-phone-only"
+    phone = object()
+    monkeypatch.setitem(server._sessions, sid, {"session_key": "vault-phone-conversation", "source": "tui"})
+    monkeypatch.setattr(server_requests, "_clients", lambda s: [phone] if s == sid else [])
+    sent = []
+
+    def decline(frame):
+        sent.append(frame)
+        if "method" in frame and "id" in frame:
+            server_requests.resolve_response({"jsonrpc": "2.0", "id": frame["id"], "error": {
+                "code": server_requests.NOT_SHOWN_CODE, "message": "Not shown in the mobile app"}}, phone)
+        return True
+
+    monkeypatch.setattr(server, "write_json", decline)
+    try:
+        server._wire_callbacks(sid)
+        yield sid, sent
+    finally:
+        server_requests.reset_for_tests()
+
+
+def test_a_code_card_every_client_declined_is_unavailable_and_nothing_is_typed(phone_only):
+    """Live failure: the phone's NOT_SHOWN decline settled vault.code with the not-shown refusal text as its
+    ``value``, and enter_code typed that (stripped to letters) into Google's Code box."""
+    _sid, sent = phone_only
+    out = _enter_code()  # its _eval_js_secret raises if anything is written
+    assert (out["success"], out["error_type"]) == (False, "prompt_unavailable")
+    assert [f["method"] for f in sent if "method" in f and "id" in f] == ["vault.code"]
+
+
+@pytest.mark.parametrize("method", ["vault.code", "vault.unlock_prompt", "sudo", "secret"])
+def test_a_person_prompt_every_client_declined_settles_unanswered(phone_only, method):
+    from tui_gateway import server_requests
+
+    sid, _sent = phone_only
+    assert server_requests.send(method, sid, {}, timeout=5) is None
+
+
+def test_the_code_card_carries_the_button_and_returns_the_choice(wired):
+    from agent.vault_backends import unlock
+
+    seen = {}
+    wired({"result": {"value": "604217", "submit": True}})
+    from tui_gateway import server
+    real = server.write_json
+
+    def spy(frame):
+        if frame.get("method") == "vault.code":
+            seen.update(frame["params"])
+        return real(frame)
+
+    with patch.object(server, "write_json", spy):
+        answer = unlock.ask_code(unlock.get_code_prompt_callback(), "ads.google.com", "", submit_label="Verify")
+    assert seen["submit_label"] == "Verify"
+    assert answer == unlock.CodeAnswer("604217", True)
+    # Without a button the card is the old one and its answer the bare code.
+    assert unlock.get_code_prompt_callback()("ads.google.com", "") == "604217"
