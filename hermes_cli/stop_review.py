@@ -342,11 +342,17 @@ def reconcile(conn, board, profile_filter, cap, running):
             return
         pending = " FROM stop_reviews WHERE board=? AND state='armed' AND (expires<=? OR NOT EXISTS " \
                   "(SELECT 1 FROM tasks WHERE id=task_id AND current_run_id=run_id AND status='running'))"
-        candidates = conn.execute("SELECT *" + pending + " ORDER BY expires, run_id LIMIT 4", (board, _now())).fetchall()
-        for grant in candidates:
+        rows = conn.execute("SELECT *" + pending + " ORDER BY expires, run_id", (board, _now())).fetchall()
+        candidates = []
+        for grant in rows:
             owner = grant["owner"]
             if not allowed(owner) or (cap and running.get(owner, 0) >= cap):
-                continue
+                continue  # skipped rows must not crowd the four-candidate window
+            candidates.append(grant)
+            if len(candidates) >= 4:
+                break
+        for grant in candidates:
+            owner = grant["owner"]
             try:
                 ready = grant["expires"] > _now() and grant["stop_id"] and _owner_ready(conn, grant)
             except _Pending:

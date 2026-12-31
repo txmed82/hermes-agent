@@ -348,6 +348,23 @@ def test_a_far_future_expiry_is_invalid_not_expired(board):
         assert state(board) == "invalid"
 
 
+def test_foreign_armed_rows_do_not_starve_allowed_review(board):
+    from hermes_cli import stop_review
+
+    with attempt(board) as (task, worker):
+        assert arm(task) == 0
+        stop(worker)
+        finish(worker)
+        board.execute(stop_review._TABLE)
+        for i in range(4):
+            board.execute(
+                "INSERT INTO stop_reviews(task_id,run_id,board,owner,purpose,expected,expires,fingerprint) "
+                "VALUES (?,?,?,?,?,?,?,?)",
+                (f"foreign-{i}", 9000 + i, "sample", "foreign", stop_review._PURPOSE, "0" * 64, 1, "fp"))
+        tick(board)
+        assert board.execute("SELECT state FROM stop_reviews WHERE task_id=?", (task.id,)).fetchone()[0] == "verified"
+
+
 @pytest.mark.parametrize("valid", [False, True])
 def test_launcher_published_after_stop(board, valid):
     with attempt(board) as (task, worker):
