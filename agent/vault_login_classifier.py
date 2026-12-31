@@ -228,6 +228,10 @@ def classify_code_controls(controls: list[LoginControl], *, loose: bool = True) 
 # page's normalized visible text. A "Redeem your code" or "Enter the code shown on your TV" page says none of it,
 # and neither does a login PIN page ("Verify your PIN"): "verify" alone is not enough.
 _RE_CODE_STEP_TEXT = re.compile(r"\b(?:sent|texted|emailed|2 step|two step|authenticator|one time)\b")
+# A page that redeems or activates something with a code is never a code step, even when it says the code was
+# sent ("Your gift code was sent to your email").
+_RE_NOT_A_CODE_STEP_TEXT = re.compile(r"\b(?:redeem|redemption|gift|giftcard|promo|promotional|coupon|voucher|"
+                                      r"activate|activation|discount|referral)\b")
 # Words naming a code that is not a one-time code, read word by word on the camelCase-split name and label, so
 # "giftcardPin" and "promoCodeInput" are refused while an id that merely contains such letters is not.
 _RE_RUN_TOGETHER_NOT_A_CODE = re.compile(r"\b(?:giftcard|gift|promo|coupon|voucher|redeem|referral|discount|card|"
@@ -243,11 +247,13 @@ def classify_sole_code_box(controls: list[LoginControl], page_text: str) -> list
     can type into (every inspected control but a <select> counts, so a date or a second text box disqualifies
     the page), a text/tel/number box that ``classify_code_controls`` takes (strict, or the loose "Code"/"PIN"
     rule that never takes a promo, postal, account or card code), on a page whose visible text
-    (``page_text``) says a code was sent or that this is a second step. Google's "Verify it's you" window
+    (``page_text``) says a code was sent or that this is a second step, and says nothing of redeeming or
+    activating anything. Google's "Verify it's you" window
     ("Enter the 6-digit code Google just sent", one box labelled "Enter the code") is such a page; the strict
     rule alone does not take its box. A per-digit widget never counts here. The box's name, id and label are
     read with their camelCase words apart, as Google names it (``idvPin``)."""
-    if not _RE_CODE_STEP_TEXT.search(_normalize_text(page_text or "")):
+    text = _normalize_text(page_text or "")
+    if not _RE_CODE_STEP_TEXT.search(text) or _RE_NOT_A_CODE_STEP_TEXT.search(text):
         return []
     typed = [c for c in controls if c.type != "select"]
     if len(typed) != 1 or typed[0].type not in ("text", "tel", "number", ""):

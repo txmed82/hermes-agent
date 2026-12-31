@@ -99,8 +99,10 @@ class TestClassifySoleCodeBox:
         assert [c.control for c in classify_sole_code_box([box], self.SENT)] == [box]
 
     @pytest.mark.parametrize("text", ["Redeem your code\nRedeem", "Enter the code shown on your TV\nActivate", "",
-                                      "Verify your PIN\nEnter your PIN to sign in"])
-    def test_a_page_that_says_no_code_was_sent_is_not_a_code_step(self, text):
+                                      "Verify your PIN\nEnter your PIN to sign in",
+                                      "Redeem your code\nYour code was sent to your email",
+                                      "Activate your device\nWe sent a code to your TV"])
+    def test_a_page_that_says_no_code_was_sent_or_redeems_one_is_not_a_code_step(self, text):
         assert classify_sole_code_box([_box(0, "Enter the code", "Pin", type_="tel")], text) == []
 
     def test_any_other_box_a_visitor_can_type_into_means_no_match(self):
