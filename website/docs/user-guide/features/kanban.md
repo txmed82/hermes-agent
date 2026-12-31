@@ -228,6 +228,7 @@ dispatch tick after the worker result and successful owner settlement,
 Cancelled, expired (24 hours), invalid and verified records are final. Dry
 runs and capped dispatch defer the check. A missing receipt cannot pass;
 changed scope, manual stops and intervening edits or comments fail closed.
+Removing the captured stop event before verification invalidates the review.
 Use `cancel` to stop this check independently of chat controls. Existing
 holds, including user decisions, remain in place regardless of the result.
 

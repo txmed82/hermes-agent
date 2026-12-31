@@ -360,3 +360,33 @@ def test_expiry_inside_arm(board, monkeypatch):
         assert arm(task) != 0
         stop(worker)
         finish(worker)
+
+
+def test_owner_fills_cap_during_read(board, monkeypatch):
+    from hermes_cli import stop_review
+    with attempt(board) as (task, worker):
+        assert arm(task) == 0
+        stop(worker)
+        finish(worker)
+        original = stop_review._owner_ready
+
+        def occupy(*args):
+            ready = original(*args)
+            busy = kb.create_task(board, title="other work", assignee="default")
+            assert kb.claim_task(board, busy)
+            return ready
+
+        monkeypatch.setattr(stop_review, "_owner_ready", occupy)
+        tick(board, max_in_progress_per_profile=1)
+        assert state(board) == "armed"
+
+
+def test_removed_stop_evidence(board):
+    with attempt(board) as (task, worker):
+        assert arm(task) == 0
+        stop(worker)
+        finish(worker)
+        board.execute("DELETE FROM task_events WHERE id=(SELECT stop_id FROM stop_reviews)")
+        tick(board)
+        assert state(board) == "invalid"
+        assert kb.get_task(board, task.id).status == "triage"

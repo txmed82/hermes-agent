@@ -255,6 +255,8 @@ def _evidence(conn, grant):
     _check_runtime(run, run["ended_at"])
     event = conn.execute("SELECT kind, payload FROM task_events WHERE task_id=? AND run_id=? AND id=?",
                          (tid, rid, stop)).fetchone()
+    if not event:
+        raise ValueError("stop evidence no longer retained")
     status = {"completed": "done", "blocked": "blocked", "block_loop_detected": "triage"}[event[0]]
     if task["status"] != status or not run["summary"] or len(run["summary"]) > 16384:
         raise ValueError("missing or oversized evidence")
@@ -344,6 +346,10 @@ def reconcile(conn, board, profile_filter, cap, running):
             except _Pending:
                 continue
             with write_txn(conn):
+                # A claim can land during the owner read, after the tick snapshot.
+                if cap and conn.execute("SELECT COUNT(*) FROM tasks WHERE status='running' AND assignee=?",
+                                        (owner,)).fetchone()[0] >= cap:
+                    continue
                 current = conn.execute("SELECT *" + pending + " AND run_id=?",
                                        (board, _now(), grant["run_id"])).fetchone()
                 if current == grant:
