@@ -751,6 +751,14 @@ _BUILTIN_MODEL_METADATA: dict[tuple[str, str], dict[str, Any]] = {
     ("deepseek", "deepseek-v4-flash"): _DEEPSEEK_FLASH_VISION,
     ("deepseek", "deepseek-v4.1-flash"): _DEEPSEEK_FLASH_VISION,
     ("deepseek", "deepseek-v4-flash-vision-exp"): _DEEPSEEK_FLASH_VISION,
+    # xAI Grok 5 closed beta (docs.grok.com/developers/grok-5-beta): team-gated, so the models.dev
+    # catalog and /v1/models can omit it. Vendor docs: 576K context, 128K max output, reasoning.
+    ("xai", "grok-5-beta"): {
+        "limit": {"context": 576_000, "output": 128_000},
+        "tool_call": True,
+        "reasoning": True,
+        "family": "grok",
+    },
 }
 
 

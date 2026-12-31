@@ -81,11 +81,12 @@ _XAI_STATIC_FALLBACK: list[str] = [
     "grok-4.20-0309-non-reasoning", "grok-4.20-multi-agent-0309",
 ]
 
-# Callable via xAI OAuth but omitted from models.dev and /v1/models listings. grok-4.6 / grok-4.5
-# stay here until the models.dev disk cache refreshes.
-_XAI_CURATED_EXTRAS: list[str] = ["grok-4.6", "grok-4.5", "grok-composer-2.5-fast"]
+# Callable via xAI OAuth but omitted from models.dev and /v1/models listings. grok-5-beta is the
+# closed beta (team-gated, so /v1/models omits it), and grok-4.6 / grok-4.5 stay here until the
+# models.dev disk cache refreshes.
+_XAI_CURATED_EXTRAS: list[str] = ["grok-5-beta", "grok-4.6", "grok-4.5", "grok-composer-2.5-fast"]
 
-_XAI_TOP_MODEL = "grok-4.6"
+_XAI_TOP_MODEL = "grok-5-beta"
 
 
 def _xai_promote_top(ids: list[str]) -> list[str]:

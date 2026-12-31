@@ -54,6 +54,43 @@ DAYBREAK_MODEL_IDS: frozenset[str] = frozenset(
 #: xAI Responses — Grok 4.6+ accepts xhigh; older Grok tops out at high.
 XAI_GROK46_EFFORTS: tuple[str, ...] = ("low", "medium", "high", "xhigh")
 XAI_LEGACY_EFFORTS: tuple[str, ...] = ("low", "medium", "high")
+#: Grok 5 (``grok-5-beta``): docs.grok.com/developers/grok-5-beta publishes low/medium/high/max
+#: (no xhigh; xhigh requests the top tier, like the other max-capped wires).
+XAI_GROK5_EFFORTS: tuple[str, ...] = ("low", "medium", "high", "max")
+XAI_GROK5_OVERRIDES: dict[str, str] = {"xhigh": "max"}
+#: xAI provider ids/aliases (``hermes_cli.providers``) that share the Grok Responses vocabulary.
+_XAI_ROUTE_PROVIDERS = frozenset({
+    "xai", "xai-oauth", "x-ai", "x.ai", "grok", "grok-oauth", "x-ai-oauth", "xai-grok-oauth",
+})
+#: xAI API hosts recognised without the provider name (same rule as the Responses route classifier).
+_XAI_ROUTE_HOSTS = frozenset({"api.x.ai", "cli-chat-proxy.grok.com"})
+
+
+def _is_xai_route(provider: Optional[str], base_url: Optional[str]) -> bool:
+    """Whether (provider, base_url) is an xAI Responses route: xAI provider id/alias or xAI API host."""
+    if (provider or "").strip().lower() in _XAI_ROUTE_PROVIDERS:
+        return True
+    url = str(base_url or "").strip()
+    if not url:
+        return False
+    from utils import base_url_hostname
+
+    return base_url_hostname(url).lower() in _XAI_ROUTE_HOSTS
+
+
+def xai_supported_efforts(model: Optional[str]) -> tuple[tuple[str, ...], Optional[dict[str, str]]]:
+    """Wire effort vocabulary + level overrides for an xAI Responses model.
+
+    Grok 5 (``grok-5-beta``) documents low/medium/high/max with xhigh folded to max; Grok 4.6
+    accepts xhigh; older Grok tops out at high.
+    """
+    from agent.model_metadata import is_grok_46_family, is_grok_5_family
+
+    if is_grok_5_family(model or ""):
+        return XAI_GROK5_EFFORTS, XAI_GROK5_OVERRIDES
+    if is_grok_46_family(model or ""):
+        return XAI_GROK46_EFFORTS, None
+    return XAI_LEGACY_EFFORTS, None
 
 #: Actual Computer relays (SGLang/vLLM).
 ACTUAL_RELAY_EFFORTS: tuple[str, ...] = ("none", "low", "medium", "high", "max")
@@ -432,6 +469,8 @@ def route_supported_efforts(
     explicit = explicit_route_efforts(provider, model, base_url)
     if explicit:
         return explicit
+    if _is_xai_route(provider, base_url):
+        return xai_supported_efforts(model)[0]
     if route_supports_persistent_reasoning(provider, model, api_mode, base_url):
         return (*codex_supported_efforts(model), "persistent")
     return OPENAI_COMPAT_WIRE_EFFORTS
@@ -447,8 +486,11 @@ def chat_endpoint_efforts(model: Optional[str], base_url: Optional[str]) -> tupl
 def route_effort_overrides(
     provider: Optional[str], model: Optional[str], base_url: Optional[str] = None,
 ) -> Optional[dict[str, str]]:
-    """The route's own answer for a level it lacks, consulted before the nearest weaker level: a
-    managed local model whose catalog entry names one. None for every other route."""
+    """The route's own answer for a level it lacks, consulted before the nearest weaker level: an
+    xAI Grok 5 ``xhigh`` -> ``max``, or a managed local model whose catalog entry names one. None
+    for every other route."""
+    if _is_xai_route(provider, base_url):
+        return xai_supported_efforts(model)[1]
     from hermes_cli.local_runtime.capabilities import managed_reasoning_effort_overrides
     return managed_reasoning_effort_overrides(provider or "", base_url or "", model or "")
 
@@ -458,6 +500,8 @@ def route_effort(
     base_url: Optional[str] = None,
 ) -> Optional[str]:
     """The level the (provider, model) route is sent for a requested one."""
+    if str(effort or "").strip().lower() == "none":
+        return effort  # thinking off is never a level to clamp/escalate
     return clamp_effort(effort, route_supported_efforts(provider, model, api_mode, base_url),
                         route_effort_overrides(provider, model, base_url))
 
@@ -604,6 +648,8 @@ def clamp_reasoning_config(
     if not isinstance(reasoning_config, dict):
         return reasoning_config
     effort = str(reasoning_config.get("effort") or "").strip().lower()
+    if effort == "none":
+        return reasoning_config  # thinking off is never a level to clamp/escalate
     clamped = clamp_effort(effort, supported, overrides) if effort else effort
     return {**reasoning_config, "effort": clamped} if clamped != effort else reasoning_config
 
