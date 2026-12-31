@@ -51,6 +51,10 @@ DAYBREAK_MODEL_IDS: frozenset[str] = frozenset(
 #: xAI Responses — Grok 4.6+ accepts xhigh; older Grok tops out at high.
 XAI_GROK46_EFFORTS: tuple[str, ...] = ("low", "medium", "high", "xhigh")
 XAI_LEGACY_EFFORTS: tuple[str, ...] = ("low", "medium", "high")
+#: Grok 5 (``grok-5-beta``): docs.grok.com/developers/grok-5-beta publishes low/medium/high/max
+#: (no xhigh; xhigh requests the top tier, like the other max-capped wires).
+XAI_GROK5_EFFORTS: tuple[str, ...] = ("low", "medium", "high", "max")
+XAI_GROK5_OVERRIDES: dict[str, str] = {"xhigh": "max"}
 
 #: Actual Computer relays (SGLang/vLLM).
 ACTUAL_RELAY_EFFORTS: tuple[str, ...] = ("none", "low", "medium", "high", "max")

@@ -1778,6 +1778,22 @@ class TestCodexTransportXaiReasoningEffort:
 
         assert kw["reasoning"]["effort"] == "high"
 
+    def test_grok_5_beta_uses_low_medium_high_max_ladder(self, transport):
+        """grok-5-beta documents low/medium/high/max (no xhigh); xhigh/ultra hit the max ceiling."""
+        expected = {
+            "low": "low", "medium": "medium", "high": "high", "max": "max",
+            "xhigh": "max", "ultra": "max",
+        }
+        for requested, sent in expected.items():
+            kw = transport.build_kwargs(
+                model="grok-5-beta",
+                messages=[{"role": "user", "content": "hi"}],
+                tools=[],
+                is_xai_responses=True,
+                reasoning_config={"effort": requested},
+            )
+            assert kw["reasoning"]["effort"] == sent, requested
+
 
 class TestCodexTransportXaiServiceTierStrip:
     """xAI Responses API rejects ``service_tier`` (#28490).
@@ -1829,6 +1845,18 @@ class TestCodexTransportXaiServiceTierStrip:
             tools=[],
             is_xai_responses=True,
             request_overrides={"service_tier": "unsupported"},
+        )
+
+        assert "service_tier" not in kw
+
+    def test_grok_5_beta_strips_priority_service_tier(self, transport):
+        """No fast-mode service_tier is documented for grok-5-beta; keep stripping it."""
+        kw = transport.build_kwargs(
+            model="grok-5-beta",
+            messages=[{"role": "user", "content": "hi"}],
+            tools=[],
+            is_xai_responses=True,
+            request_overrides={"service_tier": "priority"},
         )
 
         assert "service_tier" not in kw

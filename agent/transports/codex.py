@@ -12,7 +12,8 @@ from typing import Any, Callable, Optional
 
 from agent.reasoning_effort import (
     CODEX_ASTRA_EFFORTS, CODEX_LEGACY_EFFORTS, follows_gpt62_contract,
-    XAI_GROK46_EFFORTS, XAI_LEGACY_EFFORTS, clamp_effort, is_astra_model,
+    XAI_GROK46_EFFORTS, XAI_GROK5_EFFORTS, XAI_GROK5_OVERRIDES, XAI_LEGACY_EFFORTS,
+    clamp_effort, is_astra_model,
     # Same declared vocabulary + shared clamp as the main Codex transport (agent.reasoning_effort):
     # per-model — "max" availability varies; "minimal"/"ultra" clamp to a listed level.
     codex_supported_efforts,
@@ -313,10 +314,15 @@ def _resolve_reasoning(model: str, params: dict[str, Any]) -> tuple[Any, bool]:
     # repeatedly leaked internal levels like "ultra" to the wire (#89503 class) or clamped one rung below a
     # model's real ceiling (#87279).
     if params.get("is_xai_responses", False):
-        from agent.model_metadata import is_grok_46_family
+        from agent.model_metadata import is_grok_46_family, is_grok_5_family
 
-        # Grok 4.6 accepts xhigh; older Grok tops out at high.
-        supported = XAI_GROK46_EFFORTS if is_grok_46_family(model) else XAI_LEGACY_EFFORTS
+        # Grok 5 documents low/medium/high/max; Grok 4.6 accepts xhigh; older Grok tops out at high.
+        if is_grok_5_family(model):
+            supported, effort_overrides = XAI_GROK5_EFFORTS, XAI_GROK5_OVERRIDES
+        elif is_grok_46_family(model):
+            supported, effort_overrides = XAI_GROK46_EFFORTS, None
+        else:
+            supported, effort_overrides = XAI_LEGACY_EFFORTS, None
     else:
         base_url = params.get("base_url")
         is_codex_backend = params.get("is_codex_backend") is True
@@ -328,6 +334,7 @@ def _resolve_reasoning(model: str, params: dict[str, Any]) -> tuple[Any, bool]:
             declared = _profile_declared_efforts(params.get("provider"), model, base_url)
         supported = declared if declared is not None else _codex_efforts_for_route(
             model, base_url, is_codex_backend=is_codex_backend)
+        effort_overrides = None
         if not supported:
             return None, False
     if not reasoning_enabled:
@@ -341,7 +348,7 @@ def _resolve_reasoning(model: str, params: dict[str, Any]) -> tuple[Any, bool]:
                 model, ", ".join(str(level) for level in supported),
             )
         return ("none" if has_none else None), False
-    return clamp_effort(reasoning_effort, supported), reasoning_enabled
+    return clamp_effort(reasoning_effort, supported, effort_overrides), reasoning_enabled
 
 
 _EXTENDED_PROMPT_CACHE_MODELS = (
