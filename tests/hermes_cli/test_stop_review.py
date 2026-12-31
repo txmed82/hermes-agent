@@ -336,6 +336,18 @@ def test_cannot_cancel_expired(board, monkeypatch):
         stop(worker)
         finish(worker)
 
+def test_a_far_future_expiry_is_invalid_not_expired(board):
+    from hermes_cli import stop_review
+
+    with attempt(board) as (task, worker):
+        assert arm(task) == 0
+        stop(worker)
+        finish(worker)
+        board.execute("UPDATE stop_reviews SET expires=expires+?", (stop_review._LIFETIME + 120,))
+        tick(board)
+        assert state(board) == "invalid"
+
+
 @pytest.mark.parametrize("valid", [False, True])
 def test_launcher_published_after_stop(board, valid):
     with attempt(board) as (task, worker):

@@ -306,8 +306,14 @@ def _owner_ready(conn, grant):
 def _consume(conn, grant, ready):
     rid = grant["run_id"]
     try:
-        if not 0 < grant["expires"] - _now() <= _LIFETIME:
+        remaining = grant["expires"] - _now()
+        if remaining <= 0:
             conn.execute("UPDATE stop_reviews SET state='expired' WHERE run_id=? AND state='armed'", (rid,))
+            return
+        if remaining > _LIFETIME:
+            # A deadline beyond the armed lifetime can only come from a backward clock jump or an
+            # altered row: the grant is unusable, not merely timed out.
+            conn.execute("UPDATE stop_reviews SET state='invalid' WHERE run_id=? AND state='armed'", (rid,))
             return
         if not ready:
             raise ValueError("invalid owner")
@@ -336,7 +342,7 @@ def reconcile(conn, board, profile_filter, cap, running):
             return
         pending = " FROM stop_reviews WHERE board=? AND state='armed' AND (expires<=? OR NOT EXISTS " \
                   "(SELECT 1 FROM tasks WHERE id=task_id AND current_run_id=run_id AND status='running'))"
-        candidates = conn.execute("SELECT *" + pending + " ORDER BY random() LIMIT 4", (board, _now())).fetchall()
+        candidates = conn.execute("SELECT *" + pending + " ORDER BY expires, run_id LIMIT 4", (board, _now())).fetchall()
         for grant in candidates:
             owner = grant["owner"]
             if not allowed(owner) or (cap and running.get(owner, 0) >= cap):
