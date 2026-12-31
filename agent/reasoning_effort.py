@@ -62,6 +62,20 @@ XAI_GROK5_OVERRIDES: dict[str, str] = {"xhigh": "max"}
 _XAI_ROUTE_PROVIDERS = frozenset({
     "xai", "xai-oauth", "x-ai", "x.ai", "grok", "grok-oauth", "x-ai-oauth", "xai-grok-oauth",
 })
+#: xAI API hosts recognised without the provider name (same rule as the Responses route classifier).
+_XAI_ROUTE_HOSTS = frozenset({"api.x.ai", "cli-chat-proxy.grok.com"})
+
+
+def _is_xai_route(provider: Optional[str], base_url: Optional[str]) -> bool:
+    """Whether (provider, base_url) is an xAI Responses route: xAI provider id/alias or xAI API host."""
+    if (provider or "").strip().lower() in _XAI_ROUTE_PROVIDERS:
+        return True
+    url = str(base_url or "").strip()
+    if not url:
+        return False
+    from utils import base_url_hostname
+
+    return base_url_hostname(url).lower() in _XAI_ROUTE_HOSTS
 
 
 def xai_supported_efforts(model: Optional[str]) -> tuple[tuple[str, ...], Optional[dict[str, str]]]:
@@ -455,7 +469,7 @@ def route_supported_efforts(
     explicit = explicit_route_efforts(provider, model, base_url)
     if explicit:
         return explicit
-    if (provider or "").strip().lower() in _XAI_ROUTE_PROVIDERS:
+    if _is_xai_route(provider, base_url):
         return xai_supported_efforts(model)[0]
     if route_supports_persistent_reasoning(provider, model, api_mode, base_url):
         return (*codex_supported_efforts(model), "persistent")
@@ -475,7 +489,7 @@ def route_effort_overrides(
     """The route's own answer for a level it lacks, consulted before the nearest weaker level: an
     xAI Grok 5 ``xhigh`` -> ``max``, or a managed local model whose catalog entry names one. None
     for every other route."""
-    if (provider or "").strip().lower() in _XAI_ROUTE_PROVIDERS:
+    if _is_xai_route(provider, base_url):
         return xai_supported_efforts(model)[1]
     from hermes_cli.local_runtime.capabilities import managed_reasoning_effort_overrides
     return managed_reasoning_effort_overrides(provider or "", base_url or "", model or "")
@@ -486,6 +500,8 @@ def route_effort(
     base_url: Optional[str] = None,
 ) -> Optional[str]:
     """The level the (provider, model) route is sent for a requested one."""
+    if str(effort or "").strip().lower() == "none":
+        return effort  # thinking off is never a level to clamp/escalate
     return clamp_effort(effort, route_supported_efforts(provider, model, api_mode, base_url),
                         route_effort_overrides(provider, model, base_url))
 

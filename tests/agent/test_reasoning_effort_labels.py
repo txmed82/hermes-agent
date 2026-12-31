@@ -34,3 +34,15 @@ def test_grok_5_beta_xhigh_folds_to_max_in_labels_and_session_wire():
 def test_grok_46_label_reports_its_real_xhigh_ceiling():
     assert effort_display_label("max", "xai-oauth", "grok-4.6") == "max (sends xhigh on this route)"
     assert effort_display_label("xhigh", "xai-oauth", "grok-4.5") == "xhigh (sends high on this route)"
+
+
+def test_xai_route_detection_by_host_and_verbatim_none():
+    """A custom provider on the xAI host uses the same vocabulary as xai/xai-oauth; none stays none."""
+    from agent.reasoning_effort import route_effort
+
+    assert effort_display_label("xhigh", "custom", "grok-5-beta", None, "https://api.x.ai/v1") == (
+        "xhigh (sends max on this route)"
+    )
+    assert route_effort("xhigh", "custom", "grok-5-beta", None, "https://api.x.ai/v1") == "max"
+    assert route_effort("none", "xai-oauth", "grok-5-beta") == "none"
+    assert effort_display_label("none", "xai-oauth", "grok-5-beta") == "none"
