@@ -60,6 +60,8 @@ class _Sup:
         self.pressed = 0
         self.press_answer: Optional[dict] = None
         self.frame_text = "Confirm your payment method\nCode\nVerify"
+        self.page_text = "Google Ads\nBilling"
+        self.typing_area = False
         self.after_press = "That code didn't work. Try again.\n6\n0\n4\nYour code " + CODE + " was checked"
 
     def current_page_session(self):
@@ -74,6 +76,8 @@ class _Sup:
         self.log.append(("page", None, expression))
         if "location.href" in expression:
             return {"ok": True, "result": self.top + "/aw/billing/verification", "document": 1}
+        if "contenteditable" in expression:  # the textarea/editable-region probe of the sole-box rule
+            return {"ok": True, "result": self.typing_area, "document": 1}
         if 'refused: "focus_lost"' in expression:
             index = int(expression.split('"index": ', 1)[1].split(",", 1)[0].rstrip("}]"))
             return {"ok": True, "result": {"focused": index}, "document": 1}
@@ -81,7 +85,7 @@ class _Sup:
             return {"ok": True, "result": {"landed": expression.count('"index"'), "reverted": 0, "missing": []},
                     "document": 1}
         if "innerText" in expression:
-            return {"ok": True, "result": {"text": "Google Ads\nBilling"}, "document": 1}
+            return {"ok": True, "result": {"text": self.page_text}, "document": 1}
         if "ok: true" in expression:
             return {"ok": True, "result": {"ok": True}, "document": 1}
         if "risky, seen" in expression:  # a rendered payments frame is one the page scripts cannot see into
@@ -419,20 +423,34 @@ def test_a_loose_match_on_the_page_never_hides_a_real_code_box_in_the_frame():
     assert sup.frame_typed == [("P1", CODE)] and sup.page_typed == []
 
 
-def test_a_loose_match_on_the_top_page_is_never_used():
-    """The top page gets strict matches only: a box labelled just "Code" there loses to the payments frame's
-    loose box, and alone it is no code field at all."""
+def test_a_loose_match_on_the_top_page_is_used_only_when_it_is_the_pages_one_text_box():
+    """The top page gets strict matches first: a box labelled just "Code" there loses to the payments frame's
+    loose box. Alone on the page (a page that is only a code step, as Google's "Verify it's you" window) it
+    gets the code; beside any other text box it is no code field. A per-digit widget on the top page never is."""
     page_box = [{"autocomplete": "", "formIndex": 0, "index": 0, "label": "Code", "name": "", "type": "text"}]
     sup = _Sup(page_box, [{"frame_id": "P1", "origin": PAYMENTS, "oopif": True}])
     out = json.loads(_enter(sup, submit=False))
     assert out["success"] is True and out["frame"] == PAYMENTS and sup.frame_typed == [("P1", CODE)]
     assert sup.page_typed == [] and not any(CODE in e for w, _f, e in sup.log if w == "page")
+    alone = _Sup(page_box, [])
+    alone.page_text = "Verify it's you\nEnter the 6-digit code Google just sent to your phone\nNext"
+    out = json.loads(_enter(alone, submit=False))
+    assert out["success"] is True and "frame" not in out and alone.page_typed == [CODE]
+    message = _Sup(page_box, [])  # the same page with a message textarea is more than a code step
+    message.page_text, message.typing_area = alone.page_text, True
+    assert json.loads(_enter(message))["error_type"] == "no_code_field" and message.page_typed == []
+    redeem = _Sup(page_box, [])
+    redeem.page_text = "Redeem your code\nEnter the code on your card\nRedeem"  # says no code was sent
+    assert json.loads(_enter(redeem))["error_type"] == "no_code_field" and redeem.page_typed == []
+    email = {"autocomplete": "", "formIndex": 0, "index": 1, "label": "Email", "name": "email", "type": "email"}
     widget = [{"autocomplete": "", "formIndex": 0, "index": i, "label": "", "name": "", "type": "tel", "maxLength": 1}
               for i in range(6)]
-    for controls in (page_box, widget):
-        alone = _Sup(controls, [])
+    for controls in (page_box + [email], widget):
+        busy = _Sup(controls, [])
+        busy.page_text = alone.page_text
         prompts: list = []
-        assert json.loads(_enter(alone, prompts=prompts))["error_type"] == "no_code_field" and prompts == []
+        assert json.loads(_enter(busy, prompts=prompts))["error_type"] == "no_code_field" and prompts == []
+        assert busy.page_typed == []
 
 
 def test_a_digit_widget_whose_box_count_is_not_the_codes_length_gets_nothing():

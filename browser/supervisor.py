@@ -80,6 +80,21 @@ def _err(exc: BaseException) -> dict[str, Any]:
     return _fail(f"{type(exc).__name__}: {exc}")
 
 
+def _opened_from(target_id: Optional[str], targets: list[dict[str, Any]]) -> list[str]:
+    """``target_id`` and every page target opened from it, directly or through another of them
+    (``TargetInfo.openerId``: a ``window.open`` popup), nearest first. ``[]`` for no target."""
+    if not target_id:
+        return []
+    family, i = [target_id], 0
+    while i < len(family):
+        for t in targets:
+            tid = t.get("targetId")
+            if t.get("type") == "page" and t.get("openerId") == family[i] and tid and tid not in family:
+                family.append(tid)
+        i += 1
+    return family
+
+
 @dataclass(frozen=True)
 class SupervisorSnapshot:
     """Read-only snapshot of supervisor state for tool handlers."""
@@ -438,7 +453,10 @@ class CDPSupervisor(DialogSupervisionMixin, FrameTrackingMixin, ChildFrameMixin)
         one. When the tab browser_exec drives (``set_driven_target``) is on one of the origins it is the
         only candidate, probe or not: on a shared CDP browser another matching tab can be another
         session's or a stale one, and that holds across all the origins at once (a tab on the first
-        saved site never outranks the driven tab on the second). Returns
+        saved site never outranks the driven tab on the second). A popup the driven tab opened
+        (``openerId``, at any depth) counts as the driven tab's own: with ``accept`` the driven tab is
+        tried first and its popups after it, so a code or sign-in form a page opens in a window of its
+        own (Google's "Confirm it's you") is found while the agent still drives the page. Returns
         ``{"ok": True, "url", "session_id"}`` (the session it attached, for the caller to pin) or
         ``{"ok": False, "error"}``; on failure the previous session stays."""
         wanted = (origin,) if isinstance(origin, str) else tuple(origin)
@@ -468,11 +486,18 @@ class CDPSupervisor(DialogSupervisionMixin, FrameTrackingMixin, ChildFrameMixin)
                     continue
             with self._state_lock:
                 driven = self._driven_target_id
-            probe = accept
-            if own := [c for c in candidates if c[0] == driven]:
-                # Focus our own tab even before its form renders (the fill then finds no field) rather
-                # than let the probe fall through to another session's tab on the same origin.
-                candidates, probe = own, None
+            family = _opened_from(driven, targets)
+            probe, fallback = accept, None
+            if own := sorted((c for c in candidates if c[0] in family), key=lambda c: family.index(c[0])):
+                # The driven tab and the popups it opened (window.open: Google's "Confirm it's you", an OAuth
+                # sign-in) are the only candidates: on a shared CDP browser another matching tab can be another
+                # session's. The driven tab wins while its form probe passes (or when it opened nothing); else
+                # the first of its popups whose probe passes. When none does, the first of them is focused
+                # anyway, even before its form renders (the fill then finds no field), rather than let the probe
+                # fall through to another session's tab on the same origin.
+                candidates, fallback = own, own[0]
+                if len(own) == 1 and own[0][0] == driven:
+                    probe = None
             for target_id, url in candidates:
                 sid = await _attach(target_id)
                 if probe:
@@ -484,6 +509,11 @@ class CDPSupervisor(DialogSupervisionMixin, FrameTrackingMixin, ChildFrameMixin)
                 with self._state_lock:
                     self._page_session_id = sid
                 return {"ok": True, "url": url, "session_id": sid}
+            if fallback is not None:
+                sid = await _attach(fallback[0])
+                with self._state_lock:
+                    self._page_session_id = sid
+                return {"ok": True, "url": fallback[1], "session_id": sid}
             return _fail(f"no open page on {', '.join(o for o in wanted if o) or 'any site'}" + (" with the expected form" if accept and candidates else ""))
 
         try:

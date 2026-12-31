@@ -854,7 +854,8 @@ def _looks_like_phone(identifier: str) -> bool:
 
 
 _TAB_PROBES["otp"] = _deep_probe("input[autocomplete=one-time-code], input[name*=otp i], input[name*=code i], "
-                                  "input[id*=otp i], input[id*=code i], input[name*=totp i], input[aria-label*=code i]",
+                                  "input[id*=otp i], input[id*=code i], input[name*=totp i], input[aria-label*=code i], "
+                                  "input[type=tel][name$=pin i], input[type=tel][id$=pin i]",
                                   frames=True)
 
 
@@ -963,6 +964,18 @@ _NO_CODE_FIELD = {"success": False, "error_type": "no_code_field",
                             "page to move on.")}
 
 
+# A rendered box a visitor can type into that the control inspection does not report (it reads <input> and
+# <select> only): a <textarea> or an editable region, in the page, its open shadow roots or same-origin frames.
+_OTHER_TYPING_AREA_PROBE = _deep_probe("textarea, [contenteditable]:not([contenteditable=false i])", frames=True)
+
+
+def _page_has_other_typing_area(task_id: str) -> bool:
+    """True when the current part shows a textarea or an editable region (or the answer cannot be read): a page
+    with one is not a page that is only a code step, whatever its one <input> says."""
+    res = _eval_js(task_id, _OTHER_TYPING_AREA_PROBE)
+    return not (res.get("success") and _parse_json_result(res.get("result")) is False)
+
+
 def _inspect_controls(task_id: str, nonce: str) -> list:
     """Every control of the current part (the page, or inside ``_in_frame`` one frame), stamped under
     ``nonce``; same-origin frames of the part are walked too. ``[]`` when it cannot be read."""
@@ -988,9 +1001,10 @@ def _enter_code_on_page(backend: Any, handle: str, meta: Any, origin: str, effec
     user) there. Where: a box the page declares or labels as a one-time code, in the page itself, else in a
     frame on an origin ``code_frame_origins`` allows for the page; only when there is no such box anywhere,
     a looser match (a box labelled just "Code", an unlabelled digit widget) in such a frame. The top page
-    itself only ever gets a strict match: a loose one there could be any one-character widget or "code"
-    box, while an allowed frame is a verification form by the origin rule."""
-    from agent.vault_login_classifier import classify_code_controls
+    itself gets a strict match, or a loose "Code"/"PIN" box only when it is the page's one text box (a page
+    that is just a code step, as Google's "Verify it's you" window): elsewhere on a page a loose box could be
+    any one-character widget or "code" box, while an allowed frame is a verification form by the origin rule."""
+    from agent.vault_login_classifier import classify_code_controls, classify_sole_code_box
 
     page_controls = _inspect_controls(effective_task_id, nonce)
     strict = classify_code_controls(page_controls, loose=False)
@@ -1010,6 +1024,13 @@ def _enter_code_on_page(backend: Any, handle: str, meta: Any, origin: str, effec
                 if found:
                     with _in_frame(frame):
                         return _enter_code_into(backend, handle, meta, origin, effective_task_id, nonce, found, frame)
+    # Last, a page that is only a code step: its one box, labelled just "Code" or "PIN" (Google's "Verify it's
+    # you" window: "Enter the code"), on a page that says a code was sent. Never ahead of a frame's box.
+    sole = classify_sole_code_box(page_controls, _visible_texts(effective_task_id, None, origin)[1] or "")
+    if sole and _page_has_other_typing_area(effective_task_id):
+        sole = []  # a rendered textarea or editable region: the page is more than a code step
+    if sole:
+        return _enter_code_into(backend, handle, meta, origin, effective_task_id, nonce, sole, None)
     return json.dumps(_NO_CODE_FIELD)
 
 
