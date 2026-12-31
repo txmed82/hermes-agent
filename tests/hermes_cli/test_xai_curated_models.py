@@ -102,6 +102,7 @@ def test_grok_5_beta_metadata_does_not_crash(monkeypatch):
     assert mm.grok_supports_reasoning_effort("grok-5-beta") is True
     assert mm.is_grok_5_family("grok-5-beta") is True
     assert mm.is_grok_5_family("x-ai/grok-5-beta") is True
+    assert mm.is_grok_5_family("grok-5-pro") is False
     assert mm.is_grok_46_family("grok-5-beta") is False
     assert get_reasoning_stale_timeout_floor("grok-5-beta") == 300
 

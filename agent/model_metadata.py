@@ -410,9 +410,9 @@ def is_grok_46_family(model: str) -> bool:
 
 
 def is_grok_5_family(model: str) -> bool:
-    """Whether *model* is a Grok 5 family identifier (``grok-5-beta`` today)."""
+    """Whether *model* is a Grok 5 family identifier (the declared ``grok-5-beta`` id and dated/suffixed variants)."""
     name = (model or "").strip().lower().replace("_", "-").rsplit("/", 1)[-1]
-    return name == "grok-5" or name.startswith("grok-5-")
+    return name == "grok-5-beta" or name.startswith("grok-5-beta-")
 
 
 # Claude models that accept ``speed: "fast"`` (https://platform.claude.com/docs/en/build-with-claude/fast-mode).
