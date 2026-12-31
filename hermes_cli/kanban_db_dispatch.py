@@ -1480,7 +1480,10 @@ def _set_worker_pid(conn: sqlite3.Connection, task_id: str, pid: int, *, run_id=
         if cur.rowcount:
             conn.execute("UPDATE task_runs SET worker_pid = ?, worker_started_at = ? WHERE id = ?",
                          (int(pid), started_at, run_id))
-        _kb._append_event(conn, task_id, "spawned", {"pid": int(pid), "started_at": started_at}, run_id=run_id)
+        payload = {"pid": int(pid), "started_at": started_at}
+        if not cur.rowcount and claim_lock:
+            payload["claim_lock"] = claim_lock  # A fast worker can close before launcher publication.
+        _kb._append_event(conn, task_id, "spawned", payload, run_id=run_id)
 
 
 def adopt_worker_pid(conn: sqlite3.Connection, task_id: str, run_id: int, pid: int) -> bool:
@@ -2188,22 +2191,18 @@ def _dispatch_once_locked(
     if not may_spawn:
         return result
 
-    from hermes_cli import handoff
+    from hermes_cli import handoff, stop_review
     ready_rows = _lane_rows(conn, "ready")
     if not dry_run:
         ready_rows.extend(handoff.candidates(conn, board))
-    # Review rows are enumerated up front so the budget split can see whether
-    # review work exists at all.
+    # Enumerate review work before splitting the budget.
     review_rows = _lane_rows(conn, "review") if review_dispatch_enabled() else []
     # Per-profile cap. Deferred tasks go to skipped_per_profile_capped, not
     # skipped_unassigned — "busy, retry later" differs from "needs routing".
     # Resolved BEFORE the review reservation so the reservation can see which
     # review rows the lane loop would refuse this tick.
     per_profile_cap = max_in_progress_per_profile if (
-        # Per-profile concurrency cap (#21582): when set, track how many workers each assignee already has
-        # in flight, and refuse to spawn when this would push that assignee past the cap. Prevents fan-out
-        # workloads from melting a single profile's local model / API quota / browser pool while leaving
-        # other profiles idle.
+        # Count existing workers against the assignee's quota (#21582).
         isinstance(max_in_progress_per_profile, int)
         and max_in_progress_per_profile > 0
     ) else None
@@ -2215,10 +2214,9 @@ def _dispatch_once_locked(
             "GROUP BY assignee"
         ):
             per_profile_running[prow["assignee"]] = int(prow["n"])
-    # Review-lane reservation: the ready loop runs first and would otherwise
-    # consume the ENTIRE shared budget, starving reviews under a sustained ready
-    # backlog. When spawnable review work exists and there is any budget, hold
-    # one slot back.
+    if not dry_run:
+        stop_review.reconcile(conn, board, _profile_exists_fn, per_profile_cap, per_profile_running)
+    # Reserve one shared slot for spawnable reviews so a ready backlog can't starve them.
     ready_budget = spawn_budget
     if spawn_budget is not None and spawn_budget > 0 and _any_spawnable_review(
         conn, review_rows,

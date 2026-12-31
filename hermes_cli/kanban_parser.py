@@ -336,6 +336,15 @@ _SPECS = [
         _reason("Optional reason/note — recorded as a comment before unblocking. Quote multi-word reasons."),
         _TASK_IDS,
     ], help="Return blocked/scheduled tasks to ready, or todo while parents remain open"),
+    _cmd("stop-review", [
+        _arg("operation", choices=("arm", "status", "cancel")), _TASK_ID,
+        _arg("--run-id", type=int, required=True, help="Exact managed attempt"),
+        _arg("--verify-only", action="store_true", help="Arm only a local byte comparison; never resume"),
+        _arg("--origin-sha256", help="Arm: digest of the originating session ID"),
+        _arg("--tenant", help="Arm: exact tenant (omit for an unscoped task)"),
+        _arg("--expected-sha256", help="Arm: digest of the expected board-safe run summary or block reason"),
+    ], help="Verify one managed stop on this board, without a worker or delivery (operator only)",
+         allow_abbrev=False),
     _cmd("cancel-handoff", [
         _TASK_ID,
         _arg("--run-id", type=int, required=True, help="Consumer run that stopped"),

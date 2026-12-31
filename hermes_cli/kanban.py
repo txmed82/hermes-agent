@@ -157,8 +157,11 @@ def kanban_command(args: argparse.Namespace) -> int:
     # the `--board` routing override (else `--board beta boards show` reports beta).
     if action == "boards":
         return _dispatch_boards(args)
-    if action in {"handoff", "cancel-handoff"}:
-        from hermes_cli.handoff import command
+    if action in {"handoff", "cancel-handoff", "stop-review"}:
+        if action == "stop-review":
+            from hermes_cli.stop_review import command
+        else:
+            from hermes_cli.handoff import command
         try:
             print(command(args))
         except (ValueError, RuntimeError, OSError) as exc:
@@ -217,7 +220,7 @@ _DELEGATED_CHILD_DENIED_ACTIONS: frozenset[str] = frozenset({
     "claim", "comment", "attach", "attach-rm", "complete", "edit", "block",
     "schedule", "unblock", "promote", "archive", "dispatch", "daemon", "repair",
     "heartbeat", "notify-subscribe", "notify-unsubscribe", "specify", "decompose",
-    "request-review", "request-changes", "reopen-review", "continue-pr", "handoff", "cancel-handoff",
+    "request-review", "request-changes", "reopen-review", "continue-pr", "handoff", "cancel-handoff", "stop-review",
     "gc",
 })
 
