@@ -340,31 +340,46 @@ def reconcile(conn, board, profile_filter, cap, running):
         allowed = profile_filter()
         if allowed is None:
             return
-        pending = " FROM stop_reviews WHERE board=? AND state='armed' AND (expires<=? OR NOT EXISTS " \
-                  "(SELECT 1 FROM tasks WHERE id=task_id AND current_run_id=run_id AND status='running'))"
-        rows = conn.execute("SELECT *" + pending + " ORDER BY expires, run_id", (board, _now())).fetchall()
-        candidates = []
-        for grant in rows:
+        # Foreign rows (owners this home does not serve) stay armed for the home that serves them,
+        # but they are not fetched here: pick the owners among the armed set once, then filter in SQL
+        # and back it with an index so a shared board's foreign history costs no per-tick scan.
+        owners = [row[0] for row in conn.execute(
+            "SELECT DISTINCT owner FROM stop_reviews WHERE board=? AND state='armed'", (board,)).fetchall()]
+        allowed_owners = [name for name in owners if allowed(name)]
+        if not allowed_owners:
+            return
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='index' AND name='stop_reviews_armed_owner'").fetchone():
+            with write_txn(conn):
+                conn.execute("CREATE INDEX IF NOT EXISTS stop_reviews_armed_owner "
+                             "ON stop_reviews(board, state, owner, expires)")
+        marks = ",".join("?" * len(allowed_owners))
+        pending = (" FROM stop_reviews WHERE board=? AND state='armed' AND owner IN (" + marks + ") "
+                   "AND (expires<=? OR NOT EXISTS (SELECT 1 FROM tasks WHERE id=task_id AND current_run_id=run_id "
+                   "AND status='running'))")
+        budget = 4
+        for grant in conn.execute("SELECT *" + pending + " ORDER BY expires, run_id",
+                                  (board, *allowed_owners, _now())).fetchall():
             owner = grant["owner"]
-            if not allowed(owner) or (cap and running.get(owner, 0) >= cap):
-                continue  # skipped rows must not crowd the four-candidate window
-            candidates.append(grant)
-            if len(candidates) >= 4:
-                break
-        for grant in candidates:
-            owner = grant["owner"]
+            if cap and running.get(owner, 0) >= cap:
+                continue  # deferred by the cap: not a failed candidate
             try:
                 ready = grant["expires"] > _now() and grant["stop_id"] and _owner_ready(conn, grant)
             except _Pending:
-                continue
+                continue  # owner admission not terminal: does not consume a window slot
+            consumed = False
             with write_txn(conn):
                 # A claim can land during the owner read, after the tick snapshot.
                 if cap and conn.execute("SELECT COUNT(*) FROM tasks WHERE status='running' AND assignee=?",
                                         (owner,)).fetchone()[0] >= cap:
                     continue
                 current = conn.execute("SELECT *" + pending + " AND run_id=?",
-                                       (board, _now(), grant["run_id"])).fetchone()
+                                       (board, *allowed_owners, _now(), grant["run_id"])).fetchone()
                 if current == grant:
                     _consume(conn, grant, ready)
+                    consumed = True
+            if consumed:
+                budget -= 1
+                if budget == 0:
+                    break
     except (sqlite3.Error, RuntimeError, *_INVALID):
         kb._log.warning("Stop review unavailable; no worker fallback")
