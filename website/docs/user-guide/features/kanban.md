@@ -190,6 +190,47 @@ Each board has its own queue:
   verification across boards without granting the worker access to either
   the other queue or its results.
 
+### Check a managed stop without waking a chat
+
+For a known, board-safe acceptance condition, the dispatcher can check a
+single run's recorded summary (or block reason) against an expected SHA-256.
+For repeated-block triage it also checks whether the reason matches the
+previous blocked run. This verifies the recorded bytes and clean exit, not
+the truth of a claim or the contents of a file. It never answers a decision,
+reopens a task, starts a worker, submits input or changes notifications.
+
+Use a trusted local operator shell in the creator and assignee profile, not
+a worker, delegate or pinned board environment. As with other local board
+commands, protect shell and database write access. Use `show` to confirm
+the exact board, task, current run, tenant and originating session. Only an
+active, locally bound managed run with that persisted origin is eligible.
+Use a non-objective card and an independent stop, not a dependency wait.
+
+```bash
+hermes kanban --board "$board" show "$task" --json
+# Set origin and expected locally. Hash exact UTF-8 without an extra newline.
+origin_hash=$(printf '%s' "$origin" | shasum -a 256 | cut -d' ' -f1)
+expected_hash=$(printf '%s' "$expected" | shasum -a 256 | cut -d' ' -f1)
+# Omit --tenant and its value for a task with no tenant.
+hermes kanban --board "$board" stop-review arm "$task" --run-id "$run" --verify-only --tenant "$tenant" --origin-sha256 "$origin_hash" --expected-sha256 "$expected_hash"
+hermes kanban --board "$board" stop-review status "$task" --run-id "$run"
+# To revoke before consumption:
+hermes kanban --board "$board" stop-review cancel "$task" --run-id "$run"
+```
+
+The separate review record is assigned to the same owner on the same board.
+Keep even low-entropy expected values non-sensitive. No worker receives the
+content: the comparison takes only digests, stop ID and status. On an eligible
+dispatch tick after the worker result and successful owner settlement,
+`verified` records `stop_id`, `status`, `checked_at` and `matched` (1 equal,
+0 different). `prior_match` compares the two reasons when available. Read
+`status` again after a lost response. A duplicate arm cannot renew the grant.
+Cancelled, expired (24 hours), invalid and verified records are final. Dry
+runs and capped dispatch defer the check. A missing receipt cannot pass;
+changed scope, manual stops and intervening edits or comments fail closed.
+Use `cancel` to stop this check independently of chat controls. Existing
+holds, including user decisions, remain in place regardless of the result.
+
 ### Verify a prerequisite on another board
 
 Use this only when the prerequisite is the **only** reason work stopped.
