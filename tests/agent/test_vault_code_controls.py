@@ -92,11 +92,14 @@ class TestClassifySoleCodeBox:
         _box(0, "idvPin", type_="tel"),  # a camelCase label
         # Run-together names the strict rule takes once split ("sms Code", "otp Pin", "verification Pin").
         _box(0, "", "smsCode", type_="tel"), _box(0, "", "otpPin", type_="tel"), _box(0, "", "verificationPin"),
+        # An id that only contains the letters of an excluded word ("cardiac", "invitee") is not refused.
+        _box(0, "Enter the code", "cardiacPortalPin", type_="tel"), _box(0, "Code", "inviteeCodeBox"),
     ])
     def test_the_one_box_of_a_code_step_is_taken(self, box):
         assert [c.control for c in classify_sole_code_box([box], self.SENT)] == [box]
 
-    @pytest.mark.parametrize("text", ["Redeem your code\nRedeem", "Enter the code shown on your TV\nActivate", ""])
+    @pytest.mark.parametrize("text", ["Redeem your code\nRedeem", "Enter the code shown on your TV\nActivate", "",
+                                      "Verify your PIN\nEnter your PIN to sign in"])
     def test_a_page_that_says_no_code_was_sent_is_not_a_code_step(self, text):
         assert classify_sole_code_box([_box(0, "Enter the code", "Pin", type_="tel")], text) == []
 

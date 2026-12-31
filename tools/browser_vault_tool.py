@@ -855,7 +855,7 @@ def _looks_like_phone(identifier: str) -> bool:
 
 _TAB_PROBES["otp"] = _deep_probe("input[autocomplete=one-time-code], input[name*=otp i], input[name*=code i], "
                                   "input[id*=otp i], input[id*=code i], input[name*=totp i], input[aria-label*=code i], "
-                                  "input[name$=pin i], input[id$=pin i]",
+                                  "input[type=tel][name$=pin i], input[type=tel][id$=pin i]",
                                   frames=True)
 
 
