@@ -26,8 +26,9 @@ resolves the request with the full answer set.
 Window-owned bridges (``preview.read`` / ``preview.act`` / ``terminal.read`` / ``window.read`` /
 ``tour``) are answered only by the window showing the session; every other attached window declines
 with :data:`NOT_SHOWN_CODE`. A decline does not settle the request — the owner may still answer — until
-every answering client attached to the session has declined; then the request resolves with
-:data:`NOT_SHOWN_MESSAGE` at once instead of the agent waiting out the deadline (#119333).
+every answering client attached to the session has declined; then a window-owned request resolves with
+:data:`NOT_SHOWN_MESSAGE` at once instead of the agent waiting out the deadline (#119333), and any other
+request (a card a person answers) ends unanswered, never with that text as its answer.
 
 Capability: a client says once per connection that it answers server→client requests
 (``client.capabilities {server_requests: true}`` → :func:`advertise`). A WebSocket client that never
@@ -134,6 +135,11 @@ _clients: Callable[[str], list] = lambda sid: []
 NOT_SHOWN_CODE = 4404
 NOT_SHOWN_MESSAGE = ("No Hermes Desktop window is showing this chat, so its preview, terminal and tour are out "
                      "of reach. Ask the user to open this chat in the Desktop app, then retry.")
+# The bridges whose callers read a unanimous decline as the JSON refusal above (mirrors the Desktop's
+# WINDOW_OWNED_REQUESTS). Every other request (a person's answer: sudo, secret, clarify, the vault cards)
+# settles a unanimous decline as unanswered: a refusal text in ``value`` would reach its caller as the
+# person's answer (a one-time code typed into a page, a sudo password).
+WINDOW_OWNED_METHODS = frozenset({"preview.act", "preview.read", "terminal.read", "theme.apply", "window.read", "tour"})
 
 # Client transports that sent ``client.capabilities {server_requests: true}`` (identity set: StdioTransport
 # has __slots__ and cannot be weak-referenced; ws.py forgets a peer on disconnect).
@@ -299,8 +305,14 @@ def _decline(rid: str, transport: Any) -> bool:
         if not clients or not clients <= req.declined:
             return True
         _open.pop(rid, None)
-        req.result = {"value": json.dumps({"success": False, "error": NOT_SHOWN_MESSAGE})}
-        req.answered = True
+        if req.method in WINDOW_OWNED_METHODS:
+            req.result = {"value": json.dumps({"success": False, "error": NOT_SHOWN_MESSAGE})}
+            req.answered = True
+        else:
+            # Nobody attached can show it (a phone app without this card): unanswered, never an answer.
+            req.result, req.answered = None, False
+    if not req.answered:
+        logger.info("server request %s (%s): every attached client declined it; unanswered", rid, req.method)
     if req.on_result is not None:
         req.on_result(req.result)
     req.event.set()

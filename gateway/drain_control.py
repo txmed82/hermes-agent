@@ -107,6 +107,8 @@ RESTART_WAIT_WS_METHODS = frozenset({
     # is the same declaration unfolded (one seam: connection_capabilities.py); refused, a client without
     # the fold reads as one that cannot answer the parked prompt.
     "client.capabilities", "client.activity",
+    # A person's turn on a legacy backend ending this owner's Stop hold: an in-memory flag, no write.
+    "session.release_stop_hold",
 })
 
 

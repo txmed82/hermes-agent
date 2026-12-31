@@ -23,7 +23,8 @@ from persistence.core.errors import AuthorityRefusal
 
 # A steer carries plain text and its presentation only. Attachments, finite runs, classic-CLI turns,
 # native envelopes and automation rows are whole turns: neither verb may drop what they carry.
-_TEXT_ONLY = frozenset({'text', 'surface_v1', 'display_v1', 'local_operator_v1'})
+# ``ingress_arrival_v1`` is the host's arrival stamp (metadata, never a per-turn field).
+_TEXT_ONLY = frozenset({'text', 'surface_v1', 'display_v1', 'local_operator_v1', 'ingress_arrival_v1'})
 # Sessions launched from an interactive local surface (classic CLI, TUI, Desktop, ACP editor): their
 # plain-text rows are prompt.submit input, whose observers settle a ``steered``/``cancelled`` row.
 # ``desktop`` is the label a Desktop chat migrated from main keeps (hermes_state_local_migration).
@@ -344,10 +345,12 @@ async def transfer_admitted_steer(authority, ref, admission_id):
     has no steer seam, the admission stays queued and runs as its own turn in FIFO order."""
     from gateway.session_authority import admission_row
     from gateway.session_runtime_workers import tracked_write
+    from gateway.session_control_actions import has_running_goal
     admissions = authority_persistence(authority).admissions
     row = await asyncio.to_thread(admissions.get, admission_id=admission_id)
     if row is None:
         raise AuthorityRefusal('not_found')
+    yield_goal = await asyncio.to_thread(has_running_goal, authority, ref)
     if row.status != 'queued':
         # Exact retry of a steered row: replay the delivery steer_queued performs (a transfer that
         # committed before the process lost the reply; _deliver is idempotent per admission ticket).
@@ -358,7 +361,7 @@ async def transfer_admitted_steer(authority, ref, admission_id):
                     agent = _receiving_agent(authority, ref.session_id, row.generation)
                     if agent is not None:
                         _deliver(authority, ref.session_id, row.generation, agent, admission_id,
-                                 (row.payload or {}).get('text'))
+                                 (row.payload or {}).get('text'), yield_goal)
         return authority._receipt(admission_row(row))
     handle = authority._handle(ref)
     text = (row.payload or {}).get('text')
@@ -383,7 +386,7 @@ async def transfer_admitted_steer(authority, ref, admission_id):
         return authority._receipt(admission_row(current))
     if fresh:
         with live.event_stream.lock:
-            delivered = _deliver(authority, session_id, generation, agent, admission_id, text)
+            delivered, _fresh = _deliver(authority, session_id, generation, agent, admission_id, text, yield_goal)
         if not delivered:
             # The claim ended first: the text reached nobody, so the admission is queued again.
             await tracked_write(authority, partial(admissions.revert_steer, epoch=authority.epoch,
@@ -406,7 +409,7 @@ async def replace_queued(connection, ref, params):
     # Editing a text-only queued prompt must not sweep in or consume unrelated composer-staged images.
     # Validate the submission (including subscription fencing) before looking up the queued row.
     request_params = {key: value for key, value in params.items() if key != 'admission_id'}
-    request = connection.submission(ref, request_params, use_staged_images=False)
+    request = await connection.submission(ref, request_params, allow_steer=False, use_staged_images=False)
     receipt, row = await _queued(connection, ref, old_id)
     # An edit that says nothing about the quote keeps the one the queued row already carries: the
     # replacement is the same message, and its eventual turn must still persist the reply header.
@@ -416,7 +419,7 @@ async def replace_queued(connection, ref, params):
     if (row['payload'].get('cli_turn_v1') or {}).get('clarify_batch'):
         request_params.setdefault('clarify_batch', True)
     if committed_reply or 'clarify_batch' in request_params:
-        request = connection.submission(ref, request_params, use_staged_images=False)
+        request = await connection.submission(ref, request_params, allow_steer=False, use_staged_images=False)
     store = authority_persistence(authority)
     replacement = await asyncio.to_thread(store.admissions.find, principal_id=actor.subject,
                                           session_id=ref.session_id, request_id=request.request_id)

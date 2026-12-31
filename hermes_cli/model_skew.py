@@ -45,7 +45,7 @@ _SWITCH_MODULES = (
     "agent.anthropic_thinking_replay", "agent.auxiliary_client", "agent.auxiliary_local_runtime",
     "agent.chat_completion_headers", "agent.chat_completion_helpers", "agent.chat_completion_helpers_relay",
     "agent.chat_completion_helpers_tool_calls", "agent.chat_completion_nonstream", "agent.credential_pool",
-    "agent.i18n", "agent.model_metadata", "agent.models_dev", "agent.native_compaction",
+    "agent.i18n", "agent.model_metadata", "agent.models_dev", "agent.compaction.native_compaction",
     "agent.nous_rate_guard", "agent.opencode_affinity", "agent.output_budget_timeout",
     "agent.prompt_cache_routes", "agent.provider_route_hooks", "agent.reasoning_carriers",
     "agent.route_verdicts",
@@ -71,7 +71,7 @@ class RestartPending(RuntimeError):
 # ── the list ──────────────────────────────────────────────────────────────────────────────────────
 
 
-def model_options(load_context: Callable[[], Any], *, explicit_only: bool = False,
+def model_options(load_context: Callable[[], Any], *, explicit_only: bool = False, picker_usage: bool = False,
                   include_unconfigured: bool = False, refresh: bool = False) -> dict:
     """``inventory.build_model_options_payload``, or this process's last list while its code is stale.
 
@@ -83,7 +83,8 @@ def model_options(load_context: Callable[[], Any], *, explicit_only: bool = Fals
         from hermes_cli.inventory import build_model_options_payload
         try:
             payload = build_model_options_payload(
-                load_context(), explicit_only=flags[0], include_unconfigured=flags[1], refresh=bool(refresh))
+                load_context(), explicit_only=flags[0], picker_usage=bool(picker_usage),
+                include_unconfigured=flags[1], refresh=bool(refresh))
         except Exception:
             skew = code_skew.detect_code_skew()  # the checkout moved while this list was being built
             if skew is None:

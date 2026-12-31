@@ -85,6 +85,11 @@ def commit_compaction(
     storage interface handle *persistence*, which stamps each dict with the row state the commit gave it as
     the store's own writer does, else the method of *session_db*, a client of the file's owner. Held dicts
     become held records; a ``None`` ``covered_ids`` keeps the watermark path."""
+    from tools.vision_tools_history_budget import stub_aged_history_images
+
+    # Normal append already projects tool images to text. Full-generation writes take live
+    # content instead, so enforce the window on the final list (including carried exchanges) (#32).
+    stub_aged_history_images(compacted_messages)
     # A replay notice has no original to rewind or copy. The surviving partial
     # batch regenerates its notice on the next read. Keep the caller's view intact.
     def projected(m):

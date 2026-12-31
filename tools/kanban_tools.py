@@ -816,7 +816,14 @@ def _handle_show(args: dict, **kw) -> str:
            f"worker_context must be one of {', '.join(_SHOW_WORKER_CONTEXT_MODES)}")
     with _board(args.get("board")) as (kb, conn):
         task = _existing_task(kb, conn, tid)
-        shown = {
+        pages = _show_pages(args, conn, tid)
+        body_limit = _show_int(args, "comment_body_limit", _SHOW_COMMENT_BODY_DEFAULT, 1,
+                               _SHOW_COMMENT_BODY_MAX)
+        fitted = {kind: _fit_page(pages[kind], rows) for kind, rows in (
+            ("comments", [_show_comment(c, body_limit) for c in pages["comments"].items]),
+            ("events", [_fields(e, ("id", *_EVENT_FIELDS)) for e in pages["events"].items]),
+            ("runs", [_fields(r, _RUN_FIELDS) for r in pages["runs"].items]))}
+        return json.dumps({
             "task": _fields(task, _TASK_FIELDS),
             **_objective_status(conn, task),
             "active_owner": _active_owner(kb, conn, task),
@@ -826,17 +833,15 @@ def _handle_show(args: dict, **kw) -> str:
             "unsatisfied_parents": [
                 {"id": pid, "status": status} for pid, status in kb.unsatisfied_parents(conn, tid)],
             "children": kb.child_ids(conn, tid),
-            "comments": [_fields(c, _COMMENT_FIELDS) for c in kb.list_comments(conn, tid)],
-            # Capped; full log via CLI.
-            "events": [_fields(e, _EVENT_FIELDS) for e in kb.list_events(conn, tid)[-50:]],
-            "runs": [_fields(r, _RUN_FIELDS) for r in kb.list_runs(conn, tid)],
-            # Same string build_worker_context hands the dispatcher at spawn time.
-            "worker_context": kb.build_worker_context(conn, tid)}
-        result = json.dumps(shown)
-        if len(result) > DEFAULT_RESULT_SIZE_CHARS:
-            # Every long field is in here twice; the context's copy is the one to shorten.
-            result = json.dumps({**shown, "worker_context": kb.build_worker_context(conn, tid, compact=True)})
-        return result
+            **_steering(conn, task, body_limit),
+            "comments": fitted["comments"][0],
+            "events": fitted["events"][0],
+            "runs": fitted["runs"][0],
+            "history": {kind: fitted[kind][1] for kind in pages},
+            # "full" is the string the dispatcher hands a worker at spawn time.
+            "worker_context_mode": mode,
+            "worker_context": (None if mode == "none"
+                               else kb.build_worker_context(conn, tid, compact=mode == "compact"))})
 
 
 @_kanban_handler("kanban_list")

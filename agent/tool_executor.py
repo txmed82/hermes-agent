@@ -152,6 +152,35 @@ _DEFAULT_IMAGE_PARALLEL_REQUESTS = 4
 _DEFAULT_CONCURRENT_TOOL_TIMEOUT_S = 420.0
 # Long enough for an approval round-trip, short enough that one wedged dispatch can't starve the batch.
 _START_ORDER_GATE_TIMEOUT_S = 120.0
+# Fallback only; the effective bound derives from approvals.timeout (_authorization_gate_lock_timeout).
+_AUTHORIZATION_GATE_LOCK_TIMEOUT_S = 360.0
+
+
+def _authorization_gate_lock_timeout() -> float:
+    """Authorization-lock bound = ``approval.human_wait.human_wait_ceiling`` (approval timeout +
+    margin, capped so it can't overflow Lock.acquire): never break serialization while a
+    prompt is answerable, never let a wedged holder park workers forever. Deliberately NOT
+    min()'d with the fallback so the gate never gives up early.
+
+    Delegates to ``approval.human_wait.human_wait_ceiling`` — the same bound that clamps a human-wait window's
+    deadline contribution — so the two can't drift. Long enough that serialization is never broken while a
+    legitimate approval prompt is still answerable; short enough that a wedged holder (hanging
+    ``pre_tool_call`` plugin, dead approval client) cannot park other workers forever (#79719). Resolved
+    once per gate (per batch), so a mid-process ``approvals.timeout`` change applies from the next batch.
+    """
+    try:
+        from approval.human_wait import human_wait_ceiling
+
+        # human_wait_ceiling is platform-safety-capped (agent/deadline.py MAX_SAFE_TIMEOUT_S): a huge
+        # approvals.timeout can no longer overflow Lock.acquire's time_t on macOS (#83220). Deliberately NOT
+        # min()'d with _AUTHORIZATION_GATE_LOCK_TIMEOUT_S — the gate must never give up while a legitimate
+        # approval prompt is still answerable (#79719), so a configured approvals.timeout above 360s must
+        # extend the gate.
+        return human_wait_ceiling()
+    except Exception:
+        return _AUTHORIZATION_GATE_LOCK_TIMEOUT_S
+
+
 class _BatchAbandoned(BaseException):
     """Raised inside a worker when the batch was abandoned before dispatch; a BaseException
     so ``except Exception`` handlers in the middleware chain can't swallow it."""
@@ -452,6 +481,79 @@ class _ToolCancelledResult(str):
     post_tool_call was already emitted, so a late-finishing abandoned worker must not report."""
 
 
+class _ConcurrentToolAuthorizationGate:
+    """Serialize policy prompts and exclude human approval waits from batch deadlines.
+
+    The acquire is BOUNDED: on expiry the worker prompts unserialized rather than starving
+    the batch behind a wedged plugin/approval client. Exclusion is measured at the SOURCE
+    of the human wait (``approval.gate.human_wait_seconds``), NOT as gate residency —
+    residency-based exclusion let a wedged plugin keep the deadline from ever firing.
+
+    Serialization keeps concurrent approval prompts from interleaving on the user's screen. The acquire is
+    BOUNDED: a worker wedged inside the gate (a hanging ``pre_tool_call`` plugin, or an approval round-trip
+    to a client that went away) must not park every other worker forever. On expiry the worker runs its
+    prompt unserialized — worst case is interleaved prompts, strictly better than permanent starvation (same
+    tradeoff as the start-order gate, #79705).
+    Gate residency is arbitrary code — using it as the exclusion signal let a wedged plugin grow the
+    exclusion 1:1 with wall clock, keeping the batch deadline's ``remaining`` constant so it never fired and
+    the turn hung forever (#79719). A wedged plugin now contributes nothing to the exclusion and the batch
+    times out normally, while a genuine approval wait (which can legitimately exceed any fixed bound) is
+    still excluded in full.
+    """
+
+    def __init__(self, *, lock_timeout: float | None = None, session_key: str | None = None) -> None:
+        self._serialization_lock = threading.Lock()
+        self._lock_timeout = _authorization_gate_lock_timeout() if lock_timeout is None else lock_timeout
+        self._session_key = session_key
+        if self._session_key is None:
+            # Snapshot on the SUBMITTING thread: excluded_seconds() is polled from the
+            # batch wait loop, whose context may differ from the workers'.
+            try:
+                from approval.context import get_current_session_key
+
+                self._session_key = get_current_session_key()
+            except Exception:
+                logger.debug(
+                    "authorization gate could not snapshot the session key; "
+                    "human-wait exclusion will re-resolve it at poll time",
+                    exc_info=True,
+                )
+        self._baseline_wait_seconds = self._human_wait_seconds()
+
+    def _human_wait_seconds(self) -> float:
+        try:
+            from approval.human_wait import human_wait_seconds
+
+            return human_wait_seconds(self._session_key)
+        except Exception:
+            return 0.0
+
+    def run(self, callback):
+        if not self._serialization_lock.acquire(timeout=self._lock_timeout):
+            # Deterministic failure (bad command, non-MCP URL, 401/403): every retry hits the same wall.
+            # Park immediately instead of burning the retry ladder and spamming N identical warnings
+            # (#65673). Auth failures park here too rather than returning. Returning ends the run task, and
+            # with it the only listener on ``_reconnect_event`` — so a 401 on the very first connect left
+            # the server unrevivable for the life of the process, even after the user re-authenticated with
+            # ``hermes mcp login``. Parking keeps the task alive so the 300s self-probe (and an explicit
+            # /mcp refresh) can pick up fresh tokens.
+            logger.warning(
+                "authorization gate lock not acquired after %.1fs "
+                "(holder wedged in a pre_tool_call plugin or approval "
+                "round-trip?); running prompt unserialized",
+                self._lock_timeout,
+            )
+            return callback()
+        try:
+            return callback()
+        finally:
+            self._serialization_lock.release()
+
+    def excluded_seconds(self) -> float:
+        """Return human-approval wait seconds accrued since the batch started."""
+        return max(0.0, self._human_wait_seconds() - self._baseline_wait_seconds)
+
+
 @contextlib.contextmanager
 def _registered_tool_worker(agent):
     """Track this worker tid for interrupt fan-out (``AIAgent.interrupt()``); on ANY exit
@@ -582,7 +684,10 @@ def _dispatch_authorized_once(
     # Deny-by-default for a hosted scope, before plugin hooks, guardrails or any executor: every
     # sequential, concurrent and batched call reaches its executor (inline, memory provider, context
     # engine, registry) only through here.
-    block_message, block_error_type = hosted_tool_refusal(ref.name), "hosted_tool_refused"
+    from agent.governed_turn import governed_tool_refusal, run_governed_tool
+    block_message, block_error_type = governed_tool_refusal(ref.name), "governed_tool_refused"
+    if block_message is None:
+        block_message, block_error_type = hosted_tool_refusal(ref.name), "hosted_tool_refused"
     if block_message is None:
         block_message, block_error_type = scope_block, "tool_scope_block"
     _sid = getattr(agent, "session_id", None)
@@ -644,7 +749,7 @@ def _dispatch_authorized_once(
             try:
                 if receipt := fenced_refusal(_sid, ref.name, ref.args):
                     return _blocked(json.loads(receipt), "effect_fence")
-                return _run_with_activity_heartbeat(agent, ref.name, lambda: execute(ref.args))
+                return _run_with_activity_heartbeat(agent, ref.name, lambda: run_governed_tool(ref.name, lambda: execute(ref.args)))
             finally:
                 state.facts = facts()
 
@@ -683,6 +788,16 @@ def _run_agent_tool_execution_middleware(
 
     trace = middleware_trace if middleware_trace is not None else []
     state = _ManagedToolResult(result=None, args=function_args, middleware_trace=trace, blocked=False, dispatched=False)
+    from agent.governed_turn import governed_tool_refusal
+    if governed_tool_refusal(function_name) is not None:
+        # Refused before Relay and every request/execution middleware: no
+        # host-side callback sees, rewrites or acts on a call that will not run.
+        state.dispatched = True
+        state.result = _dispatch_authorized_once(
+            agent, state, _ToolCallRef(function_name, function_args, effective_task_id, tool_call_id, trace),
+            execute=execute, scope_block=scope_block, display_index=display_index,
+            begin_execution=begin_execution, authorization_gate=authorization_gate)
+        return state
     dispatch_lock, orig_args = threading.Lock(), (copy.deepcopy(function_args) if (has_effect_fence(getattr(agent, "session_id", None)) and isinstance(function_args, dict)) else function_args)
     claimed = False
     sdk = None
@@ -746,9 +861,6 @@ def _run_agent_tool_execution_middleware(
 
 # Sequential wait-loop poll cadence: /stop lands within ~1s even if the tool never polls is_interrupted().
 _SEQUENTIAL_INTERRUPT_POLL_SECONDS = 1.0
-# Busy=steer preemption: a yielding tool (terminal hands its live process to the background) gets this
-# bounded grace to return its real result before the executor abandons the wait with a cancelled result.
-_SEQUENTIAL_PREEMPT_GRACE_SECONDS = 1.5
 
 
 def _resolve_sequential_tool_timeout() -> float | None:
@@ -801,10 +913,6 @@ def _poll_sequential_future(agent, future, function_name: str, deadline: float |
                 return "done", future.result()
             if agent._interrupt_requested:
                 return "interrupted", None
-            if getattr(agent, "_preempt_requested", False):
-                if _preempt_deferred_for_human_prompt(agent):
-                    continue
-                return "preempted", None
             elapsed = int(time.monotonic() - started)
             if elapsed - _last_heartbeat >= 30:
                 _last_heartbeat = elapsed
@@ -892,25 +1000,6 @@ def _run_sequential_tool_execution_middleware(
             result_cls, outcome = _ToolCancelledResult, dict(
                 duration_ms=int((time.monotonic() - started) * 1000), status="cancelled",
                 error_type="tool_interrupted", error_message=f"Tool execution cancelled: {interrupt_reason}",
-            )
-        elif state == "preempted":
-            # A busy=steer message preempted the step: a yielding tool (terminal) hands its live process to
-            # the background and returns its real result shortly; anything else is cut off after a bounded
-            # grace without killing the worker (background processes keep running).
-            from tools.context import request_yield as _request_yield
-            for _tid in dict.fromkeys([*worker_tid, *_ic_worker_tids(agent)]):
-                _request_yield(_tid)
-            concurrent.futures.wait([future], timeout=_SEQUENTIAL_PREEMPT_GRACE_SECONDS)
-            if future.done() and not future.cancelled():
-                return future.result()
-            message = _preempted_tool_message(function_name, function_args)
-            logger.info(
-                "sequential tool %s preempted by a mid-turn steer (%.1fs elapsed)",
-                function_name, time.monotonic() - started,
-            )
-            result_cls, outcome = _ToolCancelledResult, dict(
-                duration_ms=int((time.monotonic() - started) * 1000), status="cancelled",
-                error_type="tool_preempted", error_message="Tool execution cancelled: a new user message arrived",
             )
         else:
             assert timeout_s is not None  # only reachable when a deadline exists
@@ -1430,7 +1519,7 @@ class _ConcurrentBatch:
         _conc_start = time.time()
         not_done, deadline = set(futures), self.deadline
         while True:
-            wait_timeout = 1.0
+            wait_timeout = 5.0
             if deadline is not None:
                 remaining = deadline + self.authorization_gate.excluded_seconds() - time.monotonic()
                 if remaining <= 0:
@@ -1454,9 +1543,7 @@ class _ConcurrentBatch:
                     len(self.timed_out_indices),
                     ", ".join(self._running_names(not_done, future_to_index)[:5]),
                 )
-            elif agent._interrupt_requested or getattr(agent, "_preempt_requested", False):
-                if not agent._interrupt_requested and _preempt_deferred_for_human_prompt(agent):
-                    continue
+            elif agent._interrupt_requested:
                 # Tools without interrupt checks (web_search, read_file) run to
                 # completion; cancel unstarted futures so we don't block on them.
                 agent._vprint(
@@ -1465,8 +1552,8 @@ class _ConcurrentBatch:
                 )
             else:
                 _conc_elapsed = int(time.time() - _conc_start)
-                # Heartbeat every ~30s (poll intervals)
-                if _conc_elapsed > 0 and _conc_elapsed % 30 < 1:
+                # Heartbeat every ~30s (6 × 5s poll intervals)
+                if _conc_elapsed > 0 and _conc_elapsed % 30 < 6:
                     _still_running = self._running_names(not_done, future_to_index)
                     agent._touch_activity(
                         f"concurrent tools running ({_conc_elapsed}s, "
@@ -1482,20 +1569,6 @@ class _ConcurrentBatch:
                 with agent._tool_worker_threads_lock:
                     worker_tids = list(agent._tool_worker_threads)
                 _interrupt_worker_tids(agent, worker_tids)
-            elif getattr(agent, "_preempt_requested", False) and not agent._interrupt_requested:
-                # Busy=steer preemption: yielding tools (terminal) return promptly; wait a bounded grace for
-                # them, then abandon the rest without killing anything (background processes keep running).
-                self.preempted = True
-                from tools.context import request_yield as _request_yield
-                with agent._tool_worker_threads_lock:
-                    worker_tids = list(agent._tool_worker_threads)
-                for tid in worker_tids:
-                    _request_yield(tid)
-                _started_grace = time.monotonic()
-                _pending = set(not_done)
-                _grace_cap = _SEQUENTIAL_PREEMPT_GRACE_SECONDS * 2
-                while _pending and time.monotonic() - _started_grace < _grace_cap:
-                    _done, _pending = concurrent.futures.wait(_pending, timeout=0.25)
             else:
                 # Give running tools a moment to notice the per-thread interrupt and exit gracefully.
                 concurrent.futures.wait(not_done, timeout=3.0)
@@ -1561,13 +1634,8 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
     num_tools = len(tool_calls)
     _tool_budget = _budget_for_agent(agent)  # once per turn, not per result
 
-    if agent._interrupt_requested or getattr(agent, "_preempt_requested", False):
+    if agent._interrupt_requested:
         print(f"{agent.log_prefix}⚡ Interrupt: skipping {num_tools} tool call(s)")
-        _skip_content = (
-            f"[Tool execution cancelled — {{name}} was skipped. {interrupt_skip_wording(agent)}]"
-            if agent._interrupt_requested
-            else "[Tool execution cancelled — {name} was skipped. A new user message arrived; respond to it first.]"
-        )
         _append_skipped_tool_results(
             agent, messages, tool_calls, effective_task_id,
             content=f"[Tool execution cancelled — {{name}} was skipped. {interrupt_skip_wording(agent)}]",
@@ -1863,12 +1931,7 @@ def _execute_tool_calls_sequential(agent, assistant_message, messages: list, eff
         if getattr(agent, "_incremental_persistence_failed", False):
             return
         # Check interrupt BEFORE each tool so a "stop" during the previous one skips the rest.
-        if agent._interrupt_requested or getattr(agent, "_preempt_requested", False):
-            _skip_content = (
-                f"[Tool execution cancelled — {{name}} was skipped. {interrupt_skip_wording(agent)}]"
-                if agent._interrupt_requested
-                else "[Tool execution cancelled — {name} was skipped. A new user message arrived; respond to it first.]"
-            )
+        if agent._interrupt_requested:
             if not _skip_remaining_sequential(
                 agent, messages, tool_calls[i - 1:], effective_task_id,
                 notice="tool call(s)",
@@ -1901,16 +1964,11 @@ def _execute_tool_calls_sequential(agent, assistant_message, messages: list, eff
                                           budget=_tool_budget, transform_applied=dispatch.transform_applied):
             return
 
-        if (agent._interrupt_requested or getattr(agent, "_preempt_requested", False)) and i < len(tool_calls):
-            _skip_content = (
-                f"[Tool execution skipped — {{name}} was not started. {interrupt_skip_wording(agent)}]"
-                if agent._interrupt_requested
-                else "[Tool execution skipped — {name} was not started. A new user message arrived; respond to it first.]"
-            )
+        if agent._interrupt_requested and i < len(tool_calls):
             if not _skip_remaining_sequential(
                 agent, messages, tool_calls[i:], effective_task_id,
                 notice="remaining tool call(s)",
-                content=_skip_content,
+                content=f"[Tool execution skipped — {{name}} was not started. {interrupt_skip_wording(agent)}]",
                 flush_stage="skipped tool result",
             ):
                 return

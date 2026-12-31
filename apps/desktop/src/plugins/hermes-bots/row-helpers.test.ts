@@ -207,4 +207,36 @@ describe('which row owns the workspace highlight', () => {
   it('never highlights a bot row while a group room is active', () => {
     expect(botRowOwnsWorkspace(bot, 'team', false, null, 'local::ops')).toBe(false)
   })
+
+  // The roster highlight is the user's answer to "am I in this bot's chat?".
+  // An ordinary thread on the same profile (fronted by a reconnect) lit the
+  // bot's row, so messages went to that thread under the bot's highlight.
+  it('lights only for the bot’s canonical Bot Chat, never an ordinary thread on the same profile', () => {
+    const withChat = row({
+      canonical_session: { id: 'bot-chat-root', resolved_id: 'bot-chat-tip' },
+      connectionId: 'local',
+      name: 'ops'
+    })
+
+    const focused = { authoritative: true, connectionId: 'local', name: 'ops' }
+
+    expect(botRowOwnsWorkspace(withChat, null, true, focused, 'local::ops', 'bot-chat-root')).toBe(true)
+    expect(botRowOwnsWorkspace(withChat, null, true, focused, 'local::ops', 'bot-chat-tip')).toBe(true)
+    expect(botRowOwnsWorkspace(withChat, null, true, focused, 'local::ops', 'ordinary-thread')).toBe(false)
+    expect(botRowOwnsWorkspace(withChat, null, true, focused, 'local::ops', null)).toBe(false)
+    // Another bot's canonical id never lights this row either.
+    expect(botRowOwnsWorkspace(withChat, null, true, { ...focused, name: 'writer' }, 'local::ops', 'bot-chat-root')).toBe(
+      false
+    )
+  })
+
+  it('keeps the owner match where identity cannot be checked (no canonical_session, or an older shell)', () => {
+    const focused = { authoritative: true, connectionId: 'local', name: 'ops' }
+
+    expect(botRowOwnsWorkspace(bot, null, true, focused, 'local::ops', 'any-thread')).toBe(true)
+
+    const withChat = row({ canonical_session: { id: 'bot-chat-root' }, connectionId: 'local', name: 'ops' })
+
+    expect(botRowOwnsWorkspace(withChat, null, true, focused, 'local::ops')).toBe(true)
+  })
 })

@@ -16,6 +16,7 @@ from types import SimpleNamespace
 import pytest
 
 from gateway import code_skew
+from hermes_cli import model_skew
 from gateway.listener.control import replace_listener_verb
 import hermes_cli.web_routers.models as _rt_models
 import hermes_cli.web_server_config as _web_server_config
@@ -192,6 +193,59 @@ class TestModelSetSkewGuard:
         assert excinfo.value.status_code == 503
         assert "restart" in str(excinfo.value.detail).lower()
         assert applied == []
+
+    def test_fresh_model_set_proceeds(self, monkeypatch):
+        monkeypatch.setattr(code_skew, "detect_code_skew", lambda: None)
+
+        async def _to_thread(fn):
+            return fn()
+
+        monkeypatch.setattr(_rt_models.asyncio, "to_thread", _to_thread)
+        monkeypatch.setattr(_web_server_profiles, "_profile_scope", lambda profile: contextlib.nullcontext())
+        monkeypatch.setattr(_rt_models, "_prepare_main_assignment", lambda cfg, *a: {"ok": True})
+        monkeypatch.setattr(_rt_models, "_apply_model_assignment_sync",
+                            lambda *a, **k: {"ok": True, "scope": "main"})
+
+        body = _rt_models.ModelAssignment(scope="main", provider="nous", model="some-model")
+        result = asyncio.run(_rt_models.set_model_assignment(body))
+        assert result["ok"] is True
+
+    @pytest.mark.parametrize(("model", "saved"), [("listed-model", True), ("newer-model", False)])
+    def test_stale_main_pick_is_saved_only_from_the_list(self, listed, monkeypatch, model, saved):
+        from fastapi import HTTPException
+        from hermes_cli.model_switch import ModelSwitchResult
+
+        applied: list = []
+        monkeypatch.setattr("hermes_cli.model_switch.switch_model", lambda **k: ModelSwitchResult(
+            success=True, target_provider=k["explicit_provider"], new_model=k["raw_input"]))
+        monkeypatch.setattr(_rt_models, "_apply_model_assignment_sync",
+                            lambda *a, prepared, **k: applied.append(prepared[1].new_model) or {"ok": True})
+
+        body = _rt_models.ModelAssignment(
+            scope="main", provider="nous", model=model, confirm_expensive_model=True)
+        if saved:
+            assert asyncio.run(_rt_models.set_model_assignment(body)) == {"ok": True}
+        else:
+            with pytest.raises(HTTPException) as excinfo:
+                asyncio.run(_rt_models.set_model_assignment(body))
+            assert excinfo.value.status_code == 503
+            assert str(excinfo.value.detail).startswith("Restart required: ")  # Desktop keys on it
+        assert applied == ([model] if saved else [])
+
+    @pytest.mark.parametrize(("provider", "model", "saved"), [
+        ("nous", "listed-model", True), ("nous", "newer-model", False), ("auto", "", True)])
+    def test_stale_auxiliary_pick_is_saved_only_from_the_list(self, listed, monkeypatch, provider, model, saved):
+        from fastapi import HTTPException
+
+        applied: list = []
+        monkeypatch.setattr(_rt_models, "_apply_model_assignment_sync",
+                            lambda *a, **k: applied.append(a) or {"ok": True})
+        body = _rt_models.ModelAssignment(scope="auxiliary", task="vision", provider=provider, model=model,
+                                          confirm_expensive_model=True)
+        with contextlib.nullcontext() if saved else pytest.raises(HTTPException):
+            asyncio.run(_rt_models.set_model_assignment(body))
+        assert bool(applied) is saved
+
 
 
 _ACCEPT = "gateway/listener/accept.py"

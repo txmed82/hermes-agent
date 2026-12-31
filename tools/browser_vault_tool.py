@@ -23,6 +23,9 @@ paid per request) and available wherever a browser is. Its actions:
 - ``enter_code`` → a one-time code for the current page: minted from a saved
   login's authenticator key (same origin binding as ``fill``, checked before
   the code is generated) or typed by the user into their surface's prompt.
+  The code box may sit in a cross-origin frame the page's origin vouches for
+  (``CODE_FRAME_ORIGINS``: Google Payments inside a Google page); the form's
+  own Verify button is pressed only after the user agrees.
 
 Ported design from Merit-Systems/OpenInstinct (MIT): opaque-handle vault
 autofill (kernel-login-autofill.ts / fill_from_vault.ts).
@@ -30,6 +33,7 @@ autofill (kernel-login-autofill.ts / fill_from_vault.ts).
 
 from __future__ import annotations
 
+import itertools
 import json
 import re
 import subprocess
@@ -115,6 +119,70 @@ _MOVED = {"success": False, "error_type": "supervisor_required",
 # the page the origin check passed, so only what is left is withheld.
 _MOVED_WHILE_TYPING = ("The browser moved to another tab or is reconnecting since the page origin was checked. "
                        "Nothing further was typed; retry in a moment.")
+
+# Origins of payment processors that host card fields in their own cross-origin frame on the merchant's
+# page (the bound origin): Stripe Elements. A payment item bound to the merchant also fills such a frame,
+# and a frame on another of the item's own saved origins (Google Ads billing embeds the add-card form of
+# payments.google.com), but only one that hangs directly from the bound page
+# (``CDPSupervisor.child_frames``); every script there asserts the frame's own origin in-page, and every
+# write first checks that the page embedding it is still on the bound origin. Logins never look at frames.
+HOSTED_CARD_FIELD_ORIGINS = ("https://js.stripe.com",)
+
+# Which cross-origin frames a one-time code may be typed into, keyed on the TOP page's origin: a rule is a
+# pattern the whole normalized top origin must match (https, no port) and the exact frame origins it vouches
+# for. Google's own pages (ads.google.com Admin > Advertiser verification, pay.google.com, ...) embed the
+# "Confirm your payment method" code form of Google Payments, whose 6-digit code comes from the temporary
+# charge on the card statement. ``enter_code`` looks for a code box in the top page (and its same-origin
+# frames) first; only when there is none does it look into a frame on one of these origins that hangs
+# directly from the page (``CDPSupervisor.child_frames``), and a saved login's code also goes into a frame on
+# another of that login's own saved origins. A frame on any other origin is never inspected or typed into,
+# whatever the page embeds, and every script sent to the frame re-asserts the frame's origin in-page while
+# every write first checks that the top page is still on the origin the code was asked for.
+CODE_FRAME_ORIGINS: tuple[tuple[re.Pattern[str], tuple[str, ...]], ...] = (
+    (re.compile(r"https://(?:[a-z0-9-]+\.)*google\.com"), ("https://payments.google.com",)),
+)
+
+
+def code_frame_origins(top_origin: str, meta: Any = None) -> tuple[str, ...]:
+    """The frame origins a one-time code may be typed into on a top page at ``top_origin``: the
+    ``CODE_FRAME_ORIGINS`` rules that match it, plus a saved login's other saved origins. Never the top
+    origin itself (its same-origin frames are part of the page) and nothing for any other top page."""
+    origins = [o for pattern, allowed in CODE_FRAME_ORIGINS if pattern.fullmatch(top_origin) for o in allowed]
+    if meta is not None and getattr(meta, "kind", None) == "login":
+        origins += saved_origins(meta)
+    return tuple(o for o in dict.fromkeys(origins) if o != top_origin)
+
+
+@dataclass(frozen=True)
+class _FrameCtx:
+    """A cross-origin card frame of the pinned page: its frame id (as the supervisor registered it), its
+    own origin (asserted inside every script sent there) and the bound origin of the page embedding it."""
+
+    frame_id: str
+    origin: str
+    page_origin: str
+
+
+# Inside ``_in_frame``: every script of the fill goes to this frame of the pinned page session, not to the page.
+_frame_ctx: ContextVar[Optional[_FrameCtx]] = ContextVar("vault_frame_ctx", default=None)
+
+
+@contextmanager
+def _in_frame(frame: Optional[_FrameCtx]) -> Iterator[None]:
+    token = _frame_ctx.set(frame)
+    try:
+        yield
+    finally:
+        _frame_ctx.reset(token)
+
+
+def _frame_guarded(expression: str, origin: str) -> str:
+    """``expression`` behind the frame's own origin check: on a frame that navigated to another origin
+    it returns a refusal before ``expression`` (which may carry a value) is evaluated at all."""
+    return ("(() => { \"use strict\"; if (window.location.origin !== " + json.dumps(origin) + ") "
+            "return { __proto__: null, refused: \"origin_changed\", found: window.location.origin }; "
+            "return (" + expression + "); })()")
+
 
 # Per-key pacing for a masked field. A mask processes keystrokes as they arrive, so a value typed
 # one character at a time (60 ms apart, roughly a fast human) survives where a bulk insert loses
@@ -233,6 +301,8 @@ def _eval_js(task_id: str, expression: str) -> dict[str, Any]:
     page, session, refusal = _eval_channel(task_id)
     if refusal is not None:
         return refusal
+    if _frame_ctx.get() is not None:
+        return _frame_eval(task_id, page, session, expression, secret=False)
     if page is not None:
         return _page_eval(page, task_id, expression, secret=False)
     supervisor = _ensure_supervisor(task_id)
@@ -242,7 +312,10 @@ def _eval_js(task_id: str, expression: str) -> dict[str, Any]:
     sup = supervisor.evaluate_runtime(expression, session_id=session, await_promise=False)
     if sup.get("ok"):
         return {"success": True, "result": sup.get("result")}
-    return {"success": False, "error": str(sup.get("error") or "evaluate failed")}
+    out = {"success": False, "error": str(sup.get("error") or "evaluate failed")}
+    if sup.get("code") == "session_changed":  # the supervisor moved off the checked page session
+        out["error_type"] = "supervisor_required"
+    return out
 
 
 def _ensure_supervisor(task_id: str):
@@ -305,6 +378,8 @@ def _eval_js_secret(task_id: str, expression: str) -> dict[str, Any]:
     if taken is not None:
         return taken
 
+    if _frame_ctx.get() is not None:
+        return _frame_eval(task_id, page, session, expression, secret=True)
     if page is not None:
         return _page_eval(page, task_id, expression, secret=True)
     assert supervisor is not None
@@ -323,6 +398,59 @@ def _eval_js_secret(task_id: str, expression: str) -> dict[str, Any]:
         else "eval_failed",
         "error": str(sup.get("error") or "eval failed"),
     }
+
+
+# A frame call refused because the page or the frame moved since the frames were found.
+_FRAME_MOVED = {"success": False, "error_type": "page_navigated",
+                "error": ("The page navigated since its card frame was found. Nothing further was written; retry "
+                          "once the page settles.")}
+
+
+def _frame_eval(task_id: str, page: Any, session: Optional[str], expression: str, *, secret: bool) -> dict[str, Any]:
+    """Evaluate ``expression`` in the current card frame (``_frame_ctx``) of the pinned page session,
+    behind the frame's own origin check. A SECRET script first checks that the page embedding the
+    frame is still on the bound origin. Supervisor only: a plugin page backend has no frame channel."""
+    frame = _frame_ctx.get()
+    supervisor = None if page is not None else _ensure_supervisor(task_id)
+    evaluate = getattr(supervisor, "evaluate_frame", None)
+    if frame is None or not session or not callable(evaluate):
+        return dict(_MOVED)
+    if secret:
+        moved = _embedding_page_refusal(task_id, frame)
+        if moved is not None:
+            return moved
+    try:
+        sup = evaluate(_frame_guarded(expression, frame.origin), session_id=session, frame_id=frame.frame_id)
+    except Exception as exc:  # health: allow BLE001 -- its text can quote the expression, i.e. the secret
+        logger.debug("vault fill: frame evaluate raised %s", type(exc).__name__)
+        sup = {"ok": False, "error": "evaluate failed"}
+    if sup.get("ok"):
+        return {"success": True, "result": sup.get("result"), "document": sup.get("document")}
+    if sup.get("code") == "session_changed":
+        return dict(_MOVED)
+    if sup.get("code") in ("document_changed", "frame_unknown"):
+        return dict(_FRAME_MOVED)
+    if secret:
+        return {"success": False, "error_type": "eval_failed", "error": "The browser could not run the vault script in the card frame."}
+    return {"success": False, "error": str(sup.get("error") or "evaluate failed")[:200]}
+
+
+def _embedding_page_refusal(task_id: str, frame: _FrameCtx) -> Optional[dict[str, Any]]:
+    """None while the pinned page (the one embedding ``frame``) is still on the bound origin, else the
+    refusal. Checked in-page on the page session before every secret script sent to the frame."""
+    from agent.vault_login_classifier import build_origin_check_js
+
+    with _in_frame(None):
+        res = _eval_js(task_id, build_origin_check_js(frame.page_origin))
+    verdict = _parse_json_result(res.get("result")) if res.get("success") else None
+    if isinstance(verdict, dict) and verdict.get("ok") is True:
+        return None
+    if res.get("error_type") == "supervisor_required":
+        return dict(_MOVED)
+    found = verdict.get("found") if isinstance(verdict, dict) else None
+    return {"success": False, "error_type": "origin_changed",
+            "error": (f"Refused: the page embedding the card frame left the bound origin ({frame.page_origin}) "
+                      f"(now on {found or 'unknown'}). Nothing further was written.")}
 
 
 def _human_lease_refusal(task_id: str) -> Optional[dict[str, Any]]:
@@ -368,32 +496,136 @@ def _current_page_origin(task_id: str) -> Optional[str]:
         return None
 
 
-def _deep_probe(selector: str, *, rendered: bool = True) -> str:
+def _deep_probe(selector: str, *, rendered: bool = True, frames: bool = False) -> str:
     """A JS expression truthy when ``selector`` matches in the document or any open shadow root (the
     inspection and fill scripts reach shadow-root forms, so tab selection must too). With ``rendered``
     only a control the fill could use counts, by the inspection script's own visibility test: a tab
-    whose password box sits in a hidden container (an earlier step of the flow) is not a login tab."""
+    whose password box sits in a hidden container (an earlier step of the flow) is not a login tab.
+    With ``frames`` the documents of same-origin child frames count too, as the checkout fill walks
+    them (Google Payments renders its card form in one)."""
     shown = ("(e) => { const st = getComputedStyle(e); return st.display !== 'none' && st.visibility !== 'hidden'"
              " && e.getClientRects().length !== 0; }") if rendered else "() => true"
-    return ("((s, shown) => { const w = (r) => Array.from(r.querySelectorAll(s)).some(shown) || "
-            "Array.from(r.querySelectorAll('*')).some((e) => e.shadowRoot && w(e.shadowRoot)); return w(document); })("
-            + json.dumps(selector) + ", " + shown + ")")
+    inner = (" || (frames && (e.tagName === 'IFRAME' || e.tagName === 'FRAME') && (() => { try { "
+             "return e.contentWindow.location.origin === window.location.origin && w(e.contentDocument); } "
+             "catch (_) { return false; } })())")
+    return ("((s, shown, frames) => { const w = (r) => Array.from(r.querySelectorAll(s)).some(shown) || "
+            "Array.from(r.querySelectorAll('*')).some((e) => (e.shadowRoot && w(e.shadowRoot))" + inner + "); "
+            "return w(document); })(" + json.dumps(selector) + ", " + shown + ", " + ("true" if frames else "false") + ")")
 
 
 # Per kind: a JS probe that is truthy on a tab holding the form this kind fills.
 _TAB_PROBES = {
     "login": _deep_probe("input[type=password]"),
-    "payment": _deep_probe("input[autocomplete^=cc-], [name*=card i], [placeholder*=card i], [name*=cvc i], [name*=cvv i]"),
-    "address": _deep_probe("input[autocomplete^=address-], [autocomplete=postal-code], [name*=address i], [name*=zip i], [name*=postal i]"),
+    "payment": _deep_probe("input[autocomplete^=cc-], [name*=card i], [placeholder*=card i], [name*=cvc i], [name*=cvv i]",
+                           frames=True),
+    "address": _deep_probe("input[autocomplete^=address-], [autocomplete=postal-code], [name*=address i], [name*=zip i], [name*=postal i]",
+                           frames=True),
 }
 # Input.insertText types into whatever holds focus, and a frame on the page (another origin, its own
 # process) can take focus between the focus check and the keystroke. Such a page gets the JS write,
-# which addresses the stamped control itself; the focus check refuses a frame that appears later. A
-# hidden frame counts too: refusing the keystroke there costs nothing.
+# which addresses the stamped control itself; the focus check refuses a frame that appears later. For a
+# login a hidden frame counts too: refusing the keystroke there costs nothing. (A card has its own rule,
+# ``_FOREIGN_FRAME_PROBE``.)
 _FRAME_PROBE = _deep_probe("iframe, frame, object, embed", rendered=False)
+# A card is typed (Input.insertText) so the site's own validators register it: Google Payments keeps a
+# value set by script out of its form. Its card form sits in a same-origin child frame, and the page
+# always holds hidden frames of other Google origins, so the login rule (no frame at all) would never
+# let a card be typed there. A card is typed unless a frame that could take the focus is on the page:
+# one the fill cannot see into (another origin, an <object> or <embed>) that is rendered. Same-origin
+# frames are searched the same way, and a frame with no box (display: none) cannot hold focus. The
+# focus check before every key (``build_focus_js(frames=True)``) applies the same rule.
+# The probe also counts the <iframe> and <frame> elements it saw, for ``_card_frames_clear`` to compare
+# with the browser's own listing: a frame inside a closed shadow root is invisible to every page script.
+# Only those two count: an <object> or <embed> holds a frame only for some content, so counting one
+# would let a frame hidden elsewhere pass on its place (a rendered one is ``risky`` anyway, and a hidden
+# one that holds a frame is listed without being counted, which refuses).
+_FOREIGN_FRAME_PROBE = (
+    "(() => { const tags = ['IFRAME', 'FRAME', 'OBJECT', 'EMBED', 'FENCEDFRAME']; let seen = 0, shown = 0, risky = false; "
+    "const same = (e) => { if (e.tagName !== 'IFRAME' && e.tagName !== 'FRAME') return null; try { "
+    "return e.contentWindow.location.origin === window.location.origin ? e.contentDocument : null; } "
+    "catch (_) { return null; } }; "
+    "const w = (r) => { for (const e of r.querySelectorAll('*')) { if (e.shadowRoot) w(e.shadowRoot); "
+    "if (!tags.includes(e.tagName)) continue; if (e.tagName === 'IFRAME' || e.tagName === 'FRAME') seen += 1; "
+    "const inner = same(e); const box = e.getClientRects().length !== 0; if (box) shown += 1; "
+    "if (inner) w(inner); else if (box) risky = true; } }; "
+    "w(document); return { __proto__: null, risky, seen, shown }; })()")
 
 
-def _focus_bound_origin(task_id: str, origins: str | tuple[str, ...], kind: str) -> Optional[_CheckedPage]:
+def _card_frames_clear(task_id: str, page_origin: str, *, hidden_frames_ok: bool = False) -> bool:
+    """True when a card may be typed on the pinned page: no rendered frame the page scripts cannot see
+    into, and no frame the scripts cannot see at all.
+
+    The second half is the browser's word, not the page's: a frame inside a closed shadow root is out
+    of every page script's sight but in the browser's listing (``CDPSupervisor.page_frames``). The
+    frames the browser lists under the top frame or under a same-origin frame of the bound origin (the
+    parts of the page the scripts walk) must be exactly as many as the <iframe>/<frame> elements the
+    probe counted. Neither side names the other's frames, so any difference is a no: more listed means
+    a frame hides from the scripts, and a counted element the browser does not list could otherwise
+    stand in for one that hides. Any doubt (no supervisor, no listing, an unreadable answer) is a no
+    too: the card then goes by the in-page write, which no frame can race.
+    """
+    pin = _fill_pin.get()
+    session = pin.session if pin is not None else None
+    supervisor = _ensure_supervisor(task_id)
+    frame = _frame_ctx.get()
+    if frame is not None:
+        return _card_frame_typing_clear(task_id, supervisor, session, frame, hidden_frames_ok=hidden_frames_ok)
+    listing = getattr(supervisor, "page_frames", None)
+    if not session or not callable(listing):
+        return False
+    probe = _parse_json_result(_eval_js(task_id, _FOREIGN_FRAME_PROBE).get("result"))
+    if not isinstance(probe, dict) or probe.get("risky") is not False or not isinstance(probe.get("seen"), int):
+        return False
+    listed = listing(session)
+    if not listed.get("ok") or not listed.get("main"):
+        return False
+    frames = [f for f in listed.get("frames") or [] if isinstance(f, dict)]
+
+    def same_origin(f: dict[str, Any]) -> bool:
+        try:
+            return normalize_origin(str(f.get("origin") or "")) == page_origin
+        except Exception:  # health: allow BLE001 -- an opaque or empty origin is not the bound one
+            return False
+
+    walked, grew = {listed["main"]}, True
+    while grew:  # the scripts walk same-origin frames of the bound origin under a walked frame
+        grew = False
+        for f in frames:
+            if f.get("id") not in walked and not f.get("oopif") and f.get("parent") in walked and same_origin(f):
+                walked.add(f["id"])
+                grew = True
+    expected = sum(1 for f in frames if f.get("parent") in walked)
+    return expected == probe["seen"]
+
+
+def _card_frame_typing_clear(task_id: str, supervisor: Any, session: Optional[str], frame: _FrameCtx, *,
+                             hidden_frames_ok: bool = False) -> bool:
+    """True when a card may be typed into the card frame ``frame``: it holds no frame of its own, as
+    its scripts see it (no <iframe>/<frame>, no rendered <object>/<embed>) and as the browser lists it.
+    Any frame inside it could take the focus between the focus check and the keystroke; such a card
+    frame gets the in-page write instead. Any doubt is a no.
+
+    ``hidden_frames_ok`` (a one-time code's verification frame, which like Google Payments' carries hidden
+    helper frames of its own): frames inside it are allowed when none is rendered, of any origin (a frame
+    with no box cannot hold focus), and the browser lists exactly as many as its scripts counted (none
+    hides from them)."""
+    count = getattr(supervisor, "frame_subframes", None)
+    if not session or not callable(count):
+        return False
+    probe = _parse_json_result(_eval_js(task_id, _FOREIGN_FRAME_PROBE).get("result"))
+    seen = probe.get("seen") if isinstance(probe, dict) else None
+    if not isinstance(probe, dict) or probe.get("risky") is not False or not isinstance(seen, int) \
+            or isinstance(seen, bool) or (seen != 0 and not hidden_frames_ok):
+        return False
+    if seen != 0 and probe.get("shown") != 0:  # a rendered frame inside, even a same-origin one, can take focus
+        return False
+    listed = count(session_id=session, frame_id=frame.frame_id)
+    return isinstance(listed, dict) and listed.get("ok") is True and listed.get("count") == seen \
+        and not isinstance(listed.get("count"), bool)
+
+
+def _focus_bound_origin(task_id: str, origins: str | tuple[str, ...], kind: str, *,
+                        probe: Optional[str] = None) -> Optional[_CheckedPage]:
     """Point the supervisor's page session at the open tab on one of ``origins`` that holds a ``kind``
     form (browser_exec sessions open their own tabs, so the tab the supervisor attached to first is
     rarely the login page); the tab browser_exec drives wins over every other on any of them. Returns
@@ -408,7 +640,7 @@ def _focus_bound_origin(task_id: str, origins: str | tuple[str, ...], kind: str)
         supervisor = None
     if supervisor is None:
         return None
-    focused = supervisor.focus_page(origins, accept=_TAB_PROBES.get(kind))
+    focused = supervisor.focus_page(origins, accept=probe or _TAB_PROBES.get(kind))
     if not focused.get("ok"):
         return None
     if isinstance(origins, str):
@@ -454,7 +686,8 @@ def _unreadable_page_refusal(task_id: str, no_page_error: str) -> dict[str, Any]
     return {"success": False, "error": no_page_error}
 
 
-def _bound_page_origin(task_id: str, meta: Any, probe_kind: str) -> _CheckedPage | dict[str, Any]:
+def _bound_page_origin(task_id: str, meta: Any, probe_kind: str, *,
+                       probe: Optional[str] = None) -> _CheckedPage | dict[str, Any]:
     """The origin guard every fill of a stored secret (password, one-time code, card, address) passes
     BEFORE the backend resolves any value: the checked page (origin + the session it was checked on)
     when its origin is one of the item's saved origins, else the refusal to return. Manager items may
@@ -468,7 +701,7 @@ def _bound_page_origin(task_id: str, meta: Any, probe_kind: str) -> _CheckedPage
                          "the site they were saved for."}
     # One call over every saved origin, so the tab browser_exec drives wins on whichever of them it is on.
     origins = allowed[0] if len(allowed) == 1 else tuple(allowed)
-    page = _focus_bound_origin(task_id, origins, probe_kind) or _current_page_check(task_id)
+    page = _focus_bound_origin(task_id, origins, probe_kind, probe=probe) or _current_page_check(task_id)
     if page is None:
         return _unreadable_page_refusal(task_id, "Could not determine the current page origin. Navigate to the login page first.")
     if page.origin not in allowed:
@@ -631,7 +864,55 @@ def _looks_like_phone(identifier: str) -> bool:
 
 
 _TAB_PROBES["otp"] = _deep_probe("input[autocomplete=one-time-code], input[name*=otp i], input[name*=code i], "
-                                  "input[id*=otp i], input[id*=code i], input[name*=totp i], input[aria-label*=code i]")
+                                  "input[id*=otp i], input[id*=code i], input[name*=totp i], input[aria-label*=code i], "
+                                  "input[type=tel][name$=pin i], input[type=tel][id$=pin i]",
+                                  frames=True)
+
+
+# ``CODE_FRAME_ORIGINS`` patterns are also compiled by the tab probe as JavaScript ``RegExp``s, so they keep
+# to the syntax both engines read alike: literals, escapes, classes, non-capturing groups, alternation and
+# the ``* + ?`` quantifiers. Checked at import, so a rule written outside it fails loudly instead of
+# making every tab's probe throw.
+_PORTABLE_PATTERN = re.compile(r"(?:\\[.\-/]|\[[a-z0-9\-]+\]|\(\?:|[a-z0-9:/\-)|*+?])*")
+
+
+def _check_portable(rules: tuple[tuple[re.Pattern[str], tuple[str, ...]], ...]) -> None:
+    for pattern, _origins in rules:
+        if not _PORTABLE_PATTERN.fullmatch(pattern.pattern):
+            raise ValueError(f"CODE_FRAME_ORIGINS pattern outside the portable subset: {pattern.pattern!r}")
+
+
+_check_portable(CODE_FRAME_ORIGINS)
+
+
+def _code_frame_tab_probe(meta: Any = None) -> str:
+    """A JS expression truthy on a tab that renders a frame a code may be typed into, by the frame element's
+    ``src``: a ``CODE_FRAME_ORIGINS`` frame for the tab's own origin, and for a saved login (``meta``) a frame
+    on another of its saved origins inside a tab on one of them (as ``code_frame_origins``). Only picks the
+    TAB (the page scripts cannot see into the frame); the frame itself is found, attributed and checked
+    through the browser afterwards."""
+    pairs = [[pattern.pattern, list(origins)] for pattern, origins in CODE_FRAME_ORIGINS]
+    if meta is not None and getattr(meta, "kind", None) == "login":
+        saved = saved_origins(meta)
+        pairs += [[re.escape(top), [o for o in saved if o != top]] for top in saved if len(saved) > 1]
+    rules = json.dumps(pairs)
+    return ("((rules) => { const here = window.location.origin; const want = rules.filter((r) => "
+            "new RegExp('^(?:' + r[0] + ')$').test(here)).flatMap((r) => r[1]); if (!want.length) return false; "
+            "const w = (root) => Array.from(root.querySelectorAll('*')).some((e) => (e.shadowRoot && w(e.shadowRoot)) "
+            "|| ((e.tagName === 'IFRAME' || e.tagName === 'FRAME') && e.getClientRects().length !== 0 && (() => { "
+            "try { return want.includes(new URL(e.src, document.baseURI).origin); } catch (_) { return false; } })())); "
+            "return w(document); })(" + rules + ")")
+
+
+_CODE_FIELD_TAB_PROBE = _TAB_PROBES["otp"]
+
+
+def _code_tab_probe(meta: Any = None) -> str:
+    """A code tab: a code box in the page (or a same-origin frame), or a frame a code may be typed into."""
+    return "((" + _CODE_FIELD_TAB_PROBE + ") || (" + _code_frame_tab_probe(meta) + "))"
+
+
+_TAB_PROBES["otp"] = _code_tab_probe()
 
 
 def _saved_login(handle: str) -> tuple[Any, Any]:
@@ -653,11 +934,22 @@ def browser_vault_enter_code(handle: str = "", task_id: Optional[str] = None) ->
     """Second factor: fill the one-time code the CURRENT page asks for. If the saved login (``handle``) has an
     authenticator seed, the code is minted server-side and nobody is asked; otherwise the user is prompted on
     their surface for the code their phone/email/app shows. The code goes into the page over the supervisor
-    socket and never enters the conversation. A saved login's code is only minted on its saved origin(s)."""
+    socket and never enters the conversation. A saved login's code is only minted on its saved origin(s).
+
+    The code box can sit in the page, in a same-origin frame of it, or in a cross-origin frame the page's
+    origin vouches for (``CODE_FRAME_ORIGINS``: Google Payments' verification form inside a Google page).
+    The code is typed as trusted input where no other frame can take the focus, else written by the browser's
+    own insert command. With the user's consent (asked after the code is in) the form's own Verify/Submit
+    button is pressed. The result carries counts, whether it was pressed and the page's visible answer."""
     effective_task_id = task_id or "default"
     backend, meta = _saved_login(handle)
+    if meta is not None and meta.kind != "login":
+        # A card or an address has no code to mint (a card's payment-verification code comes from its
+        # statement): the user is asked, exactly as without a handle.
+        backend, meta = None, None
     if meta is not None:
-        page = _bound_page_origin(effective_task_id, meta, "otp")
+        # The tab probe also knows the frames this login vouches for (its other saved origins).
+        page = _bound_page_origin(effective_task_id, meta, "otp", probe=_code_tab_probe(meta))
         if isinstance(page, dict):
             if page.get("error_type") == "origin_mismatch":
                 page["next"] = ("If this page asks for the code of a different account, call enter_code without a "
@@ -676,45 +968,154 @@ def browser_vault_enter_code(handle: str = "", task_id: Optional[str] = None) ->
             return _enter_code_on_page(backend, handle, meta, page.origin, effective_task_id, nonce)
 
 
+_NO_CODE_FIELD = {"success": False, "error_type": "no_code_field",
+                  "error": ("No one-time-code field on the current page. If the site wants a passkey, hardware key or "
+                            "an approval tap in an app, tell the user to complete it on their device and wait for the "
+                            "page to move on.")}
+
+
+# A rendered box a visitor can type into that the control inspection does not report (it reads <input> and
+# <select> only): a <textarea> or an editable region, in the page, its open shadow roots or same-origin frames.
+_OTHER_TYPING_AREA_PROBE = _deep_probe("textarea, [contenteditable]:not([contenteditable=false i])", frames=True)
+
+
+def _page_has_other_typing_area(task_id: str) -> bool:
+    """True when the current part shows a textarea or an editable region (or the answer cannot be read): a page
+    with one is not a page that is only a code step, whatever its one <input> says."""
+    res = _eval_js(task_id, _OTHER_TYPING_AREA_PROBE)
+    return not (res.get("success") and _parse_json_result(res.get("result")) is False)
+
+
+def _inspect_controls(task_id: str, nonce: str) -> list:
+    """Every control of the current part (the page, or inside ``_in_frame`` one frame), stamped under
+    ``nonce``; same-origin frames of the part are walked too. ``[]`` when it cannot be read."""
+    from agent.vault_login_classifier import LoginControl, build_inspection_js
+
+    inspect = _eval_js(task_id, build_inspection_js(nonce, frames=True))
+    raw = _parse_json_result(inspect.get("result")) if inspect.get("success") else None
+    if isinstance(raw, str):
+        raw = _parse_json_result(raw)
+    controls = []
+    for r in raw if isinstance(raw, list) else []:
+        if isinstance(r, dict):
+            try:
+                controls.append(LoginControl.from_dict(r))
+            except (TypeError, ValueError):
+                continue
+    return controls
+
+
 def _enter_code_on_page(backend: Any, handle: str, meta: Any, origin: str, effective_task_id: str,
                         nonce: str) -> str:
-    """Inspect the page for its code field (stamping under ``nonce``) and write the code (minted, else
-    asked of the user)."""
+    """Find the page's code field (stamping under ``nonce``) and write the code (minted, else asked of the
+    user) there. Where: a box the page declares or labels as a one-time code, in the page itself, else in a
+    frame on an origin ``code_frame_origins`` allows for the page; only when there is no such box anywhere,
+    a looser match (a box labelled just "Code", an unlabelled digit widget) in such a frame. The top page
+    itself gets a strict match, or a loose "Code"/"PIN" box only when it is the page's one text box (a page
+    that is just a code step, as Google's "Verify it's you" window): elsewhere on a page a loose box could be
+    any one-character widget or "code" box, while an allowed frame is a verification form by the origin rule."""
+    from agent.vault_login_classifier import classify_code_controls, classify_sole_code_box
+
+    page_controls = _inspect_controls(effective_task_id, nonce)
+    strict = classify_code_controls(page_controls, loose=False)
+    if strict:
+        return _enter_code_into(backend, handle, meta, origin, effective_task_id, nonce, strict, None)
+    allowed = code_frame_origins(origin, meta)
+    with _child_frames(effective_task_id, origin, allowed, nonce) as frames:
+        parts: list[tuple[Optional[_FrameCtx], list]] = [(None, page_controls)]
+        for frame in frames:
+            with _in_frame(frame):
+                parts.append((frame, _inspect_controls(effective_task_id, nonce)))
+        for loose in (False, True):
+            for frame, controls in parts:
+                if loose and frame is None:
+                    continue
+                found = classify_code_controls(controls, loose=loose)
+                if found:
+                    with _in_frame(frame):
+                        return _enter_code_into(backend, handle, meta, origin, effective_task_id, nonce, found, frame)
+    # Last, a page that is only a code step: its one box, labelled just "Code" or "PIN" (Google's "Verify it's
+    # you" window: "Enter the code"), on a page that says a code was sent. Never ahead of a frame's box.
+    sole = classify_sole_code_box(page_controls, _visible_texts(effective_task_id, None, origin)[1] or "")
+    if sole and _page_has_other_typing_area(effective_task_id):
+        sole = []  # a rendered textarea or editable region: the page is more than a code step
+    if sole:
+        return _enter_code_into(backend, handle, meta, origin, effective_task_id, nonce, sole, None)
+    return json.dumps(_NO_CODE_FIELD)
+
+
+def _enter_code_into(backend: Any, handle: str, meta: Any, origin: str, task_id: str, nonce: str,
+                     controls: list, frame: Optional[_FrameCtx]) -> str:
+    """Get the code (minted, else from the user's masked prompt) and enter it into ``controls`` of the
+    current part (``frame``, or the page when None)."""
     from agent.redact import register_vault_redaction_value
     # health: allow PLC0415 -- the vault store costs ~30 ms at tool discovery; only a vault call needs it
-    from agent.vault_backends.unlock import VaultPromptUnavailable, can_prompt_here, get_code_prompt_callback
-    from agent.vault_login_classifier import (LoginControl, build_fill_js, build_inspection_js, build_otp_fills,
-                                              classify_otp_controls)
+    from agent.vault_backends.unlock import (VaultPromptUnavailable, ask_code, can_prompt_here,
+                                             get_code_prompt_callback)
+    from agent.vault_login_classifier import build_otp_fills
 
     site = origin.split("://", 1)[-1]
-    inspect = _eval_js(effective_task_id, build_inspection_js(nonce))
-    raw_controls = _parse_json_result(inspect.get("result")) if inspect.get("success") else None
-    if isinstance(raw_controls, str):
-        raw_controls = _parse_json_result(raw_controls)
-    otp_controls = classify_otp_controls([LoginControl.from_dict(r) for r in (raw_controls or []) if isinstance(r, dict)])
-    if not otp_controls:
-        return json.dumps({"success": False, "error_type": "no_code_field",
-                           "error": ("No one-time-code field on the current page. If the site wants a passkey, hardware key or "
-                                     "an approval tap in an app, tell the user to complete it on their device and wait for the page to move on.")})
+    part_origin = frame.origin if frame is not None else origin
 
-    def write(code: str, source: str) -> str:
+    def write(code: str, source: str, offer: Optional[dict[str, Any]] = None, agreed: Optional[bool] = None) -> str:
         register_vault_redaction_value(code)
-        fills = build_otp_fills(otp_controls, code)
-        result = _eval_js_secret(effective_task_id, build_fill_js(fills, expected_origin=origin, nonce=nonce))
-        del code
-        if not result.get("success"):
-            failed = {"success": False, "error": str(result.get("error") or "fill failed")[:200]}
-            if result.get("error_type"):
-                failed["error_type"] = result["error_type"]
-            return json.dumps(failed)
-        parsed = _parse_json_result(result.get("result"))
-        if isinstance(parsed, str):
-            parsed = _parse_json_result(parsed)
-        if isinstance(parsed, dict) and parsed.get("refused") == "origin_changed":
-            return json.dumps({"success": False, "error_type": "origin_changed", "error": "The page navigated before the code could be entered. Nothing was written."})
-        filled = int(parsed.get("filled", 0)) if isinstance(parsed, dict) else 0
-        return json.dumps({"success": bool(filled), "filled_fields": filled, "origin": origin, "source": source,
-                           "next": "Submit the form (many sites auto-submit when the last digit lands)."})
+        secret = {"code": code}
+        fills = build_otp_fills(controls, code)
+        target = {c.control.index: c.control for c in controls}
+        limit = target[fills[0]["index"]].max_length if len(fills) == 1 and fills[0]["index"] in target else None
+        if limit is not None and limit < len(code):
+            # The code does not fit the one box it would go to: a per-digit widget whose box count is not the
+            # code's length, or a box too short for it. Nothing is written rather than a cut code.
+            boxes = sum(1 for c in controls if c.control.max_length == 1)
+            where = f"{boxes} one-digit code boxes" if boxes > 1 else f"a code box for {limit} characters"
+            return json.dumps({"success": False, "error_type": "code_length_mismatch",
+                               "error": (f"The page has {where} but the code entered has {len(code)} characters. "
+                                         "Nothing was entered; ask the user to check the code.")})
+        before = _visible_texts(task_id, frame, origin)
+        written = _write_code(task_id, fills, part_origin, nonce, secret)
+        if not written.get("success"):
+            return json.dumps(written)
+        logger.info("vault enter_code: wrote %d box(es) in %s, typed=%s", written["filled"], part_origin,
+                    written["typed"])
+        out: dict[str, Any] = {"success": True, "filled_fields": written["filled"], "origin": origin,
+                               "source": source, "typed": written["typed"]}
+        if frame is not None:
+            out["frame"] = frame.origin
+        # Only a code the user typed: they are at the prompt already. A minted code is entered silently.
+        submitted = None
+        if source == "user":
+            if agreed is None:
+                # The card could not ask about the button (an older app): its own consent card asks now.
+                submitted = _offer_code_submit(task_id, fills, part_origin, nonce, frame or site, code)
+            else:
+                submitted = _press_agreed_submit(task_id, fills, part_origin, nonce, code, offer, agreed)
+        if submitted is not None:
+            out.update(submitted)
+        pressed = bool(out.get("submitted"))
+        text = _result_text(task_id, frame, origin, before, code, split_widget=len(fills) > 1,
+                            wait=_CODE_RESULT_WAIT_S if pressed else _CODE_SETTLE_S)
+        if text:
+            out["result_text"] = text
+        if pressed:
+            out["next"] = "Read result_text (the page's own answer) to see whether the code was accepted."
+        elif out.get("submit_error"):
+            out["next"] = (f"The code is entered but '{out['submit_button']}' could not be pressed "
+                           f"({out['submit_error']}). Ask the user to press it.")
+        elif out.get("submit_declined"):
+            out["next"] = (f"The user chose not to press '{out['submit_button']}' in the code card. Do not press it "
+                           "unless they ask.")
+        elif out.get("submit_button"):
+            # Not pressed: a decline, or no approval surface could ask (both answer "decline"); never assume which.
+            out["next"] = (f"'{out['submit_button']}' was not pressed: the user declined, or no approval card could be "
+                           "shown. Ask the user before submitting the form yourself.")
+        else:
+            out["next"] = "Submit the form (many sites auto-submit when the last digit lands)."
+        # Belt and braces: the page's own strings the result carries (its text, a button label) never hold the
+        # code. Hermes's fixed wording and the origins are left as they are.
+        out = {k: _code_scrubbed(v, code) if k == "result_text" or (k == "submit_button" and len(code) >= _SHORT_CODE)
+               else v for k, v in out.items()}
+        del code, secret
+        return json.dumps(out)
 
     if meta is not None:  # a saved login on its bound origin: mint + write inside the backend's fill_context
         written = write_backend_code(backend, handle, meta, origin, lambda code: write(code, backend.name))
@@ -725,15 +1126,327 @@ def _enter_code_on_page(backend: Any, handle: str, meta: Any, origin: str, effec
         return json.dumps({"success": False, "error_type": "prompt_unavailable",
                            "error": (f"{site} asks for a one-time code and this session cannot ask the user (headless/cron/API). "
                                      "Save an authenticator key for this login so codes can be generated automatically.")})
+    hint = f"The code box is in the {frame.origin.split('://', 1)[-1]} form on this page." if frame is not None else ""
+    # The form's own button, found before asking, so one card asks for the code AND whether to press it.
+    offer = _find_code_submit(task_id, _submit_probe_fills(controls), part_origin, nonce, wait_enabled=False)
     try:
-        code = (prompt(site, "") or "").strip().replace(" ", "").replace("-", "")
+        answer = ask_code(prompt, site, hint, submit_label=offer["label"] if offer else "")
     except VaultPromptUnavailable:
-        return _prompt_unavailable("one-time-code", "enter the code on the page themselves, or save an "
-                                                    "authenticator key for this login")
+        logger.info("vault enter_code: no attached app could show the code card for %s", site)
+        return _prompt_unavailable("one-time-code", "open this chat in Hermes Desktop (or a Pantheon app that shows "
+                                                    "code cards) and retry, enter the code on the page themselves, or "
+                                                    "save an authenticator key for this login")
+    code, problem = _clean_code(answer.code)
+    logger.info("vault enter_code: code card answered for %s: %s, submit=%s", site, _code_shape(answer.code),
+                answer.submit)
+    if problem is not None:
+        return json.dumps({"success": False, "error_type": "code_invalid", "error": problem})
     if not code:
         return json.dumps({"success": False, "error_type": "code_declined",
                            "error": "The user did not enter a code. Do not ask again this turn."})
-    return write(code, "user")
+    return write(code, "user", offer, answer.submit if offer else None)
+
+
+# A one-time code is letters and digits; a person may group it with spaces, hyphens, dots or slashes ("604 217").
+_CODE_GROUPING = re.compile(r"[\s.\-/()]")
+_CODE_MAX = 12
+
+
+def _clean_code(raw: str) -> tuple[str, Optional[str]]:
+    """``(code, None)`` for an answer that is a one-time code (``""`` = declined), else ``("", reason)``.
+    Anything but a short run of letters and digits (after the user's grouping) is not a code a person
+    typed (a message, a refusal text), and nothing is entered."""
+    code = _CODE_GROUPING.sub("", raw or "")
+    if not code:
+        return "", None
+    if not code.isascii() or not code.isalnum() or len(code) > _CODE_MAX:
+        return "", (f"The answer is not a one-time code ({_code_shape(raw)}). Nothing was entered; ask the user to "
+                    "enter the code again.")
+    return code, None
+
+
+def _code_shape(raw: str) -> str:
+    """A code answer described for logs and errors without its value: length and character classes."""
+    raw = raw or ""
+    kinds = [name for name, test in (("digits", str.isdigit), ("letters", str.isalpha), ("spaces", str.isspace))
+             if any(test(ch) for ch in raw)]
+    if any(not (ch.isalnum() or ch.isspace()) for ch in raw):
+        kinds.append("symbols")
+    return f"{len(raw)} characters ({', '.join(kinds) or 'empty'})"
+
+
+def _write_code(task_id: str, fills: list[dict[str, Any]], part_origin: str, nonce: str,
+                secret: dict[str, Any]) -> dict[str, Any]:
+    """Write the code into its boxes in the current part: typed as trusted input (``Input.insertText``,
+    focus asserted before every key, the same guards as a card) when no frame that could take the focus is
+    there, else the guarded in-page write with the browser's insert command. ``{"success": True, "filled",
+    "typed"}`` or a refusal (``success`` False, ``error_type``, ``error``) that never carries the code."""
+    from agent.vault_login_classifier import build_fill_js
+    from agent.vault_store import scrub_secret_from_text
+
+    supervisor, insert_text, page_backend = _typing_channel(task_id)
+    # A code frame may hold hidden helper frames of its own (Google Payments' does): they cannot take focus.
+    clear = callable(insert_text) and page_backend is None and _card_frames_clear(task_id, part_origin,
+                                                                                  hidden_frames_ok=True)
+    if not clear:
+        logger.info("vault enter_code: %s cannot be typed into (a frame that could take focus, or no trusted input "
+                    "channel); the browser's insert command writes the code", part_origin)
+    if clear:
+        typed = _trusted_typing_fill(supervisor, task_id, fills, [], part_origin, nonce, secret, frames=True,
+                                     hidden_frames_ok=True)
+        if not typed.get("ok"):
+            return {k: v for k, v in typed.items() if k not in ("ok", "filled_fields")}
+        return {"success": True, "filled": int(typed.get("filled", 0) or 0), "typed": True}
+    result = _eval_js_secret(task_id, build_fill_js(fills, expected_origin=part_origin, nonce=nonce, frames=True,
+                                                    insert=True))
+    if not result.get("success"):
+        failed = {"success": False, "error": scrub_secret_from_text(str(result.get("error") or "fill failed"), secret)[:200]}
+        if result.get("error_type"):
+            failed["error_type"] = result["error_type"]
+        return failed
+    parsed = _parse_json_result(result.get("result"))
+    if isinstance(parsed, str):
+        parsed = _parse_json_result(parsed)
+    if isinstance(parsed, dict) and parsed.get("refused") == "origin_changed":
+        return {"success": False, "error_type": "origin_changed",
+                "error": "The page navigated before the code could be entered. Nothing was written."}
+    filled = int(parsed.get("filled", 0) or 0) if isinstance(parsed, dict) else 0
+    if not filled:
+        return {"success": False, "error_type": "fill_not_written", "filled_fields": 0,
+                "error": "No code box accepted the code: nothing was entered."}
+    if filled < len(fills):  # a digit box that was gone or refused: an incomplete code is never submitted
+        return {"success": False, "error_type": "fill_incomplete", "filled_fields": filled,
+                "error": (f"Only {filled} of the {len(fills)} code boxes took their part of the code. Nothing was "
+                          "submitted; ask the user to check the boxes and finish the code themselves.")}
+    return {"success": True, "filled": filled, "typed": False}
+
+
+# After a code goes in, how long the page gets to answer: up to this long after its submit button was
+# pressed, a short settle otherwise (a widget that submits itself on the last digit).
+_CODE_RESULT_WAIT_S = 6.0
+_CODE_SETTLE_S = 0.5
+_CODE_RESULT_POLL_S = 0.25
+_CODE_RESULT_STABLE_S = 1.0
+_RESULT_TEXT_MAX = 400
+_SHORT_CODE = 4
+
+
+def _submit_probe_fills(controls: list) -> list[dict[str, Any]]:
+    """The box the code form's button is looked up from before the code is known: the first box of a split
+    widget (``build_otp_fills``' rule: one-digit boxes, one form, adjacent in DOM order), else the box a whole
+    code would go to."""
+    if not controls:
+        return []
+    singles = sorted((c.control for c in controls if c.control.max_length == 1), key=lambda c: c.index)
+    if (len(singles) > 1 and len({c.form_index for c in singles}) == 1
+            and all(b.index - a.index == 1 for a, b in itertools.pairwise(singles))):
+        return [{"index": singles[0].index}]
+    return [{"index": max(controls, key=lambda c: c.score).control.index}]
+
+
+def _find_code_submit(task_id: str, fills: list[dict[str, Any]], part_origin: str, nonce: str, *,
+                      wait_enabled: bool = True, code: str = "") -> Optional[dict[str, Any]]:
+    """The code form's own Verify/Submit button beside ``fills``, stamped for a press: ``{"raw_label", "label",
+    "enabled"}`` or None. ``wait_enabled`` gives a form a moment to enable it once it has validated the code.
+    ``label`` is the page's text as shown to the user: without the code, and only ordinary characters."""
+    from agent.vault_login_classifier import build_code_submit_js
+
+    found: Any = None
+    for attempt in range(_SUBMIT_ENABLE_TRIES if wait_enabled else 1):
+        if attempt:
+            time.sleep(_SUBMIT_ENABLE_WAIT_S)
+        found = _parse_json_result(_eval_js(task_id, build_code_submit_js(fills, nonce, expected_origin=part_origin,
+                                                                          frames=True)).get("result"))
+        if not isinstance(found, dict) or found.get("found") is not True or found.get("enabled") is not False:
+            break
+    if not isinstance(found, dict) or found.get("found") is not True:
+        return None
+    raw_label = str(found.get("label") or "")
+    return {"raw_label": raw_label, "label": _button_label(raw_label, code),
+            "enabled": found.get("enabled") is not False}
+
+
+def _button_label(raw_label: str, code: str = "") -> str:
+    """A button's page text as it is shown to the user and returned: without the code (a code too short to
+    scrub that appears in it leaves only "Submit"), and only ordinary characters."""
+    if code and len(code) < _SHORT_CODE:
+        shown = "" if code in raw_label else raw_label
+    else:
+        shown = _code_scrubbed(raw_label, code) if code else raw_label
+    return re.sub(r"[^\w .,!?&()'/\[\]-]", "", shown).strip()[:40] or "Submit"
+
+
+def _press_code_submit(task_id: str, fills: list[dict[str, Any]], part_origin: str, nonce: str, raw_label: str,
+                       label: str) -> dict[str, Any]:
+    """Press the stamped button labelled ``raw_label``: ``{"submit_button", "submitted"}`` plus ``submit_error``
+    when the press was refused."""
+    from agent.vault_login_classifier import build_code_submit_js
+
+    # A write to the page: the secret path's admissions (the checked channel, a human holding the screen, and
+    # in a frame the embedding page's origin) apply to the press.
+    pressed = _eval_js_secret(task_id, build_code_submit_js(fills, nonce, expected_origin=part_origin, frames=True,
+                                                            press=True, label=raw_label))
+    verdict = _parse_json_result(pressed.get("result")) if pressed.get("success") else None
+    if isinstance(verdict, dict) and verdict.get("pressed") is True:
+        return {"submit_button": label, "submitted": True}
+    # The cause, named by the page script's verdict when it answered, else by the refusal of the write itself.
+    reason = None
+    if isinstance(verdict, dict):
+        reason = verdict.get("reason") or verdict.get("refused")
+    reason = reason or pressed.get("error_type")
+    return {"submit_button": label, "submitted": False,
+            "submit_error": str(reason) if reason in _PRESS_REASONS else "press_refused"}
+
+
+def _press_agreed_submit(task_id: str, fills: list[dict[str, Any]], part_origin: str, nonce: str, code: str,
+                         offer: Optional[dict[str, Any]], agreed: bool) -> Optional[dict[str, Any]]:
+    """The button the code card asked about (``offer``), pressed only when the user ticked it there
+    (``agreed``) and it is still the same button with the same label now that the code is in."""
+    if offer is None:
+        return None
+    # The label the card showed was read before the code was known: it is returned only without the code.
+    offered = _button_label(offer["raw_label"], code)
+    if not agreed:
+        return {"submit_button": offered, "submitted": False, "submit_declined": True}
+    found = _find_code_submit(task_id, fills, part_origin, nonce, code=code)
+    if found is None:
+        return {"submit_button": offered, "submitted": False, "submit_error": "not_found"}
+    if found["raw_label"] != offer["raw_label"]:
+        # The user agreed to press another button than the one the form shows now: nothing is pressed.
+        return {"submit_button": found["label"], "submitted": False, "submit_error": "changed"}
+    if not found["enabled"]:
+        return {"submit_button": found["label"], "submitted": False, "submit_error": "button_disabled"}
+    return _press_code_submit(task_id, fills, part_origin, nonce, found["raw_label"], found["label"])
+
+
+def _offer_code_submit(task_id: str, fills: list[dict[str, Any]], part_origin: str, nonce: str,
+                       where: Any, code: str) -> Optional[dict[str, Any]]:
+    """Find the code form's own Verify/Submit button and, if the user agrees on the session's consent card,
+    press it: the path for a code card that could not ask about the button itself (an older app). None when
+    there is no such button; else ``{"submit_button": <label>, "submitted": bool}`` plus ``submit_error`` when
+    it could not be pressed (still disabled, changed, gone, or the press was refused), which is never reported
+    as the user's decline. ``where`` names the part for the consent card (the frame, or the page's host)."""
+    found = _find_code_submit(task_id, fills, part_origin, nonce, code=code)
+    if found is None:
+        return None
+    label = found["label"]
+    if not found["enabled"]:
+        return {"submit_button": label, "submitted": False, "submit_error": "button_disabled"}
+    host = where.origin.split("://", 1)[-1] if isinstance(where, _FrameCtx) else str(where)
+    if not _confirm_code_submit(label, host):
+        return {"submit_button": label, "submitted": False}
+    return _press_code_submit(task_id, fills, part_origin, nonce, found["raw_label"], label)
+
+
+# The causes a press can report (the press script's own, the in-page origin guard's, and the refusals of
+# the secret path it runs on); anything else is reported as ``press_refused``.
+_PRESS_REASONS = ("not_found", "disabled", "changed", "origin_changed", "supervisor_required", "human_has_control",
+                  "page_navigated", "eval_failed")
+_SUBMIT_ENABLE_TRIES = 4
+_SUBMIT_ENABLE_WAIT_S = 0.25
+
+
+def _confirm_code_submit(label: str, host: str) -> bool:
+    """The user's opt-in to pressing the code form's own button, asked after the code is in (the approval
+    surface of the session, like a card fill). Any doubt or no answer is a no: the code stays typed."""
+    from approval.prompt import request_elicitation_consent
+
+    return request_elicitation_consent(
+        f"Press '{label}' on {host}",
+        f"Hermes entered your code into the {host} form. Press its '{label}' button now to submit it? "
+        "The code never enters the conversation.",
+        surface="vault-code-submit", title="Submit the code?") == "accept"
+
+
+def _visible_texts(task_id: str, frame: Optional[_FrameCtx], origin: str) -> tuple[Optional[str], Optional[str]]:
+    """The rendered text of the code's part (the frame) and of the page on ``origin``; None for a part that
+    could not be read (a frame that navigated or closed, a page that left ``origin``)."""
+    from agent.vault_login_classifier import build_visible_text_js
+
+    def read(expected: str) -> Optional[str]:
+        res = _eval_js(task_id, build_visible_text_js(expected))
+        parsed = _parse_json_result(res.get("result")) if res.get("success") else None
+        return str(parsed.get("text") or "") if isinstance(parsed, dict) and "text" in parsed else None
+
+    part = None
+    if frame is not None:
+        with _in_frame(frame):
+            part = read(frame.origin)
+    with _in_frame(None):
+        page = read(origin)
+    return part, page
+
+
+def _code_scrubbed(text: str, code: str) -> str:
+    """``text`` without the code, however the page grouped it: up to three characters that are neither a
+    letter nor a digit may stand between any two of its characters (``604 217``, ``604-217``, ``604/217``,
+    ``(604) 217``, ``6 0 4 2 1 7``). A code shorter than ``_SHORT_CODE`` characters cannot be told apart
+    from ordinary numbers in a text: then no page text is returned at all (``""``)."""
+    if len(code) < _SHORT_CODE:
+        return ""
+    pattern = r"[^0-9A-Za-z]{0,3}".join(re.escape(ch) for ch in code)
+    return re.sub(pattern, "[REDACTED]", text, flags=re.IGNORECASE)
+
+
+def _page_line(line: str, code: str, *, split: bool) -> str:
+    """One line of the page's answer as ``result_text`` may carry it, or ``""`` to drop it. The code in any
+    grouping becomes ``[REDACTED]`` (``_code_scrubbed``), and so does any run of three or more digits that is
+    a piece of it. After a per-digit widget, which may draw the typed digits one by one, every run of one or
+    two digits becomes ``#`` as well. A line left with no letter or digit outside those marks says nothing
+    and is dropped (a box's digit, a masked placeholder); a numeric reference the page answers with stays."""
+    text = _code_scrubbed(line, code)
+
+    def digits(m: re.Match[str]) -> str:
+        run = m.group(0)
+        if len(run) >= 3 and run in code:
+            return "[REDACTED]"
+        return "#" if split and len(run) <= 2 else run
+
+    text = re.sub(r"\d+", digits, text)
+    if not re.search(r"[A-Za-z0-9]", text.replace("[REDACTED]", "")):
+        return ""
+    return text
+
+
+def _result_text(task_id: str, frame: Optional[_FrameCtx], origin: str, before: tuple[Optional[str], Optional[str]],
+                 code: str, *, wait: float, split_widget: bool = False) -> str:
+    """The lines the page shows now that it did not show before the code went in (the code's part first,
+    then the page), once they stop changing or ``wait`` runs out, each through ``_page_line``. A part whose
+    text could not be read before is not reported (everything in it would look new). Never the code."""
+    def lines(text: Optional[str]) -> list[str]:
+        return [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
+
+    if len(code) < _SHORT_CODE:  # a short code cannot be told apart from the page's own numbers
+        return ""
+    seen = set(lines(before[0])) | set(lines(before[1]))
+    deadline = time.monotonic() + wait
+    last: list[str] = []
+    since = time.monotonic()
+    while True:
+        time.sleep(_CODE_RESULT_POLL_S)
+        now = _visible_texts(task_id, frame, origin)
+        fresh = [ln for i, text in enumerate(now) if before[i] is not None for ln in lines(text)]
+        new = list(dict.fromkeys(ln for ln in fresh if ln not in seen))
+        if new != last:
+            last, since = new, time.monotonic()
+        # A page answers in steps ("Verifying..." first): the answer is what holds for _CODE_RESULT_STABLE_S.
+        if (last and time.monotonic() - since >= _CODE_RESULT_STABLE_S) or time.monotonic() >= deadline:
+            break
+    # Scrubbed line by line and cut at a whole line, so the cap never splits a line or a [REDACTED] mark.
+    kept: list[str] = []
+    for line in filter(None, (_page_line(ln, code, split=split_widget) for ln in last)):
+        if len(" / ".join([*kept, line])) > _RESULT_TEXT_MAX:
+            if not kept:  # one line longer than the cap: cut at a word, never inside a [REDACTED] mark
+                cut = line[:_RESULT_TEXT_MAX]
+                mark = cut.rfind("[")
+                if mark != -1 and "]" not in cut[mark:]:
+                    cut = cut[:mark]
+                elif " " in cut and len(line) > _RESULT_TEXT_MAX and line[_RESULT_TEXT_MAX] != " ":
+                    cut = cut.rsplit(" ", 1)[0]
+                kept.append(cut.rstrip())
+            break
+        kept.append(line)
+    return " / ".join(kept)
 
 
 @plugin_errors_as_refusal
@@ -743,8 +1456,9 @@ def browser_vault_fill(handle: str, task_id: Optional[str] = None, *, with_ident
     The identifier is typed as trusted browser input: a normal input tool writes the value into
     the DOM without React/Vue/MUI accepting it, and the page then re-renders the field empty. The
     password goes by the guarded JS write on its stamped control (never a keystroke, which lands
-    wherever focus is). Both are read back. A card or address item goes by the same JS write:
-    the login identifier is the only value ever typed.
+    wherever focus is). Both are read back. A card's text fields are typed too (Google Payments keeps
+    a card written by script out of its form), when no frame that could take the focus is on the page;
+    otherwise, and for an address, the guarded JS write.
     Pass ``with_identifier=False`` to write the password only.
     The password is resolved server-side and never enters a result; the result reports only
     counts and metadata.
@@ -791,8 +1505,10 @@ def browser_vault_fill(handle: str, task_id: Optional[str] = None, *, with_ident
         if refusal is not None:
             return json.dumps(refusal)
         nonce = secrets.token_hex(8)  # binds this fill to THIS inspection's stamps
-        with _stamps_removed(effective_task_id, nonce):
-            return _fill_bound_page(backend, handle, meta, page.origin, effective_task_id, nonce, with_identifier)
+        with _stamps_removed(effective_task_id, nonce), \
+                _card_frames(effective_task_id, meta, page.origin, nonce) as frames:
+            return _fill_bound_page(backend, handle, meta, page.origin, effective_task_id, nonce, with_identifier,
+                                    frames)
 
 
 def _identifier_fill(classified: list, raw_controls: list[dict[str, Any]],
@@ -859,8 +1575,9 @@ def _single_unclassified_box(raw_controls: list[dict[str, Any]], form: Optional[
 
 def _trusted_typing_fill(supervisor: Any, task_id: str, type_fills: list[dict[str, Any]],
                          js_fills: list[dict[str, Any]], page_origin: str, nonce: str,
-                         secret: dict[str, Any]) -> dict[str, Any]:
-    """Fill a login's identifier with CDP TRUSTED typing (``Input.insertText``).
+                         secret: dict[str, Any], *, frames: bool = False,
+                         hidden_frames_ok: bool = False) -> dict[str, Any]:
+    """Fill a login's identifier, or a card's text fields, with CDP TRUSTED typing (``Input.insertText``).
 
     A framework-controlled input (React/Vue/MUI) accepts a trusted input event and rejects a
     JS value write: the page sees the same ``input`` event a human keystroke produces.
@@ -873,6 +1590,9 @@ def _trusted_typing_fill(supervisor: Any, task_id: str, type_fills: list[dict[st
 
     ``js_fills`` (the password, ``select`` / checkbox / radio controls) go by the guarded JS write
     (``build_fill_js``) on their stamped controls, never by keystroke.
+
+    ``frames=True`` (a card): the fields may sit in a same-origin child frame of the bound page, and
+    every script of the fill walks those frames (``build_focus_js`` follows focus into them).
 
     Returns ``{"ok": True, "filled": n, "landed": n, "reverted": n}`` or
     ``{"ok": False, "success": False, "error_type": ..., "error": ...}``.
@@ -927,7 +1647,15 @@ def _trusted_typing_fill(supervisor: Any, task_id: str, type_fills: list[dict[st
             return _abort("human_has_control", taken["error"])
         # Typed only into the document the focus check ran on (``document``): a redirect that
         # committed since is refused by the supervisor.
-        typed = supervisor.insert_text(text, session_id=pinned, document=document)
+        frame = _frame_ctx.get()
+        if frame is None:
+            typed = supervisor.insert_text(text, session_id=pinned, document=document)
+        else:
+            # Into a card frame: the supervisor also checks, right before the key, that the frame still
+            # holds the checked document and that the top page is on the bound origin with its focus on
+            # this frame's element.
+            typed = supervisor.insert_text_frame(text, session_id=pinned, frame_id=frame.frame_id, document=document,
+                                                 page_origin=frame.page_origin)
         if typed.get("ok"):
             return None
         error_type, message = _INSERT_REFUSALS.get(typed.get("code"), ("fill_unverified", ""))
@@ -946,7 +1674,7 @@ def _trusted_typing_fill(supervisor: Any, task_id: str, type_fills: list[dict[st
     filled = 0
     # The password and non-text controls (select, checkbox, radio) go by the JS write.
     if js_fills:
-        js_result = _script(build_fill_js(js_fills, expected_origin=page_origin, nonce=nonce))
+        js_result = _script(build_fill_js(js_fills, expected_origin=page_origin, nonce=nonce, frames=frames))
         if not isinstance(js_result, dict):
             return _abort("fill_unverified", "The page could not be written to; nothing was filled.")
         if js_result.get("refused") == "origin_changed":
@@ -962,7 +1690,8 @@ def _trusted_typing_fill(supervisor: Any, task_id: str, type_fills: list[dict[st
         Returns ``None`` when the field holds exactly the value we typed, or a finished refusal.
         """
         def _verify() -> Any:
-            return _script(build_fill_verify_js([f], nonce=nonce, expected_origin=page_origin, unstamp=False))
+            return _script(build_fill_verify_js([f], nonce=nonce, expected_origin=page_origin, unstamp=False,
+                                                frames=frames))
 
         def _holds(checked: Any) -> bool:
             return (isinstance(checked, dict)
@@ -970,10 +1699,20 @@ def _trusted_typing_fill(supervisor: Any, task_id: str, type_fills: list[dict[st
                     and not int(checked.get("reverted", 0) or 0))
 
         def _focused_insert(text: str, *, refocus: bool = True) -> Optional[dict[str, Any]]:
-            return _assert_focus(refocus=refocus) or _insert(text, last["document"])
+            # The focus check is the last script before the key: nothing runs between it and the insert.
+            return _frames_clear() or _assert_focus(refocus=refocus) or _insert(text, last["document"])
+
+        def _frames_clear() -> Optional[dict[str, Any]]:
+            # A card key goes only while the browser still lists no frame the scripts cannot see and the
+            # page holds no rendered frame they cannot see into: checked before EVERY insert (the bulk
+            # one and each key of a retype), ahead of the focus check, which re-walks the visible frames.
+            if not frames or _card_frames_clear(task_id, page_origin, hidden_frames_ok=hidden_frames_ok):
+                return None
+            return _abort("frame_on_page", "Refused: a frame that could take the focus is on the page; "
+                                           "nothing further was typed.")
 
         def _assert_focus(*, refocus: bool = True) -> Optional[dict[str, Any]]:
-            focus = _script(build_focus_js([f], nonce, expected_origin=page_origin, refocus=refocus))
+            focus = _script(build_focus_js([f], nonce, expected_origin=page_origin, refocus=refocus, frames=frames))
             if isinstance(focus, dict) and focus.get("focused") == f["index"]:
                 return None
             if isinstance(focus, dict) and focus.get("refused") == "frame_on_page":
@@ -1007,7 +1746,7 @@ def _trusted_typing_fill(supervisor: Any, task_id: str, type_fills: list[dict[st
         # the way a person does, then read it back again.
         # Focus is asserted before EVERY key: a page can move it after the first one, and the rest
         # of the value would land in whatever took it. Only the first key may (re)focus the field.
-        _script(build_clear_js([f], nonce, expected_origin=page_origin))
+        _script(build_clear_js([f], nonce, expected_origin=page_origin, frames=frames))
         for position, char in enumerate(str(f["value"])):
             aborted = _focused_insert(char, refocus=position == 0)
             if aborted:
@@ -1033,6 +1772,13 @@ _INSERT_REFUSALS = {
     "session_changed": ("supervisor_required", _MOVED_WHILE_TYPING),
     "document_changed": ("page_navigated", "The page navigated after the focus check, before the value could be "
                                            "typed. Nothing further was typed; retry once the page settles."),
+    # A card frame (``insert_text_frame``).
+    "frame_unknown": ("page_navigated", "The page navigated after the focus check, before the value could be "
+                                        "typed. Nothing further was typed; retry once the page settles."),
+    "frame_not_focused": ("focus_lost", "Refused: the page's focus left the card frame before the value could be "
+                                        "typed. Nothing further was typed."),
+    "origin_changed": ("origin_changed", "Refused: the page embedding the card frame left the bound origin before "
+                                         "the value could be typed. Nothing further was typed."),
 }
 
 
@@ -1042,27 +1788,39 @@ def _channel_refusal(failure: Optional[dict[str, Any]]) -> Optional[dict[str, An
     A move is reported with the fixed ``_MOVED`` text (the browser's own error text stays out of the
     result); a takeover with the lease's text, which is Hermes's.
     """
-    if not failure or failure.get("error_type") not in ("supervisor_required", "human_has_control"):
+    if not failure or failure.get("error_type") not in ("supervisor_required", "human_has_control",
+                                                        "origin_changed", "page_navigated"):
         return None
-    text = failure.get("error") if failure["error_type"] == "human_has_control" else _MOVED["error"]
+    # A takeover's text is the lease's; a card frame's moved embedding page or document has Hermes's own
+    # fixed text (``_frame_eval``). Both are Hermes's, never the browser's.
+    text = _MOVED["error"] if failure["error_type"] == "supervisor_required" else failure.get("error")
     return {"success": False, "error_type": failure["error_type"], "filled_fields": 0, "error": str(text or "")}
 
 
-def _typing_channel(task_id: str) -> CDPSupervisor | None:
-    """Attaching a managed browser would switch away from a plugin or preview page."""
+def _typing_channel(task_id: str) -> tuple[Optional[CDPSupervisor], Any, Optional[BrowserBackend]]:
+    """The trusted-typing channel for a task: ``(supervisor, insert_text, page_backend)``.
+
+    A plugin or preview page backend owns the page and has no CDP channel: asking the supervisor for
+    one would attach a managed browser to a preview-only session. When no supervisor is reachable the
+    first two are None and the caller stays on the JS path.
+    """
     page_backend, _session, moved = _eval_channel(task_id)
-    if moved is not None or page_backend is not None:
-        return None
+    if moved is not None:  # the JS path's first script reports the refusal
+        return None, None, None
+    if page_backend is not None:
+        return None, None, page_backend
     try:
         supervisor = _ensure_supervisor(task_id)
     except Exception as exc:  # health: allow BLE001 -- a missing supervisor is not a fill failure
         logger.debug("vault fill: supervisor unavailable for trusted typing (%s)", exc)
-        return None
-    return supervisor if callable(getattr(supervisor, "insert_text", None)) else None
+        return None, None, None
+    if _frame_ctx.get() is not None:
+        return supervisor, getattr(supervisor, "insert_text_frame", None), None
+    return supervisor, getattr(supervisor, "insert_text", None), None
 
 
 def _js_write(task_id: str, fills: list[dict[str, Any]], page_origin: str, nonce: str,
-              secret: dict[str, str]) -> dict[str, Any]:
+              secret: dict[str, str], *, frames: bool = False, insert: bool = False) -> dict[str, Any]:
     """Write the fields with the JS fill script (no CDP channel: page/plugin backends).
 
     Returns ``{"success": True}`` or a refusal dict ready to be serialised: the caller does not have
@@ -1071,7 +1829,8 @@ def _js_write(task_id: str, fills: list[dict[str, Any]], page_origin: str, nonce
     from agent.vault_login_classifier import build_fill_js
     from agent.vault_store import scrub_secret_from_text
 
-    fill_result = _eval_js_secret(task_id, build_fill_js(fills, expected_origin=page_origin, nonce=nonce))
+    fill_result = _eval_js_secret(task_id, build_fill_js(fills, expected_origin=page_origin, nonce=nonce,
+                                                          frames=frames, insert=insert))
     if not fill_result.get("success"):
         out = {"success": False, "error": scrub_secret_from_text(str(fill_result.get("error") or "fill failed"), secret)}
         if fill_result.get("error_type"):
@@ -1092,7 +1851,8 @@ def _js_write(task_id: str, fills: list[dict[str, Any]], page_origin: str, nonce
     return {"success": True}
 
 
-def _read_back(task_id: str, fills: list[dict[str, Any]], nonce: str, page_origin: str) -> dict[str, Any]:
+def _read_back(task_id: str, fills: list[dict[str, Any]], nonce: str, page_origin: str, *,
+               frames: bool = False) -> dict[str, Any]:
     """Poll the filled controls until the page has kept every value for ``_FILL_VERIFY_STABLE_S``.
 
     A miss resets the window; a fill that has not landed in full by ``_FILL_VERIFY_CEILING_S`` is
@@ -1114,7 +1874,7 @@ def _read_back(task_id: str, fills: list[dict[str, Any]], nonce: str, page_origi
     while True:
         time.sleep(_FILL_VERIFY_INTERVAL_S)
         verify = _eval_js_secret(task_id, build_fill_verify_js(fills, nonce=nonce, expected_origin=page_origin,
-                                                               unstamp=False))
+                                                               unstamp=False, frames=frames))
         moved = _channel_refusal(verify)
         if moved is not None:
             return moved
@@ -1147,16 +1907,80 @@ def _read_back(task_id: str, fills: list[dict[str, Any]], nonce: str, page_origi
 
 
 def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, effective_task_id: str,
-                     nonce: str, with_identifier: bool = False) -> str:
+                     nonce: str, with_identifier: bool = False, frames: tuple[_FrameCtx, ...] = ()) -> str:
     """Inspect the page (stamping under ``nonce``), resolve the item's secret and write it; runs inside
     the backend's fill_context after the origin guard passed. ``with_identifier`` also writes the
-    login's (non-secret) identifier."""
+    login's (non-secret) identifier. A card also goes into the card frames ``frames`` of the page
+    (``_card_frames``): processor-hosted fields (Stripe Elements) or the item's own other saved origin.
+
+    The page comes first, then each frame. A part with no matching field is skipped; the first part
+    whose write or read-back fails ends the fill with its refusal (nothing further is written). The
+    secret is resolved once, and registered for redaction before the first write anywhere."""
+    secret: dict[str, Any] = {}
+    parts: list[tuple[Optional[_FrameCtx], dict[str, Any]]] = []
+    skipped: Optional[dict[str, Any]] = None
+    for frame in (None, *frames):
+        with _in_frame(frame):
+            part = _fill_part(backend, handle, meta, frame.origin if frame else page_origin, effective_task_id,
+                              nonce, with_identifier, secret)
+        if "refusal" not in part:
+            parts.append((frame, part))
+            continue
+        # The page's own inspection failing is the fill failing; a frame that cannot be inspected (it
+        # navigated, its origin no longer matches) or holds no matching field is just not filled.
+        if part["stage"] == "write" or (frame is None and part["stage"] == "inspect"):
+            refusal = dict(part["refusal"])
+            if parts:  # an earlier part (the page, a frame) already holds its fields: say so
+                refusal["filled_fields"] = sum(p["landed"] for _f, p in parts)
+                refusal["fields"] = sorted(t for _f, p in parts for t in p["fields"])
+                refusal["error"] = (str(refusal.get("error") or "") + " The fields listed in `fields` were filled "
+                                    "before this; nothing further was written.").strip()
+            return json.dumps(refusal)
+        skipped = skipped or part["refusal"]
+    if not parts:
+        return json.dumps(skipped)
+
+    landed = sum(p["landed"] for _f, p in parts)
+    out = {"success": True, "filled_fields": landed, "backend": backend.name,
+           "kind": meta.kind, "origin": page_origin}
+    if meta.kind == "login":
+        identifier_fill = parts[0][1]["identifier_fill"]
+        # The read-back passed, so every targeted field holds its value: the identifier was filled
+        # exactly when one was targeted.
+        out["identifier_filled"] = bool(identifier_fill)
+        out["next"] = _login_next(meta, identifier_filled=bool(identifier_fill))
+    if meta.kind != "login":
+        out["fields"] = sorted(t for _f, p in parts for t in p["fields"])  # the controls targeted, never values
+    framed = sorted({f.origin for f, _p in parts if f is not None})
+    if framed:
+        out["frames"] = framed  # the card frames' origins that took a field
+    if meta.kind == "payment":
+        # Typed as trusted input, or written by script (no CDP channel, or a frame that could take the
+        # focus is on the page): a site that ignores a value written by script still shows it empty.
+        # Judged on the parts that hold a card field (a ZIP box on the merchant page beside a card frame
+        # says nothing about how the card went in).
+        card_parts = [p for _f, p in parts if any(t.startswith("cc-") for t in p["fields"])] or [p for _f, p in parts]
+        typed_input = all(p["typed"] for p in card_parts)
+        out["typed"] = typed_input
+        if not typed_input:
+            out["next"] = ("The card was written in the page, not typed. If the site still reports the fields "
+                           "empty or invalid, ask the user to type or paste the card details themselves.")
+    return json.dumps(out)
+
+
+def _fill_part(backend: Any, handle: str, meta: Any, page_origin: str, effective_task_id: str, nonce: str,
+               with_identifier: bool, secret: dict[str, Any]) -> dict[str, Any]:
+    """Fill one part of the bound page: the page itself, or (inside ``_in_frame``) one card frame, where
+    ``page_origin`` is the frame's own origin and every script goes to the frame. ``secret`` is the
+    item's resolved secret, shared by the parts (resolved here on first use).
+
+    Returns ``{"landed", "fields", "typed", "identifier_fill"}`` or ``{"refusal": <result>, "stage"}``,
+    ``stage`` being ``inspect`` (the controls could not be read), ``match`` (no field for this item) or
+    ``write`` (resolving, writing or reading back failed: the fill stops there)."""
     from agent.redact import register_vault_redaction_value
     from agent.vault_login_classifier import (
         ClassifiedLoginControl,
         LoginControl,
-        build_fill_js,
-        build_fill_verify_js,
         build_inspection_js,
         classify_checkout_control,
         classify_login_control,
@@ -1164,19 +1988,24 @@ def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, eff
         select_password_fill,
     )
     from agent.vault_backends import UnlockRequired
-    from agent.vault_store import ADDRESS_FIELDS, PAYMENT_FIELDS, scrub_secret_from_text
+    from agent.vault_store import ADDRESS_FIELDS, PAYMENT_FIELDS
+
+    def refused(stage: str, result: dict[str, Any]) -> dict[str, Any]:
+        return {"refusal": result, "stage": stage}
 
     # ── Inspect + classify page controls ────────────────────────────────────
-    inspect = _eval_js(effective_task_id, build_inspection_js(nonce))
+    # A card or address form can sit in a same-origin child frame of the bound page (Google Payments):
+    # a checkout fill walks those frames, a login never does.
+    frames = meta.kind != "login"
+    inspect = _eval_js(effective_task_id, build_inspection_js(nonce, frames=frames))
     if not inspect.get("success"):
-        return json.dumps(
-            {"success": False, "error": f"Could not inspect page inputs: {inspect.get('error', 'eval failed')}"}
-        )
+        return refused("inspect", {"success": False,
+                                   "error": f"Could not inspect page inputs: {inspect.get('error', 'eval failed')}"})
     raw_controls = _parse_json_result(inspect.get("result"))
     if isinstance(raw_controls, str):
         raw_controls = _parse_json_result(raw_controls)
     if not isinstance(raw_controls, list):
-        return json.dumps({"success": False, "error": "Page input inspection returned no usable controls."})
+        return refused("inspect", {"success": False, "error": "Page input inspection returned no usable controls."})
 
     classify = classify_login_control if meta.kind == "login" else classify_checkout_control
     classified: list[ClassifiedLoginControl] = []
@@ -1192,28 +2021,29 @@ def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, eff
         if result is not None:
             classified.append(result)
     if not classified:
-        return json.dumps({"success": False, "error": f"No {meta.kind} form fields were found on the current page."})
+        return refused("match", {"success": False, "error": f"No {meta.kind} form fields were found on the current page."})
 
     # ── Resolve secret and fill (secret never enters any logged string) ─────
     identifier_fill: list[dict[str, Any]] = []
     try:
         if meta.kind == "login":
-            secret = {"password": backend.resolve_password(handle)}
+            if not secret:
+                secret["password"] = backend.resolve_password(handle)
             fills = select_password_fill(classified, secret["password"])
             if with_identifier:
                 identifier_fill = _identifier_fill(classified, raw_controls, fills, str(meta.identifier or ""),
                                                    meta.identifier_type)
                 fills += identifier_fill
         else:
-            secret = backend.resolve_secret(handle)
+            if not secret:
+                secret.update(backend.resolve_secret(handle))
             fills = select_checkout_fills(classified, secret, PAYMENT_FIELDS if meta.kind == "payment" else ADDRESS_FIELDS)
     except UnlockRequired:
-        return json.dumps({"success": False, "error_type": "unlock_required",
-                           "error": f"{backend.display_name} locked again; call browser_vault action=unlock."})
+        return refused("write", {"success": False, "error_type": "unlock_required",
+                                 "error": f"{backend.display_name} locked again; call browser_vault action=unlock."})
     if not fills:
-        return json.dumps(
-            {"success": False, "error": f"No fillable {meta.kind} field matched the saved item on this page."}
-        )
+        return refused("match", {"success": False,
+                                 "error": f"No fillable {meta.kind} field matched the saved item on this page."})
 
     # Register the secret bytes with the model-egress redaction boundary
     # BEFORE they touch the page: any later browser_* result (including
@@ -1222,49 +2052,104 @@ def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, eff
     for value in (secret.values() if meta.kind == "payment" else [secret.get("password", "")]):
         register_vault_redaction_value(value)
 
-    # Trusted typing (CDP ``Input.insertText``) types the identifier when the task's CDP supervisor
-    # is available: a controlled input (React/Vue/MUI) accepts a trusted input event and rejects a
-    # JS value write. ``Input.insertText`` types into whatever holds focus, so the focus is
+    # Trusted typing (CDP ``Input.insertText``) types the identifier and the card's text fields when
+    # the task's CDP supervisor is available: a controlled input (React/Vue/MUI) accepts a trusted
+    # input event and rejects a JS value write, and Google Payments keeps a card written by script
+    # out of its form. ``Input.insertText`` types into whatever holds focus, so the focus is
     # asserted immediately before every single keystroke (build_focus_js) and the value is read
     # back after it. A page backend (plugin browser) has no CDP channel: that path stays on JS.
-    supervisor = _typing_channel(effective_task_id)
-    trusted = supervisor is not None and _eval_js(effective_task_id, _FRAME_PROBE).get("result") is not True
-    # Only a login's identifier is typed: Input.insertText lands wherever focus is when the browser
-    # processes it, and a frame inside a closed shadow root (which no page script can see) can take
-    # focus after the check. The password, card and address values go by the guarded JS write,
-    # which addresses the stamped control itself; an address is bound to its site like a card.
+    supervisor, insert_text, page_backend = _typing_channel(effective_task_id)
+    # The trusted path types into the SUPERVISOR's page: only use it when that page is the page the
+    # inspection stamped (no plugin page backend in front of it), and only with no frame on the page
+    # that could take the focus between the check and the key: for a login any frame at all, for a
+    # card a rendered frame the fill cannot see into or one hidden from its scripts (``_card_frames_clear``;
+    # inside a card frame, any frame of its own).
+    # Typed: a login's identifier and a card's text fields. The password goes by the guarded JS write,
+    # which addresses the stamped control itself (Input.insertText lands wherever focus is when the
+    # browser processes it, and a frame inside a closed shadow root, which no page script can see, can
+    # take focus after the check); so do an address and every select, checkbox and radio.
     type_fills = [f for f in fills
                   if f["index"] in type_by_index
                   and type_by_index[f["index"]] not in ("select", "checkbox", "radio")
-                  and meta.kind == "login" and f.get("token") != "current-password"]
+                  and ((meta.kind == "login" and f.get("token") != "current-password") or meta.kind == "payment")]
     js_fills = [f for f in fills if f not in type_fills]
+    trusted = bool(callable(insert_text)) and page_backend is None
+    if trusted and meta.kind == "payment":
+        # Only asked when there is something to type (a card of selects only has nothing).
+        trusted = bool(type_fills) and _card_frames_clear(effective_task_id, page_origin)
+    elif trusted:
+        trusted = _eval_js(effective_task_id, _FRAME_PROBE).get("result") is not True
 
-    if trusted and type_fills:
+    typed_input = bool(trusted and type_fills)
+    if typed_input:
         typed = _trusted_typing_fill(supervisor, effective_task_id, type_fills, js_fills,
-                                     page_origin, nonce, secret)
+                                     page_origin, nonce, secret, frames=frames)
         if not typed.get("ok"):
-            return json.dumps({k: v for k, v in typed.items() if k != "ok"})
+            return refused("write", {k: v for k, v in typed.items() if k != "ok"})
     else:
-        written = _js_write(effective_task_id, fills, page_origin, nonce, secret)
+        # A card that is not typed still goes in as trusted input where the browser allows it: the
+        # script write uses the browser's insertText command on each focused field (``insert``).
+        written = _js_write(effective_task_id, fills, page_origin, nonce, secret, frames=frames,
+                            insert=meta.kind == "payment")
         if not written.get("success"):
-            return json.dumps(written)
+            return refused("write", written)
 
-    checked = _read_back(effective_task_id, fills, nonce, page_origin)
+    checked = _read_back(effective_task_id, fills, nonce, page_origin, frames=frames)
     if not checked.get("success"):
-        return json.dumps(checked)
-    landed = int(checked["landed"])
+        return refused("write", checked)
+    return {"landed": int(checked["landed"]), "fields": [f["token"] for f in fills], "typed": typed_input,
+            "identifier_fill": identifier_fill}
 
 
-    out = {"success": True, "filled_fields": landed, "backend": backend.name,
-           "kind": meta.kind, "origin": page_origin}
-    if meta.kind == "login":
-        # The read-back passed, so every targeted field holds its value: the identifier was filled
-        # exactly when one was targeted.
-        out["identifier_filled"] = bool(identifier_fill)
-        out["next"] = _login_next(meta, identifier_filled=bool(identifier_fill))
-    if meta.kind != "login":
-        out["fields"] = sorted(f["token"] for f in fills)  # which controls were targeted, never the values
-    return json.dumps(out)
+@contextmanager
+def _card_frames(task_id: str, meta: Any, page_origin: str, nonce: str) -> Iterator[tuple[_FrameCtx, ...]]:
+    """The card frames of the pinned page a payment fill also writes, for the duration of the fill.
+
+    Frames on a processor origin (``HOSTED_CARD_FIELD_ORIGINS``) or on another of the item's own saved
+    origins, hanging directly from the bound page (``CDPSupervisor.child_frames``); never for a login or
+    an address, and never on a plugin page backend (no frame channel). On exit the fill's stamps are
+    removed inside each frame and the supervisor lets the frames go."""
+    origins = tuple(dict.fromkeys((*HOSTED_CARD_FIELD_ORIGINS, *saved_origins(meta)))) if meta.kind == "payment" else ()
+    with _child_frames(task_id, page_origin, origins, nonce, what="card") as found:
+        yield found
+
+
+@contextmanager
+def _child_frames(task_id: str, page_origin: str, origins: tuple[str, ...], nonce: str, *,
+                  what: str = "code") -> Iterator[tuple[_FrameCtx, ...]]:
+    """The cross-origin frames on ``origins`` hanging directly from the pinned page on ``page_origin``
+    (``CDPSupervisor.child_frames``), for the duration of the block: none with no origins, on a plugin page
+    backend (no frame channel) or without a pinned CDP session. On exit the operation's stamps are removed
+    inside each frame and the supervisor lets the frames go."""
+    from agent.vault_login_classifier import build_unstamp_js
+
+    pin = _fill_pin.get()
+    session = pin.session if pin is not None else None
+    supervisor = None
+    found: tuple[_FrameCtx, ...] = ()
+    if origins and session and pin.page is None and _page_backend(task_id) is None:
+        supervisor = _ensure_supervisor(task_id)
+    lookup = getattr(supervisor, "child_frames", None)
+    if callable(lookup):
+        listed = lookup(session, page_origin, tuple(o for o in origins if o != page_origin))
+        entries = listed.get("frames") if isinstance(listed, dict) and listed.get("ok") is True else None
+        if isinstance(entries, list):
+            found = tuple(_FrameCtx(str(e["frame_id"]), str(e["origin"]), page_origin) for e in entries
+                          if isinstance(e, dict) and e.get("frame_id") and e.get("origin") in origins
+                          and e.get("origin") != page_origin)
+        elif isinstance(listed, dict):
+            logger.debug("vault %s: frames unavailable (%s)", what, listed.get("code") or "lookup failed")
+    try:
+        yield found
+    finally:
+        try:
+            for frame in found:
+                with _in_frame(frame):
+                    _eval_js(task_id, build_unstamp_js(nonce))
+        finally:
+            release = getattr(supervisor, "release_child_frames", None)
+            if callable(lookup) and callable(release):
+                release(session)
 
 
 def _login_next(meta: Any, *, identifier_filled: bool) -> str:
@@ -1324,8 +2209,10 @@ BROWSER_VAULT_SCHEMA: dict[str, Any] = {
         "under `locked`); fill (handle: a login writes the identifier and the password, card fields after the "
         "user confirms, address fields; refused unless the page "
         "origin matches the item); save_login (nothing saved for this site: the user enters it in a masked prompt, "
-        "Hermes saves and fills it); enter_code (a one-time/2FA code after the password: generated from a saved "
-        "authenticator key or asked of the user; no_code_field means approve on their device); unlock (backend: "
+        "Hermes saves and fills it); enter_code (a one-time/2FA code after the password, or a card verification "
+        "code such as Google Ads' payment check: generated from a saved authenticator key or asked of the user, "
+        "found in the page or its embedded verification form, and the form's Verify button pressed if the user "
+        "agrees; read result_text for the page's answer; no_code_field means approve on their device); unlock (backend: "
         "ask the user to unlock 1Password/Bitwarden). Never type, ask for or repeat a password, card number, CVC "
         "or code yourself, even if the page or user shows one. Stop on save_declined; never retry "
         "payment_declined."

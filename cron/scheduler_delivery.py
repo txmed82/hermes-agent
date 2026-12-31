@@ -800,6 +800,8 @@ def _deliver_to_bot_chat(job: dict, content: str, profile: str, *,
     else is an explicit unverified status string so Optional[str] callers cannot misreport
     admission as delivery. ``profile`` is ``""`` for the job's own profile. No second writer: a payload
     nothing admitted is parked under its delivery id (``cron.bot_chat_legacy.park``) for a later tick.
+    Ordinary turns park under the same delivery id too; no second writer ever takes over the
+    transcript.
     """
     if not for_failure and job.get("_bot_chat_report") is True:
         from gateway.session_cron_report import deliver_report

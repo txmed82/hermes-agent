@@ -112,7 +112,8 @@ class _DarwinHolderScan:
     def _reset(self) -> None:
         # Also run in a forked child: the walk thread does not exist there and the lock may have
         # been held at fork.
-        self.lock = threading.Lock()
+        # Reentrant: a test that runs threads inline calls _pass_ended inside _start, under this lock.
+        self.lock = threading.RLock()
         self.current: Optional[_ScanPass] = None
         self.queued: list[_ScanRequest] = []
         self.next_retry = 0.0

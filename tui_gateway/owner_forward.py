@@ -132,7 +132,8 @@ def _payload_for(event_type: str, payload: Any) -> dict | None:
 
 
 class _Relay:
-    def __init__(self, sid: str, session: dict, key: str, home: Path, endpoint, text: str, emit, goal_resume: str | None = None):
+    def __init__(self, sid: str, session: dict, key: str, home: Path, endpoint, text: str, emit,
+                 goal_resume: str | None = None, verb: str | None = None, compressing: bool = False):
         self.goal_resume = goal_resume
         self.sid, self.session, self.key, self.home, self.text, self.emit = sid, session, key, home, text, emit
         self.endpoint, self.listed = endpoint, None
@@ -159,7 +160,8 @@ class _Relay:
             # A mid-turn prompt goes into the owner's RUNNING turn (session.steer / session.redirect,
             # the same call the TUI and Desktop make) instead of waiting behind it in the FIFO. The
             # owner's busy mode is authoritative (its session override wins over the profile default).
-            verb = await self._verb_for(client, target)
+            # Only a running turn can take a correction: an idle owner needs no busy-mode read.
+            verb = await self._verb_for(client, target) if attached.get("running") is True else None
             corrected = await self._correct(client, target, attached, verb)
             if corrected is not None:
                 self.admitted.set_result(corrected)
@@ -325,7 +327,9 @@ class _Relay:
                             payload["persisted_turn"] = {
                                 k: v for k, v in payload["persisted_turn"].items() if k != "submission_id"
                             }
-                    self.emit(event_type, self.sid, payload)
+                    # The session's owner watch sees the same owner frames: the client gets each once.
+                    if first_relay(self.session, params.get("execution_generation"), event_type):
+                        self.emit(event_type, self.sid, payload)
                     settled = event_type == "message.complete"
         finally:
             if (not settled and not self.session.get("_finalized")
@@ -354,9 +358,20 @@ def forward_rpc(home: Path, endpoint, method: str, params: dict) -> Any:
     return asyncio.run(call())
 
 
+def _correction_verb(server, session: dict) -> str | None:
+    """The owner correction verb for a mid-turn prompt: the same busy-input mode this backend's own
+    ``_handle_busy_submit`` would apply (``display.busy_input_mode``), demoted to queue while a
+    compression is in flight (a correction reaching the provider mid-compression aborts it, #61042).
+    """
+    mode = server._load_busy_input_mode()
+    if mode in ("steer", "interrupt") and server._session_compression_in_flight(session):
+        mode = "queue"
+    return {"steer": "steer", "interrupt": "redirect"}.get(mode)
+
+
 def forward_prompt(sid: str, session: dict, text: str, *, emit=None, home: Path | None = None,
                    goal_resume: str | None = None) -> dict:
-    """Admit ``text`` into the owner's FIFO for this session; the owner's receipt.
+    """Admit ``text`` into the owner's FIFO for this session, or steer its running turn; the owner's receipt.
 
     Raises ``OwnerNotRunning`` when no gateway serves the home, ``OwnerUnavailable`` (or the
     client's refusal) when the owner did not take it, and ``OwnerUnconfirmed`` when the prompt may
@@ -366,7 +381,9 @@ def forward_prompt(sid: str, session: dict, text: str, *, emit=None, home: Path 
     if not key:
         raise OwnerUnavailable("the chat has no stored session yet")
     home = Path(home or session.get("profile_home") or server._hermes_home).resolve()
-    relay = _Relay(sid, session, key, home, discover_owner(home), text, emit or server._emit, goal_resume)
+    relay = _Relay(sid, session, key, home, discover_owner(home), text, emit or server._emit, goal_resume,
+                   verb=_correction_verb(server, session),
+                   compressing=server._session_compression_in_flight(session))
     from agent.memory_provider import spawn_context_thread
     spawn_context_thread(relay.run, name=f"owner-forward-{key[:24]}").start()
     try:

@@ -22,6 +22,8 @@ export type {
   PluginOs,
   PluginPet,
   PluginPreview,
+  PluginReplyFilter,
+  PluginReplyNotice,
   PluginRequest,
   PluginRequestDeclined,
   PluginRequestHandler,

@@ -533,7 +533,7 @@ def _handle_busy_submit(rid, sid: str, session: dict, text: Any, transport: Any,
                         hud_turn: bool = False) -> dict | None:
     """Apply ``display.busy_input_mode`` to a mid-turn prompt instead of rejecting it (rejection made clients busy-retry
     and drop sends): ``interrupt`` (default) → redirect, falling back to hard interrupt + queue; ``queue`` → queue only;
-    ``steer`` → preempt the current step and answer this message first. ``queued=True`` (client queue drain) forces queue mode: a "run
+    ``steer`` → inject after the current atomic action. ``queued=True`` (client queue drain) forces queue mode: a "run
     after" message must NEVER become a live correction."""
     from agent.reply_quote import REPLY_METADATA_KEY
     submitted_at = time.time()  # ty: ignore[unresolved-reference]  # server globals

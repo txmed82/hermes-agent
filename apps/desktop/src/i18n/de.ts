@@ -6037,7 +6037,9 @@ export const deOverrides = {
     vaultCodeFootnote:
       'Tipp: Speichern Sie den Authentifizierungsschlüssel zusammen mit diesem Login unter Einstellungen → Passwörter & Logins, dann gibt Hermes die Codes für Sie ein.',
     vaultCodeSkip: 'Überspringen',
-    vaultCodeConfirm: 'Code eingeben'
+    vaultCodeConfirm: 'Code eingeben',
+    vaultCodePressAfter: label => `Nach der Eingabe „${label}“ drücken`,
+    vaultCodeConfirmAndPress: label => `Code eingeben und ${label} drücken`
   },
   desktop: {
     audioReadFailed: 'Aufgenommenes Audio konnte nicht gelesen werden',

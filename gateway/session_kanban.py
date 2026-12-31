@@ -527,7 +527,12 @@ def _run_task_turns(agent, frame, history, context):
     if missing and not loaded:
         raise ValueError('kanban_skills_unavailable')
     prompt = '\n\n'.join(p for p in (skills, context['context'], frame['text']) if p)
-    result = _run_card_turn(agent, context, prompt, history, turn_author=KANBAN_TURN_AUTHOR)
+    phase = contextlib.nullcontext()
+    if context.get('objective_read_phase'):
+        from hermes_cli.objective_returns import read_phase
+        phase = read_phase(context)
+    with phase:
+        result = _run_card_turn(agent, context, prompt, history, turn_author=KANBAN_TURN_AUTHOR)
 
     def recover(nudge):
         nonlocal result
@@ -537,10 +542,15 @@ def _run_task_turns(agent, frame, history, context):
     # Same in-place retry as the one-shot CLI worker (agent/kanban_turn_recovery.py), but the
     # carrier is this frame's bound claim, never the owner process's environment.
     from agent.kanban_turn_recovery import recover_failed_kanban_turns
-    # A held steer means the claim was not live: no recovery or goal turn may run under it, and
-    # none may replace the result that carries the steer to the receipt and the worker record.
-    recover_failed_kanban_turns(recover, lambda: None if _holds_steer(result) else result,
-                                task_id=context['task_id'], claim_check=lambda: _bound_claim_is_live(context))
+    options = {}
+    if context.get('objective_version') is not None:
+        from hermes_cli.objectives import stepper
+        options['objective_step'] = stepper(context['task_id'], context['run_id'], context['db'])
+    else:
+        # A held steer means the claim was not live: no recovery or goal turn may run under it, and
+        # none may replace the result that carries the steer to the receipt and the worker record.
+        recover_failed_kanban_turns(recover, lambda: None if _holds_steer(result) else result,
+                                    task_id=context['task_id'], claim_check=lambda: _bound_claim_is_live(context))
     from hermes_cli.turn_exit import turn_exit_code
     # Only a settled turn may continue the goal loop: an exhausted or denied recovery reaches
     # the honest exit path without re-entering the model under an unprovable claim.
@@ -559,7 +569,15 @@ def _run_task_turns(agent, frame, history, context):
             kb.block_task(conn, context['task_id'], reason=reason, expected_run_id=context['run_id'])
     def turn(prompt):
         nonlocal result
-        result = _run_card_turn(agent, context, prompt, _stored_conversation(agent), turn_author=KANBAN_TURN_AUTHOR)
+        scope = contextlib.nullcontext()
+        if context.get('objective_read_phase'):
+            from hermes_cli.objective_returns import evidence_phase
+            scope = evidence_phase(context)
+        with scope:
+            result = _run_card_turn(agent, context, prompt, _stored_conversation(agent),
+                                    turn_author=KANBAN_TURN_AUTHOR)
+        if options and turn_exit_code(result, kanban_worker=True) != 0:
+            return {'failed': True}
         return result.get('final_response', '')
     run_kanban_goal_loop(**options, task_id=context['task_id'], goal_text=context['goal_text'], run_turn=turn,
         task_status_fn=status, block_fn=block, max_turns=context['goal_max_turns'] or DEFAULT_MAX_TURNS,

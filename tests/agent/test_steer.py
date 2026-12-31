@@ -253,7 +253,7 @@ class TestActiveTurnRedirectCheckpoint:
         """A looped partial must not seed the correction's next API request (#112764): neither
         the replayed correction nor the alternation placeholder carries the bytes; the model
         is told the reply degenerated instead."""
-        from agent.turn_iteration_prep import _apply_active_turn_redirect
+        from agent.conversation_loop import _apply_active_turn_redirect
         from agent.repetition_guard import REPETITION_LOOP_INTERRUPTED
 
         repeated = ("The same degenerate partial response keeps repeating without progress.\n" * 10)
@@ -274,7 +274,7 @@ class TestActiveTurnRedirectCheckpoint:
         assert repeated not in (placeholder.get("api_content") or "")
 
     def test_assistant_tail_puts_correction_last(self):
-        from agent.turn_iteration_prep import _apply_active_turn_redirect
+        from agent.conversation_loop import _apply_active_turn_redirect
 
         agent = _bare_agent()
         agent._current_streamed_assistant_text = "Visible draft."
@@ -305,7 +305,7 @@ class TestActiveTurnRedirectCheckpoint:
         ride only in the *user correction's* ``api_content``; assistant
         placeholders stay clean (or ``display_kind="hidden"`` when empty).
         """
-        from agent.turn_iteration_prep import _apply_active_turn_redirect
+        from agent.conversation_loop import _apply_active_turn_redirect
 
         scaffolding = (
             "[This response was interrupted by a user correction.]",
@@ -371,7 +371,7 @@ class TestActiveTurnRedirectCheckpoint:
         empty-response storms (July 2026). Reasoning must never appear in
         replayable content — in either the assistant-checkpoint or the
         merged-user-correction shape."""
-        from agent.turn_iteration_prep import _apply_active_turn_redirect
+        from agent.conversation_loop import _apply_active_turn_redirect
 
         for tail_role in ("user", "assistant"):
             agent = _bare_agent()
@@ -406,7 +406,7 @@ class TestEmptyHiddenAssistantRehealRegression:
     touching the row — while the durable transcript stays hidden and empty."""
 
     def test_active_turn_redirect_hidden_placeholder_has_provider_replay_payload(self):
-        from agent.turn_iteration_prep import _apply_active_turn_redirect
+        from agent.conversation_loop import _apply_active_turn_redirect
 
         agent = _bare_agent()
         agent._current_streamed_assistant_text = ""

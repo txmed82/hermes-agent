@@ -21,6 +21,7 @@ import { notePrimaryRider } from './gateway-shared-route'
 import { noteGatewaySocketState } from './gateway-socket-states'
 import {
   __resetTrackedDesktopChatSessionsForTests,
+  addReplyFilter,
   dispatchNativeNotification,
   setNativeNotifyEnabled,
   setNativeNotifyKind

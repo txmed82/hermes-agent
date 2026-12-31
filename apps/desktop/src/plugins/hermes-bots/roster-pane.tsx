@@ -46,7 +46,7 @@ import { $groupMainTabsRev, groupOpenOrigin, shouldRenderGroupChatInPane } from 
 import { $activeGroupMemberKeys } from './group-presence'
 import { $showHiddenBots, isBotHidden } from './hidden-bots'
 import { useBots } from './i18n'
-import { $activityToasts } from './roster-actions'
+import { $activityToasts, restoreSelectedBotChatFocus } from './roster-actions'
 import { renderRosterContent } from './roster-pane-content'
 import { deriveRosterPresentation, deriveRosterRows, type RosterGroupRow, sortRosterBots } from './roster-pane-derivation'
 import { renderRosterDialogs } from './roster-pane-dialogs'
@@ -231,6 +231,10 @@ function useReconcileRosterOwner(
       if ($botsPaneVisible.get() && !$groupChatWorkspace.get() && selected) {
         setBotsWorkspaceOwner(botWorkspaceOwnerKey(selected), selected)
       }
+
+      // The first roster answer after launch: when the rail shows a selected
+      // bot, its already-open Bot Chat tab must be what is on screen.
+      restoreSelectedBotChatFocus(selected)
     }
   }, [data, error, selectionHydrated, roster, sourceSnapshot, allMeta])
 }

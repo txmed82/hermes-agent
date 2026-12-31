@@ -82,7 +82,8 @@ def _log_refusal(profile, method, exc: AuthorityRefusal, *, once: bool = False) 
     Repeated ``storage_unavailable`` or ``field=subscription`` refusals for the same ``(method, profile)``
     warn once so operators see the failure without letting a retry loop rotate ``errors.log``. The shape
     follows the gateway's own refusal log lines (``gateway/run_notifications.py``): what was refused, for
-    which profile, and why."""
+    which profile, and why. ``once`` (a wire-contract refusal, which a version-skewed client repeats on every
+    poll) warns the first time a check fires and keeps the repeats at debug, as a stored refusal does."""
     line = '%s refused for profile=%s: %s%s%s'
     args = (method, _profile_label(profile), exc.reason,
             f' field={exc.field}' if getattr(exc, 'field', None) else '',
@@ -589,7 +590,7 @@ class AuthorityConnection:
         if method == 'session.create' and isinstance(params.get('source'), str):
             from gateway.session_policy import CREATE_SOURCE_ALIASES
             params = {**params, 'source': CREATE_SOURCE_ALIASES.get(params['source'], params['source'])}
-        if contract is not None and (problems := canonical_param_problems(contract, params)):
+        if contract is not None and (errors := canonical_param_errors(contract, params)):
             # The declared wire contract (``tui_gateway/contracts/canonical.py``) is the closed
             # key set: an unknown or missing key never reaches the handler. The refusal names the first
             # key and why, as a handler's own refusal does, so the client's copy and this log can say
@@ -1184,7 +1185,7 @@ class AuthorityConnection:
             return {'voice_stopped': True}
         from dataclasses import replace
         target = params.get('interrupt_admission_id')
-        submission = self.submission(ref, {k: v for k, v in params.items() if k != 'interrupt_admission_id'})
+        submission = await self.submission(ref, {k: v for k, v in params.items() if k != 'interrupt_admission_id'})
         if target is not None:
             if not isinstance(target, str) or not target or params.get('queued'):
                 raise AuthorityRefusal('invalid_params')
@@ -1269,11 +1270,12 @@ class AuthorityConnection:
         from tui_gateway import server
         return await asyncio.to_thread(server._consume_typed_stop_phrase, text, ref.session_id, emit=False)
 
-    def submission(self, ref, params, *, use_staged_images=True):
-        """The admission a ``prompt.submit``-shaped request asks for (``prompt.replace_queued`` too)."""
+    async def submission(self, ref, params, *, allow_steer=True, use_staged_images=True):
+        """The admission a ``prompt.submit``-shaped request asks for (``prompt.replace_queued`` too).
+        ``allow_steer=False`` keeps the replacement at the FIFO tail (the replace verb's contract)."""
         if ref.session_id not in self.subscriptions:
             raise AuthorityRefusal('permission_denied', **SUBSCRIPTION_REQUIRED)
-        forbidden = set(params) - {'session_id', 'text', 'submission_id', 'input_id', 'queued', 'attachments', 'finite', 'unattended',
+        forbidden = set(params) - {'session_id', 'text', 'submission_id', 'input_id', 'queued', 'hold', 'attachments', 'finite', 'unattended',
                                    'hermes_launched', 'surface', 'voice_context', 'interrupted', 'voice_turn', 'voice_aside', 'hud_origin',
                                    'display_kind', 'title_preview', 'reply_to',
                                    'turn_author', 'api_text', 'goal_resume', 'model_override', 'clarify_batch', 'observe_computer'}
@@ -1424,12 +1426,17 @@ class AuthorityConnection:
         return asdict(await self.authority.resolve_unknown(
             self.actor, ref, params['admission_id'], params['execution_generation']))
 
-    async def interrupt(self, ref, params):
+    async def interrupt(self, ref, params, *, cancel_queued=True):
         interrupted_at = time.time()
-        from gateway.session_managed_worker import interrupt_managed
+        from gateway.session_managed_worker import managed_interrupt_worker
         from gateway.session_queue_hold import hold, store_hold
         generation = params.get('execution_generation')
         hold_queue = params.get('hold_queue') is True
+        # A client that names ``hold_queue`` (either way) chose the parked-queue Stop. A legacy Stop (no
+        # flag: Pantheon, older Desktop builds) owns the session: it cancels this principal's still-queued
+        # admissions too, so stopping one turn does not start the next queued message's turn.
+        # prompt.cancel stops one named admission and passes cancel_queued=False.
+        cancel = cancel_queued and not isinstance(params.get('hold_queue'), bool)
         store_task = None
 
         def arm_hold(_stopped=None):  # also on_stopped: the hold is armed whether or not it landed
@@ -1441,7 +1448,14 @@ class AuthorityConnection:
                 from gateway.session_runtime_workers import track_mutation
                 store_task = track_mutation(self.authority, store_hold(self.authority, ref, queued))
 
-        if interrupt_managed(self.authority, self.actor, ref, generation):
+        worker = managed_interrupt_worker(self.authority, self.actor, ref, generation)
+        if worker is not None:
+            if worker.handed_off:
+                raise AuthorityRefusal('runtime_draining')
+            # Queue first, then send the worker its stop: a claimed replacement would start a turn.
+            if cancel:
+                await self.authority._cancel_queued_for_stop(ref, self.actor)
+            worker.control({'type': 'stop'})
             handle = self.authority._handle(ref)
             if hold_queue:
                 arm_hold()
@@ -1453,7 +1467,7 @@ class AuthorityConnection:
                     await asyncio.shield(store_task)
                 raise
         else:
-            handle = await self.authority.interrupt(self.actor, ref, generation)
+            handle = await self.authority.interrupt(self.actor, ref, generation, cancel_queued=cancel)
         result = asdict(handle)
         if store_task is not None and not await asyncio.shield(store_task):
             result['hold_stored'] = False

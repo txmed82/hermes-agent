@@ -309,6 +309,7 @@ class WorkerControls:
     def read(self):
         stream = self.stream
         await_owner = getattr(self.channel, 'await_owner', None)
+        owner_eof = False
         while True:
             try:
                 if not self.finish.is_set():
@@ -323,14 +324,23 @@ class WorkerControls:
                 self.stop()
                 self.finish.set()
                 return
-            except (EOFError, OSError):
-                pass
+            except (EOFError, OSError) as exc:
+                owner_eof = isinstance(exc, EOFError)
             if self.finish_persisted.is_set():
                 return
             # The turn still needs an owner: continue on its successor's socket.
             stream = await_owner(stream) if await_owner is not None else None
             if stream is None:
                 break
+        kanban = getattr(self, 'kanban', None)
+        if owner_eof and not self.stopped.is_set() and kanban and kanban.get('objective_read_phase'):
+            # The owner is gone for good (no successor took the turn). A delivered Stop or an invalid
+            # frame is never owner-loss proof.
+            try:
+                from hermes_cli.objective_returns import record_owner_eof
+                record_owner_eof(kanban)
+            except Exception as error:  # health: allow BLE001 -- never delay shutdown to retry a witness
+                logger.warning("Unable to attest interrupted read (%s)", type(error).__name__)
         self.stop()
         # The owner is gone (EOF/OSError) — before the hard-exit SIGKILLs this process group, give
         # in-flight background subagents a bounded chance to finish + persist a real result (an orphaned
@@ -559,8 +569,15 @@ def execute(frame, channel, controls_in=None):
     os.environ['HERMES_GATEWAY_SESSION'] = '1'
     from gateway.session_worker_construct import checkpoint_agent_kwargs, construct_kwargs, routing_agent_kwargs
     construct = {'ephemeral_system_prompt': policy.skills_prompt, **construct_kwargs(frame)}
+    options = {}
+    if serialized := getattr(policy, 'kanban_json', None):
+        kanban = json.loads(serialized)
+        if kanban.get('objective_read_phase'):
+            options['kanban'] = kanban
     if controls is None:
-        controls = WorkerControls(channel, frame['route'], controls_in)
+        controls = WorkerControls(channel, frame['route'], controls_in, **options)
+    elif 'kanban' in options:
+        controls.kanban = options['kanban']  # a detached worker built its controls before the policy arrived
     register_gateway_notify(frame['route'], controls.approval)
     agent = None
     turn_done = threading.Event()  # ends forward_activity

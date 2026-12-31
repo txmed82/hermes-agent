@@ -6,6 +6,8 @@ import { createClientSessionState } from '@/lib/chat-runtime'
 import { $gateway } from './gateway'
 import { setHapticsMuted } from './haptics'
 import {
+  $nativeNotifyPrefs,
+  addReplyFilter,
   __resetTrackedDesktopChatSessionsForTests,
   clearPluginNotifyHandlers,
   dismissNativeNotifications,
@@ -25,7 +27,7 @@ import {
 import { __resetNativeNotifyBaselineForTests, markNativeNotifyBaseline } from './notify-baseline'
 import { $approvalRequest, APPROVAL_RESPOND_REQUEST_TIMEOUT_MS, clearAllPrompts, setApprovalRequest } from './prompts'
 import { markSessionGone, resetBackgroundPollingGuard } from './runtime-gone'
-import { $sessions, setActiveSessionId } from './session'
+import { $sessions, setActiveSessionId, setSessionOwnerHint } from './session'
 import { dropSessionState, publishSessionState } from './session-states'
 
 const desktopWindow = window as unknown as { hermesDesktop?: Window['hermesDesktop'] }

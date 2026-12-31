@@ -61,7 +61,7 @@ def test_watchless_dispatch(pair):
     tick = subprocess.run([sys.executable, "-c", """
 from hermes_cli import kanban_db_connect as db, kanban_db_dispatch as dispatch
 with db.connect_closing(board='verify') as c:
-    result = dispatch.dispatch_once(c, board='verify', spawn_fn=lambda *_: None)
+    result = dispatch.dispatch_once(c, board='verify', spawn_fn=lambda *_, **__: None)
     print(result.spawned)
 """], check=False, capture_output=True, text=True, timeout=30)
     assert tick.returncode == 0, tick.stderr
@@ -77,7 +77,7 @@ def test_ordinary_wait_stays_sticky(pair):
     (p, pid, pr), (c, cid, _) = pair
     wait(pair)
     assert kb.complete_task(p, pid, summary="finished", expected_run_id=pr)
-    assert not dispatch.dispatch_once(c, board="verify", spawn_fn=lambda *_: None).spawned
+    assert not dispatch.dispatch_once(c, board="verify", spawn_fn=lambda *_, **__: None).spawned
     assert kb.get_task(c, cid).status == "blocked"
     assert kb.list_events(c, cid)[-1].payload["rekind_reason"] == "no_open_parent"
 
@@ -98,7 +98,7 @@ def finish(pair):
 
 def tick(pair, **kwargs):
     c, cid, _ = pair[1]
-    dispatch.dispatch_once(c, board="verify", spawn_fn=lambda *_: None, **kwargs)
+    dispatch.dispatch_once(c, board="verify", spawn_fn=lambda *_, **__: None, **kwargs)
     return kb.get_task(c, cid).status
 
 

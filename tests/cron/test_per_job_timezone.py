@@ -326,7 +326,7 @@ class TestOffsetLessOneShotFollowsThePin:
     @staticmethod
     def _create_pinned(schedule):
         return jobs.create_job(prompt="p", schedule=schedule, model="fixture",
-                               deliver="local", timezone="Asia/Hong_Kong")
+                               deliver="local", timezone="Asia/Hong_Kong", allow_model_pin=True)
 
     def _via_create(self):
         return self._create_pinned(self.WALL_CLOCK)
@@ -359,7 +359,7 @@ class TestOffsetLessOneShotFollowsThePin:
 
     def test_unpinned_job_keeps_the_profile_wall_clock(self, la_profile, cron_store):
         cron_store.set(datetime(2026, 10, 22, 12, 0, tzinfo=NY))
-        job = jobs.create_job(prompt="p", schedule=self.WALL_CLOCK, model="fixture", deliver="local")
+        job = jobs.create_job(prompt="p", schedule=self.WALL_CLOCK, model="fixture", deliver="local", allow_model_pin=True)
         assert datetime.fromisoformat(job["next_run_at"]) == datetime(2026, 10, 24, 9, 0, tzinfo=LA)
 
 

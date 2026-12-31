@@ -13440,6 +13440,11 @@
             "title": "Queued",
             "type": "boolean"
           },
+          "hold": {
+            "default": false,
+            "title": "Hold",
+            "type": "boolean"
+          },
           "interrupt_admission_id": {
             "anyOf": [
               {
@@ -29319,6 +29324,11 @@
               }
             ],
             "default": null
+          },
+          "restart_pending": {
+            "default": false,
+            "title": "Restart Pending",
+            "type": "boolean"
           }
         },
         "required": [
@@ -46161,6 +46171,40 @@
         "title": "SessionReclaimedPayload",
         "type": "object"
       },
+      "SessionReleaseStopHoldParams": {
+        "additionalProperties": false,
+        "properties": {
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id"
+        ],
+        "title": "SessionReleaseStopHoldParams",
+        "type": "object"
+      },
+      "SessionReleaseStopHoldResult": {
+        "additionalProperties": false,
+        "description": "``gateway/session_stop_hold.py``: whether a Stop was holding this live session's automation.",
+        "properties": {
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          },
+          "released": {
+            "title": "Released",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "session_id",
+          "released"
+        ],
+        "title": "SessionReleaseStopHoldResult",
+        "type": "object"
+      },
       "SessionReplaySnapshot": {
         "additionalProperties": false,
         "description": "One session's replay window: the ``session.events.since`` answer batched, plus the session it\nbelongs to. ``open_requests`` stays None here \u2014 the answer carries the deduped union at the top\nlevel, so a reconnecting client's questions are re-delivered once.",
@@ -55239,12 +55283,51 @@
             ],
             "default": null,
             "title": "Hint"
+          },
+          "submit_label": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Submit Label"
           }
         },
         "required": [
           "session_id"
         ],
         "title": "VaultCodeRequestParams",
+        "type": "object"
+      },
+      "VaultCodeResult": {
+        "additionalProperties": false,
+        "description": "The code (``''`` = skipped) and, when the request named ``submit_label``, whether to press that button\nafter the code is entered (absent: the card did not ask).",
+        "properties": {
+          "value": {
+            "title": "Value",
+            "type": "string"
+          },
+          "submit": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Submit"
+          }
+        },
+        "required": [
+          "value"
+        ],
+        "title": "VaultCodeResult",
         "type": "object"
       },
       "VaultItem": {
@@ -59254,7 +59337,7 @@
       "result": {
         "name": "result",
         "schema": {
-          "$ref": "#/components/schemas/ValueResult"
+          "$ref": "#/components/schemas/VaultCodeResult"
         }
       }
     },

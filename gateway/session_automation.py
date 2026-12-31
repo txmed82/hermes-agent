@@ -172,20 +172,19 @@ def _waiting_completion(authority, evt, event):
         return None
     if [identity[0] for identity in _identities([tail.request_id])] != ['completion']:
         return None
-    descriptor = _descriptor(tail.payload)
-    if (descriptor.get('notification_category', 'result') != event.metadata.get('notification_category', 'result')
-            or descriptor.get('display_kind') != event.metadata.get('display_kind')
-            or result_asker(tail.payload) != event.metadata.get('private_to', '')):
+    if not _folds_with(_descriptor(tail.payload), event.metadata, result_asker(tail.payload)):
         return None
     return {**admission_row(tail), '_skip': skip}
 
 
-def _folds_with(descriptor, metadata):
+def _folds_with(descriptor, metadata, asker=''):
     """A waiting completion (its *descriptor*) and a new one (its event *metadata*) share one admission
-    only when it decides the same way for both: same category and card, and both or neither cut off by
-    a mid-turn message (``preempted``, a note), so a fold never turns a waking result into a note."""
+    only when it decides the same way for both: same category, card and private asker (*asker*, the waiting
+    row's ``result_asker``), and both or neither cut off by a mid-turn message (``preempted``, a note), so a
+    fold never turns a waking result into a note."""
     return (descriptor.get('notification_category', 'result') == metadata.get('notification_category', 'result')
             and descriptor.get('display_kind') == metadata.get('display_kind')
+            and asker == metadata.get('private_to', '')
             and (descriptor.get('preempted') is True) == (metadata.get('completion_preempted') is True))
 
 
@@ -447,8 +446,8 @@ def automation_display_metadata(metadata):
 _AUTOMATION_METADATA = frozenset({'gateway_session_key', 'gateway_session_id', 'automation_identities',
     'turn_author', 'notification_origin', 'original_trigger_message_id', 'notification_category',
     'display_kind', 'display_text', 'gateway_proven_session_id', 'gateway_completion_ids', 'heartbeat_tick',
-    'completion_wakes_parent', 'completion_resumes_parent', 'requester_user_id', 'plugin_card', 'presentation',
-    'private_to'})
+    'completion_wakes_parent', 'completion_resumes_parent', 'completion_preempted', 'requester_user_id',
+    'plugin_card', 'presentation', 'private_to'})
 
 
 def admission_display(payload):

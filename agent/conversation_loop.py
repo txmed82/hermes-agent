@@ -82,6 +82,10 @@ logger = logging.getLogger(__name__)
 # hermes_state (module-level DEFAULT_DB_PATH) is not forced at load time.
 _STALE_MARKER_RE = re.compile(r"^\[[A-Za-z_][A-Za-z0-9_.-]*\]$")
 
+# Shared by _apply_active_turn_redirect and the api_messages ghost-row filter so both sites cannot drift.
+_INTERRUPT_SCAFFOLD_MARKER = "[This response was interrupted by a user correction.]"
+
+
 # One-time wrap-up notice appended when a wall-clock run budget (--run-budget) crosses 80%.
 RUN_BUDGET_WRAPUP_NOTICE = (
     "[SYSTEM NOTICE — run time budget nearly exhausted] Run time budget nearly exhausted. "
@@ -1833,7 +1837,7 @@ def run_conversation(
     addresses, after every history rewrite.
     """
     from agent.turn_context import export_current_turn_boundary
-    from agent.turn_finalizer import announce_early_turn_end, fence_result_reply, settle_held_final
+    from agent.turn_finalizer import fence_result_reply, settle_held_final
     from agent.prompt_cache_lifecycle import end_turn_prompt_cache_warming
     from agent import turn_tool_tally
     from agent.interrupt_control import begin_turn_steering
@@ -1868,9 +1872,6 @@ def run_conversation(
                 title_user_message=title_user_message,
                 prelude=prelude,
             )
-        except Exception as exc:
-            raised = exc
-            raise
         finally:
             from agent.turn_usage import flush_pending_moa_usage
             flush_pending_moa_usage(agent)

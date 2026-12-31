@@ -26,6 +26,7 @@ import {
   setUnlistedSessionOwnerRows
 } from '@/store/session'
 import { $focusedStoredSessionId } from '@/store/session-focus'
+import { noteUserSessionOpen } from '@/store/session-open-intent'
 import type { SessionProfileRoute } from '@/store/session-request-router'
 import type { SessionTile } from '@/store/session-states'
 import type * as SessionStatesModule from '@/store/session-states'
@@ -53,6 +54,7 @@ import {
   releaseSessionTranscript,
   resetRouteOwnedTileRuntimeBindings,
   resetTileRuntimeBindings,
+  selectionChangeHomes,
   selectionHomesToWorkspace,
   type SessionTileDelegate,
   setSessionTileDelegate,
@@ -1048,8 +1050,8 @@ describe('orderTilesByTree', () => {
 describe('selectionHomesToWorkspace', () => {
   const tiles = [tile('a'), tile('b')]
 
-  it('homes for a null selection or a non-tile session', () => {
-    expect(selectionHomesToWorkspace(null, tiles)).toBe(true)
+  it('homes for a non-tile session, never for a null selection (resets clear it too)', () => {
+    expect(selectionHomesToWorkspace(null, tiles)).toBe(false)
     expect(selectionHomesToWorkspace('c', tiles)).toBe(true)
   })
 
@@ -1128,12 +1130,122 @@ describe('boot-restore selection homing (⌘R tab persistence)', () => {
     expect(activePane()).toBe('workspace')
   })
 
+
   it('markSelectionRestore(sessionId) skips homing only for that session and still fronts a different chat', () => {
     $layoutTree.set(mainGroup())
     markSelectionRestore('expected-a')
     $selectedStoredSessionId.set('other-d')
 
     expect(activePane()).toBe('workspace')
+  })
+
+  it('a null selection edge before the restored chat does not consume the restore marker', () => {
+    $layoutTree.set(mainGroup())
+    markSelectionRestore('boot-2')
+    $selectedStoredSessionId.set(null)
+    $selectedStoredSessionId.set('boot-2')
+
+    expect(activePane()).toBe(tilePane('t'))
+  })
+
+
+  // A reconnect / gateway switch clears the primary selection and the resume
+  // puts the same chat back. Neither edge is a navigation: homing on them hid
+  // the Bot Chat tile the user was typing in behind an ordinary thread in main,
+  // so the next message landed in that thread while the Bots roster still
+  // pointed at the bot.
+  it('a reset edge and the rebind of the same chat keep the focused tile fronted', () => {
+    $layoutTree.set(mainGroup())
+    $selectedStoredSessionId.set('main-a')
+    // The user is typing in the tile (the Bot Chat tab), main holds 'main-a'.
+    $layoutTree.set(mainGroup())
+    noteActiveTreeGroup('main')
+    expect(activePane()).toBe(tilePane('t'))
+
+    $selectedStoredSessionId.set(null)
+    expect(activePane()).toBe(tilePane('t'))
+
+    $selectedStoredSessionId.set('main-a')
+    expect(activePane()).toBe(tilePane('t'))
+    noteActiveTreeGroup(null)
+  })
+
+  it('a programmatic layout edit between the reset and the rebind does not erase the memory', () => {
+    $layoutTree.set(mainGroup())
+    $selectedStoredSessionId.set('main-e')
+    $layoutTree.set(mainGroup())
+    noteActiveTreeGroup('main')
+
+    $selectedStoredSessionId.set(null)
+    // A reconnect re-docks tiles: the tile leaves the tree and comes back,
+    // nobody touched a zone.
+    $layoutTree.set(group(['workspace'], { active: 'workspace', id: 'main' }))
+    $layoutTree.set(mainGroup())
+    $selectedStoredSessionId.set('main-e')
+    expect(activePane()).toBe(tilePane('t'))
+    noteActiveTreeGroup(null)
+  })
+
+  it('a move to a DIFFERENT chat after a reset is a navigation and still homes', () => {
+    $layoutTree.set(mainGroup())
+    $selectedStoredSessionId.set('main-b')
+    $layoutTree.set(mainGroup())
+    noteActiveTreeGroup('main')
+
+    $selectedStoredSessionId.set(null)
+    $selectedStoredSessionId.set('main-c')
+    expect(activePane()).toBe('workspace')
+  })
+
+  it('once the user opens a chat, re-selecting the chat a reset cleared homes again', () => {
+    $layoutTree.set(mainGroup())
+    $selectedStoredSessionId.set('main-d')
+    $selectedStoredSessionId.set(null)
+
+    // The user fronts the tile tab, then opens the chat from the sidebar
+    // (every open door bumps the user-open revision): their own navigation.
+    $layoutTree.set(mainGroup())
+    noteActiveTreeGroup('main')
+    noteUserSessionOpen()
+    $selectedStoredSessionId.set('main-d')
+    expect(activePane()).toBe('workspace')
+  })
+
+  it('programmatic focus moves between the reset and the rebind do not erase the memory', () => {
+    $layoutTree.set(mainGroup())
+    $selectedStoredSessionId.set('main-f')
+    $layoutTree.set(mainGroup())
+    noteActiveTreeGroup('main')
+
+    $selectedStoredSessionId.set(null)
+    // A resume or reveal moves the interaction tracker on its own.
+    noteActiveTreeGroup(null)
+    noteActiveTreeGroup('main')
+    $selectedStoredSessionId.set('main-f')
+    expect(activePane()).toBe(tilePane('t'))
+    noteActiveTreeGroup(null)
+  })
+})
+
+describe('selectionChangeHomes', () => {
+  const tiles = [tile('a')]
+
+  it('never homes on a null edge', () => {
+    expect(selectionChangeHomes(null, null, tiles)).toBe(false)
+    expect(selectionChangeHomes(null, 'x', tiles)).toBe(false)
+  })
+
+  it('skips the rebind of the chat a reset cleared, by lineage', () => {
+    expect(selectionChangeHomes('x', 'x', tiles)).toBe(false)
+    expect(selectionChangeHomes('x-tip', 'x-root', tiles, (a, b) => a.startsWith('x') && b.startsWith('x'))).toBe(
+      false
+    )
+  })
+
+  it('homes for a different chat and defers to open tiles as before', () => {
+    expect(selectionChangeHomes('y', 'x', tiles)).toBe(true)
+    expect(selectionChangeHomes('y', null, tiles)).toBe(true)
+    expect(selectionChangeHomes('a', null, tiles)).toBe(false)
   })
 })
 

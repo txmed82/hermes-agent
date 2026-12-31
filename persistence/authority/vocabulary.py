@@ -78,8 +78,14 @@ REPLY_SURFACES = frozenset({"desktop", "cli", "tui"})
 def retry_input(payload: Any) -> Any:
     """An upgrade between send and retry can change both the owner's client stamp and the
     negotiated fields (reply format, ``hud_origin``). Keep the first admission's values but omit them from its digest.
-    HUD and live voice carry distinct user intent and still participate in the comparison."""
-    surface = payload.get("surface_v1") if isinstance(payload, dict) else None
+    HUD and live voice carry distinct user intent and still participate in the comparison. The host's monotonic
+    arrival stamp (``ingress_arrival_v1``) is metadata, not identity: the stored payload keeps it and the first
+    admitted timestamp wins on retry."""
+    if not isinstance(payload, dict):
+        return payload
+    if "ingress_arrival_v1" in payload:
+        payload = {key: value for key, value in payload.items() if key != "ingress_arrival_v1"}
+    surface = payload.get("surface_v1")
     if not isinstance(surface, dict) or not surface:
         return payload
     rest = {key: value for key, value in surface.items() if key not in ("client", "hud_origin")}

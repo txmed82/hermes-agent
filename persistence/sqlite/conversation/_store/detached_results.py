@@ -92,7 +92,7 @@ def append_completion_note(holder: StoreHolder, session_id: str, admission_id: s
 
 def _append_detached_result(holder: StoreHolder, session_id: str, content: str, display_kind: str, metadata: dict[str, Any],
                             match_sql: str, params: tuple) -> int:
-    """Record a result that arrived between turns as a user row once, including replay after rotation: a row
+    """Record a result that arrived between turns once, including replay after rotation: a row
     ``match_sql`` (a condition on ``m``) finds in the compression lineage is returned instead. The full lineage
     is read before the writer is taken; the writer transaction re-checks the rows committed since, then inserts,
     so independent gateway processes cannot duplicate it; a live turn refuses it."""

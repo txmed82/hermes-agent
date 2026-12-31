@@ -196,6 +196,11 @@ def record_delivery_result(
             resolve_delivery_incidents(job["id"])
             return
         lane, built = _notice_lane(job)
+        if lane and job.get("_bot_chat_report") is True:
+            # An opted-in report is a passive note: its refusal is on its receipt (the Latest
+            # check-in reader shows it). A notice into a Bot Chat would be an inbound model turn.
+            kept = [part for part in lane.split(",") if not part.strip().startswith("bot-chat")]
+            lane, built = (",".join(kept) or None), (built or len(kept) != len(lane.split(",")))
         incident_id = _due_delivery_incident(job, has_lane=lane is not None)
         if incident_id is None or lane is None:
             logger.info("Cron delivery %s: no failure notice (no lane other than the refused "

@@ -2023,7 +2023,7 @@ def invoke_tool(agent, function_name: str, function_args: dict, effective_task_i
                 emit_on_tool_start(agent, function_name=function_name, function_args=call_args,
                                    effective_task_id=effective_task_id, tool_call_id=tool_call_id,
                                    middleware_trace=_tool_middleware_trace)
-            result = inline_executor(agent, next_args, inline_ctx)
+            result = run_governed_tool(function_name, lambda: inline_executor(agent, next_args, inline_ctx))
             duration_ms = int((time.monotonic() - tool_start_time) * 1000)
             emit_terminal_post_tool_call(
                 agent, function_name=function_name, function_args=call_args,

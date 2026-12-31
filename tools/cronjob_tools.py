@@ -784,7 +784,7 @@ def _action_create(a: dict[str, Any]) -> str:
             timezone=_normalize_optional_job_value(a["timezone"]),
             grace_minutes=a["grace_minutes"],
             jitter_seconds=a["jitter_seconds"],
-            pinned=bool(a["pinned"]),
+            pinned=bool(a["pinned"]), allow_model_pin=bool(a["allow_model_pin"]),
             failure_deliver=_resolve_cron_context_deliver(_normalize_deliver_param(a["failure_deliver"])),
             catch_up=a["catch_up"], wrap_response=_wrap_response_override(a["wrap_response"]),
             # A model-initiated create asks inside create_job, once the record is final and valid.
@@ -1103,7 +1103,7 @@ def _action_update(job: dict[str, Any], a: dict[str, Any]) -> str:
             return declined.args[0]
     with cron_jobs._jobs_lock():  # the job checked is the job saved: no pause or delete slips in between
         updated, refused = consent.save_edit(job, updates, asked=a["approve"], shown_next_run=shown_next_run,
-                                             shown_inputs=shown_inputs)
+                                             shown_inputs=shown_inputs, allow_model_pin=bool(a["allow_model_pin"]))
     if refused:
         return tool_error(refused, success=False)
     _notify_provider_jobs_changed_safe()
@@ -1214,10 +1214,13 @@ def cronjob(
     jitter_seconds: Optional[int | str] = None,
     approve: bool = False,
     raw_args: Optional[dict[str, Any]] = None,
+    allow_model_pin: bool = False,
     *, _owner_plugin: str | None = None,
 ) -> str:
     """Unified cron job management tool. ``approve`` (model-tool dispatch only) shows a model-initiated
-    create or update on a schedule card first; CLI, dashboard and Desktop callers never pass it."""
+    create or update on a schedule card first; CLI, dashboard and Desktop callers never pass it.
+    ``model``/``provider``/``base_url``/``pinned=True`` are refused unless ``allow_model_pin`` (the CLI's
+    ``--allow-model-pin``); the model-tool dispatch never forwards any of them, so an agent cannot pin a job."""
     a = dict(locals())
     try:
         normalized = (action or "").strip().lower()
@@ -1384,7 +1387,7 @@ def check_cronjob_requirements() -> bool:
 _HANDLER_FORWARDED_ARGS = (
     "job_id", "prompt", "schedule", "name", "repeat", "deliver", "failure_deliver", "skill", "skills", "reason",
     "script", "context_from", "continuity", "enabled_toolsets", "workdir", "no_agent", "attach_to_session",
-    "paused_reason", "pinned", "timezone", "grace_minutes", "jitter_seconds", "catch_up", "wrap_response")
+    "paused_reason", "timezone", "grace_minutes", "jitter_seconds", "catch_up", "wrap_response")
 
 
 def _cronjob_handler(args, **kw):

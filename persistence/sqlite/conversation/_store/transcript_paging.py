@@ -21,10 +21,12 @@ from persistence.sqlite.conversation._store.messages import (
     _display_rows_from_conn,
     _display_set,
     _ensure_display_order,
+    _message_column_names,
     _resume_lineage_ids,
     _row_to_message_dict,
 )
-from persistence.sqlite.conversation._store.messages_sql import _lineage_rows_sql
+from persistence.sqlite.conversation._store.compaction_display import position_lineage_reports
+from persistence.sqlite.conversation._store.messages_sql import _lineage_rows_sql, _report_page_sql
 from persistence.sqlite.conversation._store.sql_common import _in_one_read
 from persistence.sqlite.conversation._store.stored_reads import (
     _transcript_cursor_slot,
@@ -78,8 +80,11 @@ def _read_lineage_page(
     with_pagination: bool,
     tool_preview_chars: Optional[int],
     extra_whole_tool_names: frozenset[str],
+    reports: bool = False,
 ) -> tuple[list[Any], bool, Optional[TranscriptCursor]]:
-    tail_page = read_lineage_tail_page(
+    # A passive report moves after the turns compaction copied (position_lineage_reports), which only
+    # the merged set can place: the SQL tail shortcut would page it by id.
+    tail_page = None if reports else read_lineage_tail_page(
         holder, session_ids, display=display, active_clause=active_clause,
         limit=limit, offset=offset, latest=latest, before_cursor=before_cursor,
     )
@@ -93,6 +98,8 @@ def _read_lineage_page(
         deduped = _dedupe_display_generations(
             holder, fetched, drop_removed=display, first_ids=first_ids, sort_positions=sort_positions,
         )
+        if reports:
+            deduped = position_lineage_reports(deduped)
         selected, has_more = slice_lineage_rows(
             deduped, first_ids, sort_positions,
             limit=limit, offset=offset, latest=latest, before_cursor=before_cursor,
@@ -211,6 +218,35 @@ def _read_plain_page(
     return selected, has_more, next_cursor
 
 
+def _read_report_page(
+    holder: StoreHolder,
+    session_id: str,
+    *,
+    view: TranscriptView,
+    active_clause: str,
+    limit: Optional[int],
+    offset: int,
+    latest: bool,
+    with_pagination: bool,
+) -> tuple[list[Any], bool, Optional[TranscriptCursor]]:
+    """An active page that keeps passive reports after the older turns in-place compaction copied
+    (``_report_page_sql``). Older pages continue by id cursor through the plain reader."""
+    want_more = with_pagination and limit is not None and limit >= 0 and offset >= 0
+    probe_limit = (limit + 1) if (want_more and limit is not None) else limit
+    raw = holder._read_all(_report_page_sql(active_clause, latest), {
+        "sid": session_id, "count": -1 if probe_limit is None else probe_limit, "offset": offset,
+        "window": -1 if probe_limit is None or probe_limit < 0 else probe_limit + max(0, offset)})
+    has_more = want_more and limit is not None and len(raw) > limit
+    selected = (raw[-limit:] if latest else raw[:limit]) if (has_more and limit is not None) else raw
+    next_cursor: Optional[TranscriptCursor] = None
+    if with_pagination and latest and has_more and selected:
+        oldest_id = min(int(row["id"]) for row in selected)
+        next_cursor = TranscriptCursor.for_lineage(
+            position=oldest_id, durable_id=MessageId(oldest_id), view=view, lineage_root=SessionId(session_id),
+        )
+    return selected, has_more, next_cursor
+
+
 def get_messages_page(
     holder: StoreHolder,
     session_id: str,
@@ -227,8 +263,12 @@ def get_messages_page(
     tool_preview_chars: Optional[int] = None,
     extra_whole_tool_names: frozenset[str] = frozenset(),
     with_pagination: bool = True,
+    include_reports: bool = False,
 ) -> tuple[list[dict[str, Any]], bool, Optional[TranscriptCursor]]:
-    """Read one page of messages with optional ``has_more`` and backward ``next_cursor``."""
+    """Read one page of messages with optional ``has_more`` and backward ``next_cursor``.
+
+    ``include_reports`` (active reads only): opted-in scheduled reports that compaction archived
+    (``cron_report`` system rows) stay on the page, placed after the turns compaction copied before them."""
     if view is not None:
         include_inactive = view is TranscriptView.ALL
         include_compacted = view is TranscriptView.DISPLAY
@@ -239,6 +279,9 @@ def get_messages_page(
             else (TranscriptView.DISPLAY if include_compacted else TranscriptView.ACTIVE)
         )
     active_clause = _active_clause(include_inactive, include_compacted)
+    reports = include_reports and not (include_compacted or include_inactive)
+    if reports:
+        active_clause = " AND (active = 1 OR (compacted = 1 AND display_kind = 'cron_report' AND role = 'system'))"
     session_ids = _resume_lineage_ids(holder, session_id) if include_ancestors else [session_id]
     _validate_page_args(
         after_id=after_id, latest=latest, offset=offset,
@@ -255,6 +298,7 @@ def get_messages_page(
             active_clause=active_clause, limit=limit, offset=offset, latest=latest,
             before_cursor=before_cursor, with_pagination=with_pagination,
             tool_preview_chars=tool_preview_chars, extra_whole_tool_names=extra_whole_tool_names,
+            reports=reports,
         )
     elif include_compacted and not include_inactive and _ensure_display_order(holder, session_id):
         rows, has_more, next_cursor = _read_indexed_display_page(
@@ -278,6 +322,12 @@ def get_messages_page(
                     view=effective_view, lineage_root=SessionId(session_id),
                 )
             )
+    elif (reports and after_id is None and before_cursor is None
+            and holder._read_retrying_ioerr(lambda conn: "display_order" in _message_column_names(holder, conn))):
+        rows, has_more, next_cursor = _read_report_page(
+            holder, session_id, view=effective_view, active_clause=active_clause,
+            limit=limit, offset=offset, latest=latest, with_pagination=with_pagination,
+        )
     else:
         rows, has_more, next_cursor = _read_plain_page(
             holder, session_id, view=effective_view, active_clause=active_clause,

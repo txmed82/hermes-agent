@@ -470,7 +470,9 @@ export const zhHantChat = {
     vaultCodeLabel: '驗證碼',
     vaultCodeFootnote: '提示：在「設定 → 密碼與登入」中為此登入儲存驗證器金鑰後，Hermes 會自動填寫驗證碼。',
     vaultCodeSkip: '略過',
-    vaultCodeConfirm: '輸入驗證碼'
+    vaultCodeConfirm: '輸入驗證碼',
+    vaultCodePressAfter: label => `輸入驗證碼後按「${label}」`,
+    vaultCodeConfirmAndPress: label => `輸入驗證碼並按${label}`
   },
 
   desktop: {

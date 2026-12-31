@@ -62,9 +62,33 @@ required contexts, paginates exact-head check runs and legacy statuses, then
 re-reads the PR head/base. Optional failed/skipped telemetry does not veto accepted
 required checks. Missing, pending, failed, cancelled, timed-out, stale, skipped or
 neutral **required** evidence cannot complete the card. Neither can zero-run
-acceptance, unreadable policy or GitHub API failures. A repository without required
-checks needs a local-only contract. `gh` must be authenticated with read access to
-the repository's checks and rules; no remote writes are performed by this gate.
+acceptance, unreadable policy or GitHub API failures. Apart from the policy below,
+a repository without required checks needs a local-only contract.
+
+This fork also pins a policy (`hermes-evidence`) for the repositories of one personal
+owner. It applies when GitHub gives no usable list of required checks: its plan refuses
+branch rules on a private repository, or the branch requires no checks and has no rule that
+demands other evidence, such as a workflow or a code scan. Hermes then judges
+a merged same-repository PR on the evidence itself, using the `gh` login's admin read:
+
+- the pinned Hermes Review app succeeded on the exact head, and its summary on the PR
+  says there are no blocking issues for that head (smaller findings may have been answered
+  and resolved);
+- every check run, commit status and Actions run on that head ended in success, neutral or
+  skipped;
+- every enabled workflow in the head tree that starts on each push to a pull request into
+  that base branch, with those changed paths, started on that head, and at least one of
+  them did real work and succeeded;
+- no review thread is unresolved;
+- the head and base are unchanged when read again at the end.
+
+The receipt names the policy, why it applied, and the evidence: checks, review, CI
+workflows expected, run and disabled, and the resolved thread count. Truncated evidence
+blocks completion. A generic 403 never selects this policy, and a list GitHub does supply
+always decides instead. `hermes_cli/pr_evidence.py` holds this definition of a clean PR so
+a merge gate can use the same one.
+
+`gh` must have read access to the evidence; the gate performs no remote writes.
 Acceptance reads run as the **assignee agent's** `gh` login — its `GH_TOKEN` /
 `GH_CONFIG_DIR` from the agent's own `.env`, never the ambient login of the
 process completing the card. On multi-agent hosts (one GitHub identity per
@@ -165,6 +189,48 @@ Each board has its own queue:
 - Parent links stay on one board. An operator can authorize a one-time
   verification across boards without granting the worker access to either
   the other queue or its results.
+
+### Check a managed stop without waking a chat
+
+For a known, board-safe acceptance condition, the dispatcher can check a
+single run's recorded summary (or block reason) against an expected SHA-256.
+For repeated-block triage it also checks whether the reason matches the
+previous blocked run. This verifies the recorded bytes and clean exit, not
+the truth of a claim or the contents of a file. It never answers a decision,
+reopens a task, starts a worker, submits input or changes notifications.
+
+Use a trusted local operator shell in the creator and assignee profile, not
+a worker, delegate or pinned board environment. As with other local board
+commands, protect shell and database write access. Use `show` to confirm
+the exact board, task, current run, tenant and originating session. Only an
+active, locally bound managed run with that persisted origin is eligible.
+Use a non-objective card and an independent stop, not a dependency wait.
+
+```bash
+hermes kanban --board "$board" show "$task" --json
+# Set origin and expected locally. Hash exact UTF-8 without an extra newline.
+origin_hash=$(printf '%s' "$origin" | shasum -a 256 | cut -d' ' -f1)
+expected_hash=$(printf '%s' "$expected" | shasum -a 256 | cut -d' ' -f1)
+# Omit --tenant and its value for a task with no tenant.
+hermes kanban --board "$board" stop-review arm "$task" --run-id "$run" --verify-only --tenant "$tenant" --origin-sha256 "$origin_hash" --expected-sha256 "$expected_hash"
+hermes kanban --board "$board" stop-review status "$task" --run-id "$run"
+# To revoke before consumption:
+hermes kanban --board "$board" stop-review cancel "$task" --run-id "$run"
+```
+
+The separate review record is assigned to the same owner on the same board.
+Keep even low-entropy expected values non-sensitive. No worker receives the
+content: the comparison takes only digests, stop ID and status. On an eligible
+dispatch tick after the worker result and successful owner settlement,
+`verified` records `stop_id`, `status`, `checked_at` and `matched` (1 equal,
+0 different). `prior_match` compares the two reasons when available. Read
+`status` again after a lost response. A duplicate arm cannot renew the grant.
+Cancelled, expired (24 hours), invalid and verified records are final. Dry
+runs and capped dispatch defer the check. A missing receipt cannot pass;
+changed scope, manual stops and intervening edits or comments fail closed.
+Removing the captured stop event before verification invalidates the review.
+Use `cancel` to stop this check independently of chat controls. Existing
+holds, including user decisions, remain in place regardless of the result.
 
 ### Verify a prerequisite on another board
 
@@ -634,7 +700,7 @@ does exist, such as source URLs, issue ids, or manual review steps.
 
 Every agent that works kanban tasks automatically gets the worker lifecycle — it's injected into the worker's system prompt at spawn (the `KANBAN_GUIDANCE` block), so there is **nothing to install or configure**. It teaches the worker the full lifecycle in **tool calls**, not CLI commands:
 
-1. On spawn, call `kanban_show()` to read title + body + parent handoffs + prior attempts + full comment thread. The `worker_context` in it is complete up to 100,000 characters; on a larger task each field is shortened and says which `kanban_show` call returns the full text.
+1. On spawn, call `kanban_show()` to read title + body + dependencies + active owner + the newest comment by someone other than the assignee (`latest_non_assignee_comment`; the author is not verified, so it may be an operator or another worker) + the most recent comments, runs and events. History is bounded by default (5 comments, 5 runs, 50 events, compact `worker_context`) so a long-lived card cannot flood the worker; `history.<kind>` reports the real total, `has_more` and a `next_before` cursor, and `comment_before` / `run_before` / `event_before` (with `*_limit` up to 200/100/200) page older rows exactly. Each page also stays under about 256 KB of JSON; a page that would exceed it keeps its newest rows (at least one), reports `trimmed_for_budget`, and moves `next_before` so the remaining rows come back on the next page. `worker_context="full"` returns the spawn-time string. A comment body longer than `comment_body_limit` chars (default 4096) keeps its first that many chars plus a truncation marker, and carries `body_truncated` and `body_chars`.
 2. `cd $HERMES_KANBAN_WORKSPACE` (via the terminal tool) and do the work there.
 3. Call `kanban_heartbeat(note="...")` every few minutes during long operations. **If your work may run longer than 1 hour, call `kanban_heartbeat` at least once an hour** — the dispatcher reclaims tasks that have been running past `kanban.dispatch_stale_timeout_seconds` (default 4 h) with no heartbeat in the last hour, on the assumption the worker crashed without cleanup. A reclaim is benign (the task goes back to `ready` for re-dispatch without a failure-counter tick) but you lose your current run's progress.
 4. Complete with `kanban_complete(summary="...", metadata={...})`, hand a code change off for same-card review with `kanban_request_review(summary="...")`, or `kanban_block(reason="...")` if stuck.

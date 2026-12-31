@@ -8,6 +8,7 @@ use <command>" instead of a silent non-update), and exits 2 on CLI surfaces.
 from __future__ import annotations
 
 import logging
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
@@ -26,6 +27,101 @@ LAUNCHER_ENVIRONMENT_UPDATE_MESSAGE = (
 )
 
 
+# A checkout on one of these branches runs reviewed local commits on top of an upstream release (Colin's
+# fork keeps them on ``colin/live-base-<version>``). ``hermes update`` would switch it to the upstream
+# release commit (the stable channel detaches onto it) and leave every local commit behind, so it refuses:
+# such a checkout moves only by merging upstream into the live-base branch through a reviewed PR and
+# deploying that merge. ``updates.managed_branch_prefixes`` in config.yaml replaces the list ([] turns
+# the guard off); docs: getting-started/updating.md "Checkouts that carry local commits".
+DEFAULT_MANAGED_BRANCH_PREFIXES = ("colin/live-base-",)
+def _managed_branch_update_command() -> str:
+    from hermes_constants import display_hermes_home
+
+    return (f"python3 {display_hermes_home()}/shared-skills/devops/shared-runtime-maintenance/scripts/deploy_live.py "
+            "--exclude-session <session id>")
+
+
+def _managed_branch_prefixes() -> tuple[str, ...]:
+    try:
+        from hermes_cli.config import load_config_readonly
+
+        updates = (load_config_readonly() or {}).get("updates")
+        configured = updates.get("managed_branch_prefixes") if isinstance(updates, dict) else None
+    except Exception as exc:  # a config that cannot be read keeps the built-in guard
+        logger.debug("managed_branch_prefixes unreadable: %s", exc)
+        configured = None
+    if configured is None:
+        return DEFAULT_MANAGED_BRANCH_PREFIXES
+    if isinstance(configured, str):
+        configured = [configured]
+    if not isinstance(configured, (list, tuple)):
+        return DEFAULT_MANAGED_BRANCH_PREFIXES
+    return tuple(p.strip() for p in configured if isinstance(p, str) and p.strip())
+
+
+def _git_dir(project_root: Path) -> Optional[Path]:
+    """The checkout's own git dir (a worktree's ``.git`` file names it), read without running git."""
+    dot_git = Path(project_root) / ".git"
+    if dot_git.is_dir():
+        return dot_git
+    if dot_git.is_file():
+        text = dot_git.read_text(encoding="utf-8-sig").strip()
+        if text.startswith("gitdir:"):
+            target = Path(text.partition(":")[2].strip())
+            return target if target.is_absolute() else (Path(project_root) / target)
+    return None
+
+
+def _local_branches(git_dir: Path) -> set[str]:
+    """Every local branch name (loose refs plus packed-refs) of the repository behind *git_dir*."""
+    common = git_dir
+    commondir = git_dir / "commondir"
+    if commondir.is_file():
+        rel = Path(commondir.read_text(encoding="utf-8").strip())
+        common = rel if rel.is_absolute() else (git_dir / rel)
+    heads = common / "refs" / "heads"
+    names = {p.relative_to(heads).as_posix() for p in heads.rglob("*") if p.is_file()} if heads.is_dir() else set()
+    packed = common / "packed-refs"
+    if packed.is_file():
+        for line in packed.read_text(encoding="utf-8").splitlines():
+            ref = line.partition(" ")[2]
+            if ref.startswith("refs/heads/"):
+                names.add(ref[len("refs/heads/"):])
+    return names
+
+
+def managed_branch_refusal(project_root: Path) -> Optional[UpdateRefusal]:
+    """Refuse ``hermes update`` on a reviewed live-base checkout (see ``DEFAULT_MANAGED_BRANCH_PREFIXES``).
+
+    On such a branch, or detached while the repository has such a branch (an update already moved it
+    off), the update would leave the local commits behind."""
+    if os.environ.get("HERMES_ALLOW_MANAGED_BRANCH_UPDATE", "").strip().lower() in ("1", "true", "yes", "on"):
+        return None  # one-run escape hatch for an operator who accepts the branch switch
+    prefixes = _managed_branch_prefixes()
+    git_dir = _git_dir(project_root) if prefixes else None
+    if git_dir is None:
+        return None
+    head = (git_dir / "HEAD").read_text(encoding="utf-8").strip()
+    if head.startswith("ref: refs/heads/"):
+        branch = head[len("ref: refs/heads/"):]
+        if not branch.startswith(prefixes):
+            return None
+        where = f"on the reviewed live-base branch {branch}"
+    else:
+        managed = sorted(b for b in _local_branches(git_dir) if b.startswith(prefixes))
+        if not managed:
+            return None
+        where = f"detached while its live-base branch {managed[-1]} holds the local commits"
+    command = _managed_branch_update_command()
+    message = (
+        f"✗ This checkout is {where}.\n"
+        "  `hermes update` would switch it to the upstream release and leave the local commits behind.\n"
+        "  Merge the upstream release into the live-base branch through a reviewed PR, then deploy it with:\n"
+        f"    {command}"
+    )
+    return UpdateRefusal("managed-branch", message, command)
+
+
 def is_commit_build(project_root: Path) -> bool:
     from hermes_cli.steward import read_install_stamp
 
@@ -36,7 +132,7 @@ def is_commit_build(project_root: Path) -> bool:
 class UpdateRefusal:
     """Why an in-place update is refused, and what to run instead."""
 
-    code: str              # image-marker | image-marker-invalid | docker | nix | apt | desktop-app | launcher-environment | <steward>
+    code: str              # image-marker | image-marker-invalid | docker | nix | apt | desktop-app | launcher-environment | managed-branch | <steward>
     message: str           # full user-facing text (multi-line ok)
     update_command: str    # the one-line remediation command
 
@@ -148,6 +244,16 @@ def evaluate_update_admission(project_root: Path) -> Optional[UpdateRefusal]:
             return _refusal(method if method == "apt" else "nix", method)
     except Exception as exc:
         logger.debug("Install-method admission check failed: %s", exc)
+
+    # After the image/package heuristics: a reviewed live-base git checkout. A container or package
+    # install with a bind-mounted .git keeps its own update guidance; only a plain source checkout is
+    # refused here with the reviewed deploy route.
+    try:
+        refusal = managed_branch_refusal(project_root)
+        if refusal is not None:
+            return refusal
+    except Exception as exc:
+        logger.debug("Managed-branch admission check failed: %s", exc)
 
     # Last: a sealed install keeps its own guidance. Otherwise its dependency sync is refused
     # (pm.environments.refuse_dependency_change), and only after the pull.

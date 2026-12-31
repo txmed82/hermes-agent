@@ -1550,6 +1550,7 @@ def _ladder_rungs(requested_provider, explicit_api_key, explicit_base_url, targe
         if swallowed_auth_error is not None:
             raise swallowed_auth_error
         _require_selected_provider(provider, pconfig, explicit_api_key, explicit_base_url)
+    _raise_if_named_provider_has_no_credential(provider, requested_provider, explicit_base_url)
     fallback = _openrouter_fallback(requested_provider, explicit_api_key, explicit_base_url)
     if swallowed_auth_error is not None and not fallback.get("api_key"):
         fallback["auth_error"] = swallowed_auth_error

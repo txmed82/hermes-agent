@@ -49,9 +49,11 @@ from hermes_cli.web_routers.chat_image_decode import (
 )
 from hermes_cli.web_server_surface import route_on
 from hermes_cli.web_server_files import (
-    SANDBOX_NOT_FOUND, _agent_fs_path, _agent_path_scope, _file_url_path, _fs_path, _hosted_fs_read_guard,
-    _is_unmapped_container_path, _managed_file_entry, _managed_files_policy, _managed_response_meta,
-    _resolve_managed_path, _session_workspace,
+    SANDBOX_NOT_FOUND, HostFsTimeoutError, _HOST_FS_IO_TIMEOUT_S, _HOST_FS_PROBE_TIMEOUT_S,
+    _MANAGED_FILES_ROOT_ENV, _agent_fs_path, _agent_path_scope, _file_url_path, _fs_path,
+    _hosted_fs_read_guard, _is_unmapped_container_path, _managed_file_entry, _managed_files_policy,
+    _managed_response_meta, _resolve_managed_path, _session_workspace, defer_host_fs_cleanup, run_host_fs,
+    run_host_fs_async,
 )
 from hermes_cli.web_models import (
     ChatImageUpload, FileTicketRequest, FsRename, FsWriteText, ManagedDirectoryCreate, ManagedFileDelete,
@@ -862,18 +864,18 @@ def list_managed_files(request: Request, path: Optional[str] = None):
         if not target.is_dir():
             raise HTTPException(status_code=400, detail="Path is not a directory")
 
-    stores, base = _local_stores(), os.path.realpath(target)
-    near = stores_near(stores, base)
-    with _io_errors("Directory is not readable", "Could not read directory"), os.scandir(target) as scan:
-        entries = []
-        for entry in scan:
-            entry_path = Path(entry.path)
-            real = _scan_entry_realpath(base, entry)
-            if _is_local_sensitive_path(entry_path, stores if real is None else near, real):
-                continue
-            metadata = _managed_file_entry(policy, entry_path, skip_missing=True)
-            if metadata is not None:
-                entries.append(metadata)
+        stores, base = _local_stores(), os.path.realpath(target)
+        near = stores_near(stores, base)
+        with _io_errors("Directory is not readable", "Could not read directory"), os.scandir(target) as scan:
+            entries = []
+            for entry in scan:
+                entry_path = Path(entry.path)
+                real = _scan_entry_realpath(base, entry)
+                if _is_local_sensitive_path(entry_path, stores if real is None else near, real):
+                    continue
+                metadata = _managed_file_entry(policy, entry_path, skip_missing=True)
+                if metadata is not None:
+                    entries.append(metadata)
 
         entries.sort(key=lambda item: (not item["is_directory"], str(item["name"]).lower()))
         locked_root = policy.locked_root
@@ -1444,16 +1446,19 @@ async def fs_read_text(
     profile_home = _fs_profile_home(profile)
     # A session's /workspace is its own sandbox, resolved as download resolves it.
     target = await _fs_download_path(path, profile, session_id, session=session)
-    # The same staged-file exception read-data-url makes under a locked files root.
-    if not await asyncio.to_thread(_is_host_file, str(target), profile):
-        await asyncio.to_thread(_hosted_fs_read_guard, target, request)
-    # Off the loop: the credential-store check resolves every guard home's stores.
-    target, st = await asyncio.to_thread(_fs_regular_file, target, profile_home)
-    if st.st_size > _FS_TEXT_SOURCE_MAX_BYTES:
-        raise HTTPException(status_code=413, detail="File too large")
-    data = await asyncio.to_thread(
-        _fs_read_bytes, target, min(st.st_size, read_limit),
-    )
+
+    def _read_local() -> tuple[Path, os.stat_result, bytes]:
+        # The same staged-file exception read-data-url makes under a locked files root.
+        if not _is_host_file(str(target), profile):
+            _hosted_fs_read_guard(target, request)
+        # Off the loop: the credential-store check resolves every guard home's stores.
+        resolved_target, st = _fs_regular_file(target, profile_home)
+        if st.st_size > _FS_TEXT_SOURCE_MAX_BYTES:
+            raise HTTPException(status_code=413, detail="File too large")
+        data = _fs_read_bytes(resolved_target, min(st.st_size, read_limit))
+        return resolved_target, st, data
+
+    target, st, data = await _run_host_fs_http_async(target, _read_local, timeout=_HOST_FS_IO_TIMEOUT_S)
     type_path = _fs_preview_type_path(path, target)
     return {
         "binary": _fs_looks_binary(data[:4096]),
@@ -1570,11 +1575,20 @@ async def fs_write_text(payload: FsWriteText, profile: Optional[str] = None):
         except OSError as exc:
             raise HTTPException(status_code=400, detail=str(exc) or "Invalid path")
 
-    with _io_errors("File is not writable", "Could not write file"):
-        # A Desktop that does not send "exact" dropped the file's CRs: end lines as text mode does on this host.
-        data = (text if payload.exact else text.replace("\n", os.linesep)).encode("utf-8")
-        atomic_write_bytes(target, data, preserve_owner=True)
-    return {"ok": True, "path": str(target), "byteSize": len(data)}
+        if st is not None and stat.S_ISDIR(st.st_mode):
+            raise HTTPException(status_code=400, detail="Path points to a directory")
+        if st is not None and not stat.S_ISREG(st.st_mode):
+            raise HTTPException(status_code=400, detail="Only regular files can be written")
+        if not target.parent.is_dir():
+            raise HTTPException(status_code=400, detail="Parent directory does not exist")
+
+        with _io_errors("File is not writable", "Could not write file"):
+            # A Desktop that does not send "exact" dropped the file's CRs: end lines as text mode does on this host.
+            data = (text if payload.exact else text.replace("\n", os.linesep)).encode("utf-8")
+            atomic_write_bytes(target, data, preserve_owner=True)
+        return {"ok": True, "path": str(target), "byteSize": len(data)}
+
+    return await _run_host_fs_http_async(target, _write_local, timeout=_HOST_FS_IO_TIMEOUT_S)
 
 
 def _configured_terminal_backend(profile: Optional[str] = None) -> str:
@@ -1802,11 +1816,15 @@ async def fs_read_data_url(
         encoded = base64.b64encode(data).decode("ascii")
         return {"dataUrl": f"data:{_fs_mime_type(_fs_preview_type_path(path, target))};base64,{encoded}"}
     target = await _fs_download_path(path, profile, session_id, session=session)
-    # A browser paste or pick reads back to be sent wherever a locked files root sits: the server
-    # wrote it into the profile's own image cache or staged uploads, outside the managed tree.
-    if not await asyncio.to_thread(_is_host_file, str(target), profile):
-        await asyncio.to_thread(_hosted_fs_read_guard, target, request)
-    target, st, stamp = await asyncio.to_thread(_fs_regular_file_with_stamp, target, _fs_profile_home(profile))
+
+    def _inspect_local() -> tuple[Path, os.stat_result, Any]:
+        # A browser paste or pick reads back to be sent wherever a locked files root sits: the server
+        # wrote it into the profile's own image cache or staged uploads, outside the managed tree.
+        if not _is_host_file(str(target), profile):
+            _hosted_fs_read_guard(target, request)
+        return _fs_regular_file_with_stamp(target, _fs_profile_home(profile))
+
+    target, st, stamp = await _run_host_fs_http_async(target, _inspect_local, timeout=_HOST_FS_PROBE_TIMEOUT_S)
     effective_max = (
         _FS_HTML_DATA_URL_MAX_BYTES
         if _is_html_preview_target(path, target)
@@ -1827,7 +1845,7 @@ async def fs_read_data_url(
         return JSONResponse({"dataUrl": f"data:{mime_type};base64,{encoded}"}, headers=validators)
 
     # Read, encode and render off the event loop: large inline payloads stall other requests (and /api/ws).
-    return await asyncio.to_thread(_render)
+    return await _run_host_fs_http_async(target, _render, timeout=_HOST_FS_IO_TIMEOUT_S)
 
 
 def _fs_change_time_ns(target: Path, st: os.stat_result) -> int:

@@ -12,7 +12,7 @@ import json
 import os
 import sqlite3
 import time
-from dataclasses import dataclass
+from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, Optional
 
 import hermes_cli.kanban_db as _kb
@@ -27,21 +27,12 @@ _CTX_MAX_COMMENTS       = 30      # most recent N comments shown in full
 _CTX_MAX_FIELD_BYTES    = 4 * 1024   # per summary/error/metadata/result
 _CTX_MAX_BODY_BYTES     = 8 * 1024   # per task.body (opening post)
 _CTX_MAX_COMMENT_BYTES  = 2 * 1024   # per comment
-
-
-@dataclass(frozen=True)
-class _CtxCaps:
-    prior_attempts: int = _CTX_MAX_PRIOR_ATTEMPTS
-    comments: int = _CTX_MAX_COMMENTS
-    field_bytes: int = _CTX_MAX_FIELD_BYTES
-    comment_bytes: int = _CTX_MAX_COMMENT_BYTES
-
-
-# Spawn-time prompt (unchanged) vs the ``kanban_show`` orientation default: the body keeps its
-# full cap in both; compact shortens the history tails and the per-field/per-comment caps, and
-# every omission is stated in the text.
-_FULL_CAPS = _CtxCaps()
-_COMPACT_CAPS = _CtxCaps(prior_attempts=3, comments=5, field_bytes=1024, comment_bytes=1024)
+# ``kanban_show``'s default orientation (compact): shorter history tails and per-field caps, every omission
+# stated in the text, and an exact count with paging advice (#8). The spawn-time prompt is unchanged.
+_COMPACT_PRIOR_ATTEMPTS = 3
+_COMPACT_COMMENTS       = 5
+_COMPACT_FIELD_BYTES    = 1024
+_compact_view: ContextVar[bool] = ContextVar("kanban_compact_view", default=False)
 
 
 def _relative_age(ts: Optional[int], now: Optional[int] = None) -> str:
@@ -70,6 +61,8 @@ def _ctx_cap(s: Optional[str], task_id: str, capped: bool, limit: int = _CTX_MAX
     if not s:
         return ""
     s = s.strip()
+    if capped and _compact_view.get() and limit != _CTX_MAX_BODY_BYTES:
+        limit = min(limit, _COMPACT_FIELD_BYTES)
     if not capped or len(s) <= limit:
         return s
     return s[:limit] + f'… [truncated, {len(s) - limit} chars omitted; kanban_show(task_id="{task_id}") has the full text]'
@@ -92,19 +85,15 @@ def _ctx_metadata_line(metadata: Any, task_id: str, capped: bool) -> Optional[st
         return None
 
 
-def _ctx_omitted_note(omitted: int, shown: int, noun: str) -> Optional[str]:
-    if omitted <= 0:
-        return None
-    return (f"_({omitted} earlier {noun}{'s' if omitted != 1 else ''} "
-            f"omitted; showing most recent {shown})_")
-
-
 def _ctx_tail(items: list, cap: int, noun: str) -> tuple[list, Optional[str]]:
     """Keep the newest ``cap`` items; describe the omitted head, if any."""
     omitted = max(0, len(items) - cap)
     if not omitted:
         return items, None
-    return items[-cap:], _ctx_omitted_note(omitted, cap, noun)
+    return items[-cap:], (
+        f"_({omitted} earlier {noun}{'s' if omitted != 1 else ''} "
+        f"omitted; showing most recent {cap})_"
+    )
 
 
 def _ctx_header(lines: list[str], task: Task, capped: bool) -> None:
@@ -152,16 +141,18 @@ def _ctx_attachments(lines: list[str], attachments: list[Attachment]) -> None:
 
 def _ctx_prior_attempts(lines: list[str], conn: sqlite3.Connection, task_id: str, now: int, capped: bool) -> None:
     """Closed runs on this task (the active run is this worker), newest
-    ``caps.prior_attempts`` in full, older ones as a one-line marker. ``compact`` reads
-    only that newest page plus an exact count instead of every run."""
-    if compact:
+    ``_CTX_MAX_PRIOR_ATTEMPTS`` in full, older ones as a one-line marker."""
+    if _compact_view.get():
+        # Only the newest page and an exact count: a long-lived card's whole run history is never loaded.
         from hermes_cli.kanban_db_pages import closed_runs_tail
-        shown, total = closed_runs_tail(conn, task_id, caps.prior_attempts)
-        omitted_note = _ctx_omitted_note(total - len(shown), len(shown), "attempt")
+        shown, total = closed_runs_tail(conn, task_id, _COMPACT_PRIOR_ATTEMPTS)
+        omitted = total - len(shown)
+        omitted_note = (f"_({omitted} earlier attempt{'s' if omitted != 1 else ''} omitted; "
+                        f"showing most recent {len(shown)})_") if omitted > 0 else None
     else:
         all_prior = [r for r in _kb.list_runs(conn, task_id) if r.ended_at is not None]
         total = len(all_prior)
-        shown, omitted_note = _ctx_tail(all_prior, caps.prior_attempts, "attempt")
+        shown, omitted_note = _ctx_tail(all_prior, _CTX_MAX_PRIOR_ATTEMPTS, "attempt")
     if not shown:
         return
     first_shown_idx = total - len(shown) + 1
@@ -187,8 +178,7 @@ def _ctx_prior_attempts(lines: list[str], conn: sqlite3.Connection, task_id: str
 def _ctx_parent_results(lines: list[str], conn: sqlite3.Connection, task_id: str, now: int, capped: bool) -> None:
     """Done-parent handoffs: newest ``completed`` run's summary+metadata,
     falling back to ``task.result`` for pre-runs-table data. Stamped with a
-    relative age so the worker re-verifies stale upstream results. ``compact`` reads that
-    one run per parent with a LIMIT 1 query (same pick) instead of every parent run."""
+    relative age so the worker re-verifies stale upstream results."""
     parent_rows = conn.execute(
         "SELECT parent_id FROM task_links WHERE child_id = ? ORDER BY parent_id", (task_id,),
     ).fetchall()
@@ -197,9 +187,9 @@ def _ctx_parent_results(lines: list[str], conn: sqlite3.Connection, task_id: str
         pt = _kb.get_task(conn, pid)
         if not pt or pt.status != "done":
             continue
-        if compact:
+        if _compact_view.get():
             from hermes_cli.kanban_db_pages import newest_completed_run
-            run = newest_completed_run(conn, pid)
+            run = newest_completed_run(conn, pid)  # the same pick with one LIMIT 1 read
         else:
             runs = [r for r in _kb.list_runs(conn, pid) if r.outcome == "completed"]
             runs.sort(key=lambda r: r.started_at, reverse=True)
@@ -252,16 +242,18 @@ def _ctx_role_history(lines: list[str], conn: sqlite3.Connection, task: Task, no
     lines.append("")
 
 
-def _ctx_comments(lines: list[str], comments: list[Comment], task_id: str, now: int, capped: bool) -> None:
+def _ctx_comments(lines: list[str], comments: list[Comment], task_id: str, now: int, capped: bool,
+                  total: Optional[int] = None) -> None:
     """Newest ``_CTX_MAX_COMMENTS`` comments. The explicit "comment from
     worker" framing stops an operator-controlled HERMES_PROFILE like
     "hermes-system" being read as a system directive above an
     attacker-influenceable body (defense-in-depth)."""
     if total is None:
-        shown, omitted_note = _ctx_tail(comments, caps.comments, "comment")
-    else:
-        shown = comments
-        omitted_note = _ctx_omitted_note(total - len(shown), len(shown), "comment")
+        shown, omitted_note = _ctx_tail(comments, _CTX_MAX_COMMENTS, "comment")
+    else:  # ``comments`` is already the newest page of a thread ``total`` long (compact view)
+        shown, omitted = comments, total - len(comments)
+        omitted_note = (f"_({omitted} earlier comment{'s' if omitted != 1 else ''} omitted; "
+                        f"showing most recent {len(shown)})_") if omitted > 0 else None
     if not shown:
         return
     lines.append("## Comment thread")
@@ -287,12 +279,59 @@ def render_worker_context(conn: sqlite3.Connection, task: Task, *, compact: bool
     def render(capped: bool) -> str:
         lines: list[str] = []
         _ctx_header(lines, task, capped)
+        if task.objective_version is not None:
+            from hermes_cli import objectives
+            lines.extend(objectives.notice(conn, task.id))
+        if task.current_run_id is not None:
+            claim = _kb._latest_event(conn, task.id, "claimed", task.current_run_id)
+            from hermes_cli.handoff import verification_notice
+            lines.extend(verification_notice(conn, task))
+            resume = _kb._json_dict(_kb._row_get(claim, "payload")).get("pr_continuation")
+            if isinstance(resume, dict) and resume.get("url"):
+                lines.extend([f"Continue the existing PR {resume['url']}. Verify its head before editing; "
+                              f"do not open a duplicate. Reason: {resume.get('reason', '')}", ""])
         _ctx_attachments(lines, _kb.list_attachments(conn, task.id))
         _ctx_prior_attempts(lines, conn, task.id, now, capped)
         _ctx_parent_results(lines, conn, task.id, now, capped)
         _ctx_role_history(lines, conn, task, now)
-        _ctx_comments(lines, _kb.list_comments(conn, task.id), task.id, now, capped)
+        if _compact_view.get():
+            from hermes_cli.kanban_db_pages import latest_comment_not_by, page_history
+            tail = page_history(conn, task.id, "comments", limit=_COMPACT_COMMENTS)
+            _ctx_comments(lines, list(tail.items), task.id, now, capped, total=tail.total)
+            other = latest_comment_not_by(conn, task.id, task.assignee)
+            if other is not None and all(c.id != other.id for c in tail.items):
+                # Steering buried under newer worker comments still reaches the worker (author unverified).
+                lines.append("## Latest comment by someone other than the assignee "
+                             "(author unverified: operator or another worker)")
+                _ctx_comments(lines, [other], task.id, now, capped, total=1)
+            _ctx_history_bounds(lines, conn, task.id, tail.total)
+        else:
+            _ctx_comments(lines, _kb.list_comments(conn, task.id), task.id, now, capped)
         return "\n".join(lines).rstrip() + "\n"
 
     whole = "" if compact else render(capped=False)
-    return whole if whole and len(whole) <= DEFAULT_RESULT_SIZE_CHARS else render(capped=True)
+    if whole and len(whole) <= DEFAULT_RESULT_SIZE_CHARS:
+        return whole
+    token = _compact_view.set(bool(compact))  # read by the section renderers: tails, caps and paged reads
+    try:
+        return render(capped=True)
+    finally:
+        _compact_view.reset(token)
+
+
+def _ctx_history_bounds(lines: list[str], conn: sqlite3.Connection, task_id: str, comments_total: int) -> None:
+    """The compact view's exact history counts and how to read what it left out (``kanban_show`` cursors)."""
+    runs_total = int(conn.execute("SELECT COUNT(*) FROM task_runs WHERE task_id = ?", (task_id,)).fetchone()[0])
+    closed_runs = int(conn.execute(
+        "SELECT COUNT(*) FROM task_runs WHERE task_id = ? AND ended_at IS NOT NULL", (task_id,)).fetchone()[0])
+    if comments_total > _COMPACT_COMMENTS or closed_runs > _COMPACT_PRIOR_ATTEMPTS:
+        rest = ("Older rows are omitted here, not lost: page them exactly with kanban_show "
+                "comment_before / run_before / event_before cursors, or request "
+                "worker_context=\"full\"._")
+    else:
+        rest = "Nothing is omitted from the comment thread or attempts above._"
+    lines.append("## History bounds")
+    lines.append(
+        f"_Compact view: this task has {comments_total} comment(s) and {runs_total} run(s) in total "
+        f"(runs include any active one; prior attempts count closed runs only). {rest}")
+    lines.append("")

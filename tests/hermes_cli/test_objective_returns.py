@@ -76,7 +76,7 @@ def park(target, consumer, **response):
 
 
 def tick(conn, launches, **kwargs):
-    return dispatch.dispatch_once(conn, board="target", spawn_fn=lambda task, *_: launches.append(task.id), **kwargs)
+    return dispatch.dispatch_once(conn, board="target", spawn_fn=lambda task, *_, **__: launches.append(task.id), **kwargs)
 
 
 def test_warned_producer_wait_preserves_receipt(boards):
@@ -220,7 +220,7 @@ def test_lost_child_launch_keeps_debit_and_delayed_receipt_settles_only_once(boa
     producer = new(source)
     routes, children, continuations = [], [], []
 
-    def spawn(task, workspace):
+    def spawn(task, workspace, **_):
         routes.append("original" if not routes else "fallback")
         children.append(subprocess.Popen([sys.executable, "-c", """
 import sys

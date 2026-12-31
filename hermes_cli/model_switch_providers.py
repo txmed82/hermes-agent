@@ -522,6 +522,7 @@ def _live_or_curated_ids(slug: str, curated: dict, *fallback_keys: str, merge_mo
         _MODELS_DEV_PREFERRED, _merge_with_models_dev,
         cached_provider_model_ids, fetch_openrouter_models,
     )
+    from hermes_cli.models_new_releases import with_new_releases
 
     # Only OpenRouter's curated cache tracks the manifest. A relay owns its own catalog instead.
     if _uses_curated_openrouter(slug):

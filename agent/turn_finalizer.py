@@ -15,7 +15,6 @@ from typing import Any, Callable, List, Optional, Tuple
 from agent.codex_responses_adapter import _summarize_user_message_for_log
 from agent.delegation_context import is_dispatcher_owned_worker_context
 from agent.interrupt_control import interrupted_during_api_call_reason
-from agent.turn_explainers import FileMutationWarning
 from agent.turn_failure_copy import exit_reason_failure, stamp_failure
 from agent.context_compressor import _DB_PERSISTED_MARKER
 from session_rules.recovery import trailing_tool_run_has_receipt
@@ -112,45 +111,6 @@ def _invoke_hook_safely(name: str, logger: logging.Logger, **kwargs) -> list:
     except Exception as exc:
         logger.warning("%s hook failed: %s", name, exc)
         return []
-
-
-def announce_turn_end(
-    agent: Any, *, task_id: str, turn_id: str, completed: bool, failed: bool, interrupted: bool,
-    turn_exit_reason: Any,
-) -> None:
-    """Fire ``on_session_end`` for this turn, once. ``run_conversation`` clears the mark at turn start and
-    calls :func:`announce_early_turn_end` for the exits that never reach ``finalize_turn``."""
-    if getattr(agent, "_turn_end_announced", False) is True:
-        return
-    agent._turn_end_announced = True
-    if getattr(agent, "_persist_disabled", False):
-        return
-    _invoke_hook_safely(
-        "on_session_end", logging.getLogger("agent.conversation_loop"),
-        session_id=agent.session_id, task_id=task_id, turn_id=turn_id, completed=completed,
-        failed=failed, interrupted=interrupted, turn_exit_reason=turn_exit_reason,
-        model=agent.model, platform=getattr(agent, "platform", None) or "",
-    )
-
-
-def announce_early_turn_end(agent: Any, result: Any = None, error: Optional[BaseException] = None) -> None:
-    """``on_session_end`` for a turn that ended before ``finalize_turn``: the provider refused the request,
-    retries ran out, a preflight gave up, or the turn raised. Its hooks are promised for every outcome, and a
-    notifier has no other sign that such a turn is over. No-op when the turn was already announced or never
-    got an identity (it raised while being set up)."""
-    if getattr(agent, "_turn_id_bound", False) is not True:
-        return
-    turn_id = str(getattr(agent, "_current_turn_id", "") or "")
-    result = result if isinstance(result, dict) else {}
-    interrupted = bool(result.get("interrupted")) or isinstance(error, InterruptedError)
-    # The result's own verdict stands: a deferred compaction carries an error text for the user, yet did not fail.
-    failed = not interrupted and (error is not None or bool(result["failed"] if "failed" in result else result.get("error")))
-    announce_turn_end(
-        agent, task_id=str(getattr(agent, "_current_task_id", "") or ""), turn_id=turn_id,
-        completed=bool(result.get("completed")) and not failed and not interrupted, failed=failed, interrupted=interrupted,
-        turn_exit_reason=result.get("turn_exit_reason") or result.get("failure_reason")
-        or ("interrupted" if interrupted else "error" if failed else "early_exit"),
-    )
 
 
 def _guarded_cleanup(label: str, fn: Callable[[], Any], errors: list[str], logger) -> None:
@@ -832,7 +792,9 @@ def finalize_turn(
     _log_turn_exit(agent, messages, final_response, api_call_count, _turn_exit_reason, interrupted, logger)
 
     # Response transforms apply only to real, uninterrupted responses.
-    if not interrupted:
+    from agent.governed_turn import current_governed_turn
+    governed = current_governed_turn()
+    if not interrupted and governed is None:
         final_response = _explain_abnormal_exit(
             agent, final_response, _turn_exit_reason, preserved_verification_fallback, logger,
         )
@@ -877,7 +839,7 @@ def finalize_turn(
     # envelope encodes — on every provider (Ollama, NVIDIA NIM, …). Scrub once here, where model text leaves
     # the conversation loop, so every delivery surface receives valid Unicode.
     if isinstance(final_response, str):
-        final_response = _sanitize_reply(final_response)
+        final_response = _sanitize_surrogates(final_response)
 
     result = {
         "final_response": final_response,

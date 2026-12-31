@@ -600,6 +600,7 @@ class SQLiteMessageRepository:
                 include_ancestors=request.include_lineage,
                 tool_preview_chars=request.tool_preview_chars,
                 extra_whole_tool_names=request.extra_whole_tool_names,
+                include_reports=request.include_reports,
             )
         return TranscriptPage(
             rows=tuple(_transcript_row(row) for row in rows),

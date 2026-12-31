@@ -90,7 +90,8 @@ def test_codenamed_gemini_counts_as_the_newest_generation(google_registry, model
 
 
 def test_unnumbered_gemini_stays_unversioned_without_a_registry(registry):
-    assert gemini_version("gemini-helium") == (0, 0)
+    assert gemini_version("gemini-helium") == (4, 0)  # released, so known without the registry
+    assert gemini_version("gemini-unobtainium") == (0, 0)  # a codename only the registry can confirm
 
 
 def test_effort_reaches_new_gemini_models(google_registry):

@@ -1059,8 +1059,11 @@ class ToolRegistry:
             async def invoke_async():
                 return await invoke()
 
-            result = run_async(invoke_async()) if entry.is_async else invoke()
-            return flag_unknown_args(self._normalize_handler_result(name, result), name, unknown, valid)
+            def execute():
+                result = run_async(invoke_async()) if entry.is_async else invoke()
+                return flag_unknown_args(self._normalize_handler_result(name, result), name, unknown, valid)
+
+            return run_governed_tool(name, execute)
         except ToolNotStarted as e:
             logger.info("Tool %s not started: %s", name, e)
             return tool_error(str(e))

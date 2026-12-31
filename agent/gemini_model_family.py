@@ -20,6 +20,9 @@ from agent.reasoning_effort import (
 # for max_tokens=None because the native API's low internal default truncates output.
 GEMINI_DEFAULT_MAX_OUTPUT_TOKENS = 65535
 
+_UNNUMBERED_RE = re.compile(r"gemini-[a-z]+(?:-[a-z]+)*")
+_CODENAME_VERSION = (99, 0)
+
 _HIGH_EFFORTS = {"high", "xhigh", "max", "ultra", "persistent"}
 
 # Post-Gemini-4 launches that drop the "-4" generation digit from the canonical model id.
@@ -50,10 +53,13 @@ def _is_codename_release(bare: str) -> bool:
 def gemini_version(model: str) -> tuple[int, int]:
     """(major, minor) of a Gemini model id: ``gemini-4-argon`` and unversioned Gemini 4+ ids such as
     ``gemini-helium`` -> (4, 0), ``google/gemini-3.8-flash`` -> (3, 8); (0, 0) for non-Gemini and
-    legacy/moving unversioned ids (``gemini-flash-latest``, ``gemini-exp-1206``)."""
+    legacy/moving unversioned ids (``gemini-flash-latest``, ``gemini-exp-1206``). Any other codename
+    without a number (a release newer than this table) is newer than every numbered release."""
     bare = bare_gemini_model_id(model).lower()
     if bare.startswith(_UNVERSIONED_GEMINI4_MODELS):
         return (4, 0)
+    if _is_codename_release(bare):
+        return _CODENAME_VERSION
     match = re.match(r"gemini-(\d+)(?:\.(\d+))?", bare)
     return (int(match.group(1)), int(match.group(2) or 0)) if match else (0, 0)
 

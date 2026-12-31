@@ -768,7 +768,7 @@ class PluginDispatchMixin:
         if not callbacks:
             return None
         failed: list = []
-        results = self._run_hook_callbacks("govern_gateway_turn", callbacks, payload, failed)
+        results = self._run_hook_callbacks(Delivery("govern_gateway_turn", callbacks, payload), failed)
         if failed or len(results) > 1 or (results and not isinstance(results[0], GovernedTurn)):
             raise ValueError("governed turn selection did not produce one unambiguous policy")
         return results[0] if results else None

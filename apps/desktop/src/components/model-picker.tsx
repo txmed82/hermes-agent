@@ -26,7 +26,8 @@ import {
   findCatalogProvider,
   modelOptionsQueryKey,
   modelSetupOwner,
-  requestModelOptions
+  requestModelOptions,
+  restartPendingPoll
 } from '@/lib/model-options'
 import { currentPickerSelection } from '@/lib/model-status-label'
 import { accountResetMs, formatReset, modelResetMs } from '@/lib/provider-limit'
@@ -132,7 +133,8 @@ export function ModelPickerDialog({
   const modelOptions = useQuery({
     queryKey: modelOptionsQueryKey(profile, sessionId, ownerConnectionId),
     queryFn: catalog => requestModelOptions({ catalog, gateway: gw, profile, request, sessionId }),
-    enabled: open
+    enabled: open,
+    refetchInterval: query => restartPendingPoll(query.state.data)
   })
 
   useAccountUsageCatchUp(modelOptions.data?.providers, modelOptions.refetch, open)

@@ -32,7 +32,7 @@ import type { PresenceChannel, PresenceChannelSessions, PresenceView } from './p
 import { $activeSessionId, $selectedStoredSessionId } from './session'
 import { TILE_PANE_PREFIX } from './session-focus'
 import { isSessionOwnerRoute, type SessionOwnerScope, sessionRpcNeedsProfileRoute } from './session-request-router'
-import { $sessionStates, $sessionTiles, knownOwnerForSession } from './session-states'
+import { $sessionStates, $sessionTiles, knownOwnerForSession, ownerProfileForSession } from './session-states'
 
 /** Maximum number of sessions reported per connection (`gateway/session_presence.py::MAX_SESSIONS`). */
 export const PRESENCE_MAX_SESSIONS = 16

@@ -173,7 +173,7 @@ async def test_failure_lane_and_other_jobs_keep_existing_delivery(chat, monkeypa
     job = await _fire(authority, monkeypatch, 'Clear skies')
     calls = []
 
-    def ordinary(home, owner, message, *, delivery_id, notification_category='result'):
+    def ordinary(home, owner, message, *, delivery_id, notification_category='result', **_):
         calls.append((message.splitlines()[-1], notification_category))
         return {'status': 'settled', 'message': message, 'delivery_id': delivery_id,
                 'notification_category': notification_category}

@@ -55,7 +55,8 @@ import {
   modelOptionsQueryKey,
   modelSetupOwner,
   persistentReasoningOffered,
-  requestModelOptions
+  requestModelOptions,
+  restartPendingPoll
 } from '@/lib/model-options'
 import { displayModelName, modelDisplayParts } from '@/lib/model-status-label'
 import { accountResetMs, formatReset, modelResetMs } from '@/lib/provider-limit'
@@ -939,6 +940,11 @@ export function ModelCatalogMenu({
         </div>
       ) : null}
 
+      {modelOptions.data?.restart_pending ? (
+        <div className="px-2 py-1 text-xs text-(--ui-text-tertiary)" role="status">
+          {copy.updatePending}
+        </div>
+      ) : null}
       <ModelCatalogFooter
         addCustomModelAction={copyPicker.addCustomModelAction}
         editModels={copy.editModels}

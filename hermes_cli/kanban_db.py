@@ -2679,10 +2679,9 @@ def complete_task(
         if objective and not objectives.accept(conn, task_id, expected_run_id, reserved, metadata,
                                                 acceptance, handoff_summary):
             return False
-        trow = conn.execute(
-            "SELECT status, claim_lock, worker_pid, worker_started_at FROM tasks WHERE id = ?",
-            (task_id,),
-        ).fetchone()
+        trow = conn.execute("SELECT status, claim_lock, claim_expires, worker_pid, worker_started_at, "
+                            "(SELECT claim_expires FROM task_runs WHERE id=current_run_id) AS lease "
+                            "FROM tasks WHERE id=?", (task_id,)).fetchone()
         prior_status = trow["status"] if trow else None
         # Refuse to close a LIVE worker's run without proof of ownership
         # (expected_run_id) or an explicit human override (force=True); see
@@ -2712,10 +2711,8 @@ def complete_task(
             objectives.completed(conn, reserved)
         if isinstance(metadata, dict):
             _stage_completion_artifacts(conn, task_id, metadata, now)
-        run_id = _end_run(
-            conn, task_id, outcome="completed", status="done", summary=handoff_summary,
-            metadata=metadata,
-        )
+        run_id = _end_run(conn, task_id, outcome="completed", status="done",
+                          summary=handoff_summary, metadata=metadata)
         # Never-claimed task: synthesize a run so the handoff fields survive.
         if run_id is None and (summary or metadata or result or prior_status == "review"):
             synth_summary, synth_metadata = handoff_summary, metadata
@@ -2728,11 +2725,10 @@ def complete_task(
         event_summary = handoff_summary
         if prior_status == "review" and not event_summary:
             event_summary = _REVIEW_APPROVED_NOTE
-        _append_event(
-            conn, task_id, "completed",
-            _completed_event_payload(result, event_summary, verified_cards, metadata),
-            run_id=run_id,
-        )
+        payload = _completed_event_payload(result, event_summary, verified_cards, metadata)
+        _append_event(conn, task_id, "completed", payload, run_id=run_id)
+        from hermes_cli import stop_review
+        stop_review.capture(conn, task_id, expected_run_id, trow, force=force)
     _flag_phantom_prose_refs(conn, task_id, run_id, summary, result, verified_cards)
     # Success wipes the breaker counter (history stays on the event log).
     _clear_failure_counter(conn, task_id)
@@ -3143,9 +3139,9 @@ def block_task(
     if kind is not None and kind not in VALID_BLOCK_KINDS:
         raise ValueError(f"block kind must be one of {sorted(VALID_BLOCK_KINDS)} or None")
     with write_txn(conn):
-        cur_row = conn.execute(
-            "SELECT status, block_kind, block_recurrences FROM tasks WHERE id = ?", (task_id,),
-        ).fetchone()
+        cur_row = conn.execute("SELECT status, block_kind, block_recurrences, claim_lock, claim_expires, "
+                               "(SELECT claim_expires FROM task_runs WHERE id=current_run_id) AS lease "
+                               "FROM tasks WHERE id=?", (task_id,)).fetchone()
         if cur_row is None:
             return False
         # The breaker (``_record_task_failure``) parks cards ``blocked`` with no
@@ -3222,6 +3218,8 @@ def block_task(
         objectives.stopped(conn, task_id, "dependency" if requested_kind == "dependency" else "needs_input",
                            warning=objective_warning)
         _append_event(conn, task_id, event_kind, payload, run_id=run_id)
+        from hermes_cli import stop_review
+        stop_review.capture(conn, task_id, expected_run_id, cur_row)
         if grant:
             from hermes_cli import objective_returns
             objective_returns.park(conn, grant)

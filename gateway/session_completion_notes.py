@@ -72,6 +72,32 @@ def _noted_descriptor(row):
     return native if native is not None and _producer(native['identity']) in _NATIVE_NOTED else None
 
 
+def _row_text(payload):
+    text = payload.get('text')
+    if text is None:
+        text = (payload.get('native_text_v1') or {}).get('event', {}).get('text')
+    return text if isinstance(text, str) else ''
+
+
+def _row_descriptor(row):
+    payload = (row or {}).get('payload') or {}
+    descriptor = payload.get('local_automation_v1') or (payload.get('native_text_v1') or {}).get('automation')
+    return dict(descriptor) if isinstance(descriptor, dict) else None
+
+
+def stop_held(live, row):
+    """A user Stop parked this session (``LiveSession.stop_hold``) and *row* is automation: it must
+    be written as a note, never started as a turn, until the user's next message reaches the FIFO."""
+    return bool(live is not None and getattr(live, 'stop_hold', False)
+                and is_unattended({'principal_id': (row or {}).get('principal_id'),
+                                   'payload': (row or {}).get('payload') or {}}))
+
+
+def noted_completion(row, live=None):
+    """*row* is a local completion admission (or a plugin card): a note when it runs with no viewer
+    attached (unless it wakes its parent, which ``note_if_unviewed`` decides when it runs), and any
+    automation row a user Stop is holding."""
+    return _noted_descriptor(row) is not None or stop_held(live, row)
 def reopens_at_claim(authority, ref, row):
     """Whether *row*'s claim reopens the finalized conversation it lands in, under the claim's storage retry.
     A note leaves it closed, and most completions decide note or turn only when they run
@@ -155,15 +181,32 @@ async def note_if_unviewed(authority, ref, row):
     """The claimed *row*'s response when it was written as a note instead of running, else None.
     It is the FIFO head, so the note lands after every input committed before it and before every
     input committed after; the viewer check and the decision share one loop step."""
-    descriptor = _noted_descriptor(row)
     from gateway.session_viewer_close import watched
     live = authority.sessions.get(ref.session_id)
+    descriptor = _noted_descriptor(row)
+    held = stop_held(live, row)
+    if descriptor is None and held:
+        # A Stop holds every automation producer, not only the completion kinds that are noted
+        # when nobody watches: a cron relay, a route wake or an internal note is noted too.
+        descriptor = _row_descriptor(row) or {'identity': str(row.get('request_id') or '')}
+    if live is not None and getattr(live, 'stop_parked', None) and not held:
+        # The texts a Stop cancelled land as notes before this (the user's next) turn runs.
+        await flush_parked_notes(authority, ref, live)
     if live is not None and (watched(live) or (descriptor is None and 'local_automation_v1' not in row['payload'])):
         live.unattended_wakes = 0  # someone is watching, or the user sent this: recoveries count afresh
     if descriptor is None:
         return None
-    from gateway.session_runtime_workers import tracked_write
-    if (live is None or (watched(live) and _producer(descriptor['identity']) not in _ALWAYS_NOTED)
+    identity = descriptor.get('identity') or row.get('request_id') or ''
+    if _producer(identity) == 'cron-report':
+        # Never fall through to a turn, even on missing live state or a refused readback.
+        from gateway.session_cron_report import write_report
+        await write_report(authority, ref, row)
+        return ''
+    # A foreground command a mid-turn user message cut off (``preempted``): the turn that answered the
+    # message has replied and ended, so its exit is a note the next turn reads, watched or not.
+    preempted = descriptor.get('preempted') is True
+    if not held and not preempted and (
+            live is None or (watched(live) and _producer(identity) not in _ALWAYS_NOTED)
             or _wakes_unviewed_parent(authority, ref.session_id, live, descriptor)):
         # The claim left a closed row closed for a note; the turn reopens it as any first turn does, except
         # a Kanban wake's row its claim already reopened, and a finished cron run about to refuse this input.
@@ -182,9 +225,10 @@ async def _write_note(authority, ref, row, descriptor, live):
     from gateway.session_persistence import authority_persistence
     from gateway.session_runtime_workers import tracked_write
     from gateway.session_viewer_close import _physical_target
+    identity = str(descriptor.get('identity') or row.get('request_id') or '')
     from session_rules.display_kinds import notice_presentation
     # A note is always a producer's result: it declares notice presentation.
-    metadata = notice_presentation({'completion_note': sorted(set(descriptor.get('identities') or ()) | {descriptor['identity']})})
+    metadata = notice_presentation({'completion_note': sorted(set(descriptor.get('identities') or ()) | {identity})})
     metadata.update({key: descriptor[key] for key in ('display_text', 'notification_category', 'plugin_card')
                      if key in descriptor})
     target = _physical_target(authority, ref.session_id)

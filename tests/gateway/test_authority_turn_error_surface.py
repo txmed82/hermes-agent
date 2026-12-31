@@ -327,7 +327,7 @@ def test_missing_api_key_resolution_failure_keeps_api_key_action_and_env(tmp_pat
     complete = _complete(*_resolution_failed_turn(Platform.LOCAL, _real_resolve, monkeypatch=monkeypatch, policy=policy))
     surface = complete['error_surface']
     assert (surface['layer'], surface['auth_kind'], surface['provider']) == ('auth', 'api_key', 'anthropic')
-    assert surface['api_key_env'] == 'ANTHROPIC_API_KEY'
+    assert surface['api_key_env'] == 'ANTHROPIC_TOKEN'  # Claude is OAuth only on this install (#31)
     assert surface['model'] == 'claude-sonnet-4-6'
 
 

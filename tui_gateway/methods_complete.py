@@ -334,10 +334,7 @@ def _model_skew_err(rid) -> dict | None:
 @_profile_scoped
 @_catch(5033)
 def _(rid, params: dict) -> dict:
-    skew = _model_skew_err(rid)
-    if skew is not None:
-        return skew
-    from hermes_cli.inventory import build_model_options_payload
+    from hermes_cli.model_skew import RestartPending, model_options
     session = _sessions.get(params.get("session_id")) if params.get("session_id") else None
     if session and params.get("profile"):
         # An explicit profile takes precedence in _profile_scoped. Never carry a different
@@ -347,16 +344,22 @@ def _(rid, params: dict) -> dict:
         if Path(session.get("profile_home") or _launch_home()).resolve() != Path(get_hermes_home()).resolve():
             return _err(rid, 4064, "Session and requested profile do not match")
     agent = session.get("agent") if session else None
-    if params.get("session_id") and agent is None:
-        from hermes_cli.inventory import session_picker_context
-        ctx = session_picker_context(None, session_requested=True, fallback_model=_resolve_model())
-    else:
-        ctx = _model_picker_context(agent)
-    return _ok(rid, build_model_options_payload(
-        ctx,
-        explicit_only=bool(params.get("explicit_only")),
-        picker_usage=params.get("picker_usage") is True,
-        include_unconfigured=bool(params.get("include_unconfigured")), refresh=bool(params.get("refresh"))))
+
+    def load_context():
+        # A spawned agent owns the live provider/model/base_url; empty attributes must
+        # NOT clobber disk config (with_overrides is truthy-only).
+        if params.get("session_id") and agent is None:
+            from hermes_cli.inventory import session_picker_context
+            return session_picker_context(None, session_requested=True, fallback_model=_resolve_model())
+        return _model_picker_context(agent)
+    try:
+        return _ok(rid, model_options(
+            load_context,
+            explicit_only=bool(params.get("explicit_only")),
+            picker_usage=params.get("picker_usage") is True,
+            include_unconfigured=bool(params.get("include_unconfigured")), refresh=bool(params.get("refresh"))))
+    except RestartPending as pending:  # stale code and no list from before the update
+        return _model_skew_err(rid) or _err(rid, 5098, str(pending))
 
 
 @method("model.save_key")

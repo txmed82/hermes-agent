@@ -67,7 +67,7 @@ def update_lands(monkeypatch):
 def test_current_code_answers_the_build_itself(builds):
     payload = model_skew.model_options(_context(), explicit_only=True, refresh=True)
     assert payload == _payload()  # no extra key: the unskewed answer is what it always was
-    assert builds == [{"explicit_only": True, "include_unconfigured": False, "refresh": True}]
+    assert builds == [{"explicit_only": True, "picker_usage": False, "include_unconfigured": False, "refresh": True}]
 
 
 @pytest.mark.parametrize("refresh", [False, True])

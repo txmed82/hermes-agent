@@ -634,9 +634,9 @@ class CLILoopsMixin:
             self._queue_enqueue(payload)
 
     def _cmd_steer(self, cmd_original: str):
-        # Send a mid-turn message right away: while the agent runs, agent.steer() preempts the
-        # current step (stream abort / foreground tool wait) and delivers the message first;
-        # otherwise fall back to /queue semantics.
+        # Inject a message after the next tool call without interrupting: while the
+        # agent runs, push into its pending_steer slot (drained by _execute_tool_calls_*
+        # into the next tool result); otherwise fall back to /queue semantics.
         from cli import _cprint, _slash_args
         from hermes_cli.gateway_agent import CONSUMED_CORRECTIONS
         payload = _slash_args(cmd_original)

@@ -5220,7 +5220,9 @@ export const zhOverrides = {
     vaultCodeLabel: '验证码',
     vaultCodeFootnote: '提示：在“设置 → 密码与登录”中为该登录保存验证器密钥后，Hermes 会自动填写验证码。',
     vaultCodeSkip: '跳过',
-    vaultCodeConfirm: '输入验证码'
+    vaultCodeConfirm: '输入验证码',
+    vaultCodePressAfter: label => `输入验证码后按“${label}”`,
+    vaultCodeConfirmAndPress: label => `输入验证码并按${label}`
   },
 
   desktop: {
