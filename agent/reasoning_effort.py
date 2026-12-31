@@ -51,6 +51,39 @@ DAYBREAK_MODEL_IDS: frozenset[str] = frozenset(
 #: xAI Responses — Grok 4.6+ accepts xhigh; older Grok tops out at high.
 XAI_GROK46_EFFORTS: tuple[str, ...] = ("low", "medium", "high", "xhigh")
 XAI_LEGACY_EFFORTS: tuple[str, ...] = ("low", "medium", "high")
+#: Grok 5 (``grok-5-beta``): docs.grok.com/developers/grok-5-beta publishes low/medium/high/max
+#: (no xhigh; xhigh requests the top tier, like the other max-capped wires).
+XAI_GROK5_EFFORTS: tuple[str, ...] = ("low", "medium", "high", "max")
+XAI_GROK5_OVERRIDES: dict[str, str] = {"xhigh": "max"}
+#: xAI provider ids/aliases (``hermes_cli.providers``) that share the Grok Responses vocabulary.
+_XAI_ROUTE_PROVIDERS = frozenset({
+    "xai", "xai-oauth", "x-ai", "x.ai", "grok", "grok-oauth", "x-ai-oauth", "xai-grok-oauth",
+})
+
+
+def xai_supported_efforts(model: Optional[str]) -> tuple[tuple[str, ...], Optional[dict[str, str]]]:
+    """Wire effort vocabulary + level overrides for an xAI Responses model.
+
+    Grok 5 (``grok-5-beta``) documents low/medium/high/max with xhigh folded to max; Grok 4.6
+    accepts xhigh; older Grok tops out at high.
+    """
+    from agent.model_metadata import is_grok_46_family, is_grok_5_family
+
+    if is_grok_5_family(model or ""):
+        return XAI_GROK5_EFFORTS, XAI_GROK5_OVERRIDES
+    if is_grok_46_family(model or ""):
+        return XAI_GROK46_EFFORTS, None
+    return XAI_LEGACY_EFFORTS, None
+
+
+def route_effort_overrides(
+    provider: Optional[str], model: Optional[str], api_mode: Optional[str] = None,
+    base_url: Optional[str] = None,
+) -> Optional[dict[str, str]]:
+    """Declared level overrides for the route's entry clamp (xAI Grok 5 ``xhigh`` -> ``max``)."""
+    if (provider or "").strip().lower() in _XAI_ROUTE_PROVIDERS:
+        return xai_supported_efforts(model)[1]
+    return None
 
 #: Actual Computer relays (SGLang/vLLM).
 ACTUAL_RELAY_EFFORTS: tuple[str, ...] = ("none", "low", "medium", "high", "max")
@@ -218,6 +251,8 @@ def route_supported_efforts(
     if (provider or "").strip().lower() == "openai-codex":
         supported = codex_supported_efforts(model)
         return (*supported, "ultra") if api_mode == "codex_app_server" and "max" in supported else supported
+    if (provider or "").strip().lower() in _XAI_ROUTE_PROVIDERS:
+        return xai_supported_efforts(model)[0]
     from hermes_cli.local_runtime.capabilities import managed_reasoning_efforts
     local = managed_reasoning_efforts(provider or "", base_url or "", model or "")
     # llama-server turns thinking off for ``none`` itself, so a chat template never sees that level.
@@ -239,7 +274,11 @@ def effort_display_label(
     it verbatim, else ``"<level> (sends <clamped> on this route)"`` so a Hermes-internal step such as
     ``ultra`` (#61634) is never presented as a distinct wire level the route does not have."""
     requested = str(effort or "").strip().lower()
-    clamped = clamp_effort(requested, route_supported_efforts(provider, model, api_mode, base_url))
+    clamped = clamp_effort(
+        requested,
+        route_supported_efforts(provider, model, api_mode, base_url),
+        route_effort_overrides(provider, model, api_mode, base_url),
+    )
     return requested if not requested or clamped == requested else f"{requested} (sends {clamped} on this route)"
 
 

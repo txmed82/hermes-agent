@@ -22,7 +22,7 @@ The same OAuth bearer token is also reused by every direct-to-xAI surface in Her
 | Display name | xAI Grok OAuth (SuperGrok / X Premium+) |
 | Auth type | Browser OAuth 2.0 device code |
 | Transport | xAI Responses API (`codex_responses`) |
-| Default model | `grok-4.6` |
+| Default model | `grok-4.6` (working default; `grok-5-beta` leads the picker) |
 | Endpoint | `https://api.x.ai/v1` |
 | Auth server | `https://accounts.x.ai` |
 | Requires env var | No (`XAI_API_KEY` is **not** used for this provider) |
@@ -47,7 +47,7 @@ hermes model
 # → Select "xAI Grok OAuth (SuperGrok / X Premium+)" from the provider list
 # → Hermes opens or prints an accounts.x.ai verification URL
 # → Enter the displayed code if prompted, then approve access in the browser
-# → Pick a model (grok-4.6 is at the top)
+# → Pick a model (grok-5-beta is at the top; grok-4.6 is the working default until xAI grants Grok 5 beta access)
 # → Start chatting
 
 hermes
@@ -94,7 +94,7 @@ The `◆ Auth Providers` section will show the current state of every provider, 
 ```bash
 hermes model
 # → Select "xAI Grok OAuth (SuperGrok / X Premium+)"
-# → Pick from the model list (grok-4.6 is pinned to the top)
+# → Pick from the model list (grok-5-beta is pinned to the top; grok-4.6 is the working default)
 ```
 
 Or set the model directly:
@@ -154,7 +154,8 @@ The `x_search` toolset auto-enables whenever xAI credentials (a SuperGrok / X Pr
 
 | Tool | Model | Notes |
 |------|-------|-------|
-| Chat | `grok-4.6` | Default; pinned to the top of the OAuth picker |
+| Chat | `grok-5-beta` | Grok 5 closed beta; pinned to the top of the picker, team-gated — calls return 404 until xAI grants your team access |
+| Chat | `grok-4.6` | Working default |
 | Chat | `grok-build-0.1` | Coding-oriented Grok Build model |
 | Chat | `grok-4.3` | Previous generation |
 | Chat | `grok-4.20-0309-reasoning` | Reasoning variant |
@@ -167,7 +168,7 @@ The `x_search` toolset auto-enables whenever xAI credentials (a SuperGrok / X Pr
 | Video | `grok-imagine-video-1.5-preview` | Image-to-video; dated alias `grok-imagine-video-1.5-2026-05-30` |
 | TTS | (default voice) | xAI `/v1/tts` endpoint |
 
-The chat catalog is derived live from the on-disk `models.dev` cache; new xAI releases appear automatically once that cache refreshes. `grok-4.6` is always pinned to the top of the list.
+The chat catalog is derived live from the on-disk `models.dev` cache; new xAI releases appear automatically once that cache refreshes. `grok-5-beta` is pinned to the top of the list (closed beta: team-gated, calls return 404 until xAI grants access), with `grok-4.6` as the working default.
 
 ## Environment Variables
 
