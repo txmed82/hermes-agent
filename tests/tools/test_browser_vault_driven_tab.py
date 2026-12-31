@@ -104,6 +104,85 @@ def test_driven_tab_elsewhere_falls_back_to_the_origin_walk(supervisor):
     assert cdp.attached == ["T-stale"]
 
 
+_POPUP = "https://popup.example"
+_PROBE = "!!document.querySelector('input[autocomplete=one-time-code]')"
+
+
+def _with_popups(cdp, *popups):
+    """The driven tab T-own on ``_ORIGIN`` plus another session's tab, and ``popups`` as (id, url, opener)."""
+    cdp.tabs = [{"targetId": "T-other", "type": "page", "url": f"{_POPUP}/verify"},
+                {"targetId": "T-own", "type": "page", "url": f"{_ORIGIN}/settings"}] + [
+        {"targetId": tid, "type": "page", "url": url, "openerId": opener} for tid, url, opener in popups]
+
+
+@pytest.mark.parametrize("origin", ["", (_ORIGIN, _POPUP)])
+def test_a_popup_the_driven_tab_opened_wins_when_the_driven_tab_has_no_form(supervisor, origin):
+    """Google's "Confirm it's you" opens its code page as a popup (window.open) of the page the agent drives."""
+    sup, cdp = supervisor
+    _with_popups(cdp, ("T-popup", f"{_POPUP}/verify", "T-own"))
+    cdp.formless.add("S-T-own")
+    sup.set_driven_target("T-own")
+    out = sup.focus_page(origin, accept=_PROBE)
+    assert (out["ok"], out["url"], out["session_id"]) == (True, f"{_POPUP}/verify", "S-T-popup")
+    assert cdp.attached == ["T-own", "T-popup"]  # another session's tab on the popup's site is never tried
+
+
+def test_the_driven_tab_still_wins_while_its_own_form_is_there(supervisor):
+    sup, cdp = supervisor
+    _with_popups(cdp, ("T-popup", f"{_POPUP}/verify", "T-own"))
+    sup.set_driven_target("T-own")
+    assert sup.focus_page("", accept=_PROBE)["session_id"] == "S-T-own"
+    assert cdp.attached == ["T-own"]
+
+
+def test_a_popup_on_a_site_the_item_was_not_saved_for_is_never_attached(supervisor):
+    sup, cdp = supervisor
+    _with_popups(cdp, ("T-popup", "https://evil.example/verify", "T-own"))
+    cdp.formless.add("S-T-own")
+    sup.set_driven_target("T-own")
+    assert sup.focus_page(_ORIGIN, accept=_PROBE)["session_id"] == "S-T-own"  # the driven tab, form or not
+    assert "T-popup" not in cdp.attached
+
+
+def test_the_driven_tab_on_another_site_still_owns_its_popup_over_other_tabs(supervisor):
+    """The agent drives ads.google.com; the item is saved for accounts.google.com only, where both the popup
+    and another session's tab sit. The popup is the only candidate, even while its form is still loading."""
+    sup, cdp = supervisor
+    _with_popups(cdp, ("T-popup", f"{_POPUP}/verify", "T-own"))
+    cdp.formless.add("S-T-popup")
+    sup.set_driven_target("T-own")
+    assert sup.focus_page(_POPUP, accept=_PROBE)["session_id"] == "S-T-popup"
+    assert cdp.attached == ["T-popup", "T-popup"]  # probed, detached, then focused anyway; T-other never
+
+
+def test_a_popup_of_a_popup_counts_and_a_popup_of_another_tab_does_not(supervisor):
+    sup, cdp = supervisor
+    _with_popups(cdp, ("T-theirs", f"{_POPUP}/verify", "T-other"), ("T-p1", f"{_ORIGIN}/consent", "T-own"),
+                 ("T-p2", f"{_POPUP}/verify", "T-p1"))
+    cdp.formless.update({"S-T-own", "S-T-p1"})
+    sup.set_driven_target("T-own")
+    assert sup.focus_page("", accept=_PROBE)["session_id"] == "S-T-p2"
+    assert cdp.attached == ["T-own", "T-p1", "T-p2"]
+
+
+def test_no_form_anywhere_in_the_family_focuses_the_driven_tab(supervisor):
+    sup, cdp = supervisor
+    _with_popups(cdp, ("T-popup", f"{_POPUP}/verify", "T-own"))
+    cdp.formless.update({"S-T-own", "S-T-popup"})
+    sup.set_driven_target("T-own")
+    assert sup.focus_page("", accept=_PROBE)["session_id"] == "S-T-own"
+    assert "T-other" not in cdp.attached
+
+
+def test_opened_from_walks_openers_nearest_first_and_ignores_cycles():
+    from browser.supervisor import _opened_from
+
+    targets = [{"targetId": "c", "type": "page", "openerId": "b"}, {"targetId": "b", "type": "page", "openerId": "a"},
+               {"targetId": "a", "type": "page", "openerId": "c"}, {"targetId": "w", "type": "worker", "openerId": "a"}]
+    assert _opened_from("a", targets) == ["a", "b", "c"]
+    assert _opened_from(None, targets) == []
+
+
 def test_the_driven_tab_wins_across_every_saved_origin_of_the_item(supervisor):
     """A login saved for two sites (#129715): another session's login tab on the first site must not
     outrank the tab browser_exec drives on the second, or the password lands in the wrong tab."""

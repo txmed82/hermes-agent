@@ -419,20 +419,26 @@ def test_a_loose_match_on_the_page_never_hides_a_real_code_box_in_the_frame():
     assert sup.frame_typed == [("P1", CODE)] and sup.page_typed == []
 
 
-def test_a_loose_match_on_the_top_page_is_never_used():
-    """The top page gets strict matches only: a box labelled just "Code" there loses to the payments frame's
-    loose box, and alone it is no code field at all."""
+def test_a_loose_match_on_the_top_page_is_used_only_when_it_is_the_pages_one_text_box():
+    """The top page gets strict matches first: a box labelled just "Code" there loses to the payments frame's
+    loose box. Alone on the page (a page that is only a code step, as Google's "Verify it's you" window) it
+    gets the code; beside any other text box it is no code field. A per-digit widget on the top page never is."""
     page_box = [{"autocomplete": "", "formIndex": 0, "index": 0, "label": "Code", "name": "", "type": "text"}]
     sup = _Sup(page_box, [{"frame_id": "P1", "origin": PAYMENTS, "oopif": True}])
     out = json.loads(_enter(sup, submit=False))
     assert out["success"] is True and out["frame"] == PAYMENTS and sup.frame_typed == [("P1", CODE)]
     assert sup.page_typed == [] and not any(CODE in e for w, _f, e in sup.log if w == "page")
+    alone = _Sup(page_box, [])
+    out = json.loads(_enter(alone, submit=False))
+    assert out["success"] is True and "frame" not in out and alone.page_typed == [CODE]
+    email = {"autocomplete": "", "formIndex": 0, "index": 1, "label": "Email", "name": "email", "type": "email"}
     widget = [{"autocomplete": "", "formIndex": 0, "index": i, "label": "", "name": "", "type": "tel", "maxLength": 1}
               for i in range(6)]
-    for controls in (page_box, widget):
-        alone = _Sup(controls, [])
+    for controls in (page_box + [email], widget):
+        busy = _Sup(controls, [])
         prompts: list = []
-        assert json.loads(_enter(alone, prompts=prompts))["error_type"] == "no_code_field" and prompts == []
+        assert json.loads(_enter(busy, prompts=prompts))["error_type"] == "no_code_field" and prompts == []
+        assert busy.page_typed == []
 
 
 def test_a_digit_widget_whose_box_count_is_not_the_codes_length_gets_nothing():

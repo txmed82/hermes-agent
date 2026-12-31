@@ -12,7 +12,8 @@ import json
 
 import pytest
 
-from agent.vault_login_classifier import LoginControl, classify_code_controls, classify_otp_controls
+from agent.vault_login_classifier import (LoginControl, classify_code_controls, classify_otp_controls,
+                                          classify_sole_code_box)
 from tests.agent.test_vault_fill_scripts import NODE, _run
 
 
@@ -74,6 +75,39 @@ class TestClassifyCodeControls:
     ])
     def test_anything_looser_than_the_widget_is_not_taken(self, boxes):
         assert classify_code_controls(boxes) == []
+
+
+class TestClassifySoleCodeBox:
+    """A top page that is only a code step: Google's "Verify it's you" window (accounts.google.com, opened as
+    a popup by "Confirm it's you") has one tel box labelled "Enter the code" beside a "G-" prefix, which the
+    strict rule does not take."""
+
+    @pytest.mark.parametrize("box", [
+        _box(0, "Enter the code", "Pin idvPin", type_="tel"),
+        _box(0, "", "idvPreregisteredPhonePin idvPreregisteredPhonePin", type_="tel"),  # the name alone, camelCase
+        _box(0, "Enter code", type_="number"),
+        _box(0, "PIN"),
+    ])
+    def test_the_one_text_box_of_a_code_step_is_taken(self, box):
+        assert [(c.control, c.score) for c in classify_sole_code_box([box])] == [(box, 50)]
+
+    def test_any_other_text_box_on_the_page_means_no_match(self):
+        code = _box(1, "Enter the code", "Pin", type_="tel")
+        for other in (_box(0, "Email", "email", type_="email"), _box(0, "Search", "q", type_="search"),
+                      _box(0, "Name", "name"), _box(0, "Password", "pw", type_="password")):
+            assert classify_sole_code_box([other, code]) == []
+
+    @pytest.mark.parametrize("box", [
+        _box(0, "Enter promo code"), _box(0, "Gift card PIN"), _box(0, "ZIP code"), _box(0, "Name", "name"),
+        _box(0, "Code", type_="password"), _box(0, "Code", type_="search"), _box(0, "Shipping", "shippingInfo"),
+        _box(0, "", "", max_length=1),
+    ])
+    def test_a_lone_box_that_is_not_a_code_is_not_taken(self, box):
+        assert classify_sole_code_box([box]) == []
+
+    def test_a_select_beside_the_box_does_not_count_as_a_text_box(self):
+        code = _box(1, "Enter the code", "Pin", type_="tel")
+        assert [c.control.index for c in classify_sole_code_box([_box(0, "Country", "cc", type_="select"), code])] == [1]
 
 
 pytestmark_node = pytest.mark.skipif(NODE is None, reason="node is not installed")

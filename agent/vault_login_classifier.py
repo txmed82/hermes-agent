@@ -21,7 +21,7 @@ from __future__ import annotations
 import json
 import re
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Dict, List, Optional
 import itertools
 
@@ -221,6 +221,26 @@ def classify_code_controls(controls: list[LoginControl], *, loose: bool = True) 
             and all(b.index - a.index == 1 for a, b in itertools.pairwise(singles)):
         return [ClassifiedLoginControl(c, 40, "one-time-code") for c in singles]
     return []
+
+
+# The inputs a page's own scripts can type a code into, for ``classify_sole_code_box``: what a visitor sees as
+# a text box. A <select> or a checkbox is never counted (the inspection drops buttons and toggles already).
+_TEXT_BOX_TYPES = ("text", "tel", "number", "email", "password", "search", "url", "")
+
+
+def classify_sole_code_box(controls: list[LoginControl]) -> list[ClassifiedLoginControl]:
+    """The top page's code box when the page is a verification step and nothing else: its ONLY text box,
+    named or labelled just ``code`` or ``PIN`` (the loose rule of ``classify_code_controls``, so never a
+    promo, postal, account or card code). Google's "Verify it's you" window labels its box "Enter the code",
+    which the strict rule does not take. On a page with any other text box a bare "Code" box stays no match:
+    it could be anything there. A per-digit widget never counts here. The box's name and id are read with
+    their camelCase words apart, as Google names it (``idvPin``)."""
+    boxes = [c for c in controls if c.type in _TEXT_BOX_TYPES]
+    if len(boxes) != 1 or boxes[0].type in ("email", "password", "search", "url"):
+        return []
+    box = boxes[0]
+    split = replace(box, name=re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", box.name))
+    return [ClassifiedLoginControl(box, c.score, c.token) for c in classify_code_controls([split]) if c.score == 50]
 
 
 def select_password_fill(
