@@ -22,7 +22,7 @@ Hermes Agent 通过基于浏览器的 OAuth 登录流程支持 xAI Grok，认证
 | 显示名称 | xAI Grok OAuth (SuperGrok / X Premium+) |
 | 认证类型 | 浏览器 OAuth 2.0 设备代码 |
 | 传输层 | xAI Responses API（`codex_responses`） |
-| 默认模型 | `grok-4.6` |
+| 默认模型 | `grok-4.6`（可用默认模型；`grok-5-beta` 固定在选择器顶部） |
 | 端点 | `https://api.x.ai/v1` |
 | 认证服务器 | `https://accounts.x.ai` |
 | 需要环境变量 | 否（此 provider 不使用 `XAI_API_KEY`） |
@@ -47,7 +47,7 @@ hermes model
 # → 从 provider 列表中选择 "xAI Grok OAuth (SuperGrok / X Premium+)"
 # → Hermes 打开或打印 accounts.x.ai 验证 URL
 # → 如有提示，输入显示的代码，然后在浏览器中批准访问
-# → 选择模型（grok-4.6 在列表顶部）
+# → 选择模型（grok-5-beta 在列表顶部；xAI 授予 Grok 5 测试权限前，`grok-4.6` 是可用默认模型）
 # → 开始对话
 
 hermes
@@ -94,7 +94,7 @@ hermes doctor
 ```bash
 hermes model
 # → 选择 "xAI Grok OAuth (SuperGrok / X Premium+)"
-# → 从模型列表中选择（grok-4.6 固定在顶部）
+# → 从模型列表中选择（grok-5-beta 固定在顶部；grok-4.6 是可用默认模型）
 ```
 
 或直接设置模型：
@@ -154,7 +154,8 @@ hermes tools
 
 | 工具 | 模型 | 说明 |
 |------|-------|-------|
-| 对话 | `grok-4.6` | 默认；固定在 OAuth 选择器顶部 |
+| 对话 | `grok-5-beta` | Grok 5 封闭测试；固定在选择器顶部，按团队白名单开放——xAI 授予团队访问权限前调用返回 404 |
+| 对话 | `grok-4.6` | 可用默认模型 |
 | 对话 | `grok-build-0.1` | 面向编程的 Grok Build 模型 |
 | 对话 | `grok-4.3` | 之前的默认 |
 | 对话 | `grok-4.20-0309-reasoning` | 推理变体 |
@@ -167,7 +168,7 @@ hermes tools
 | 视频 | `grok-imagine-video-1.5-preview` | 图像转视频；日期别名 `grok-imagine-video-1.5-2026-05-30` |
 | TTS | （默认音色） | xAI `/v1/tts` 端点 |
 
-对话模型目录从磁盘上的 `models.dev` 缓存实时获取；缓存刷新后，新的 xAI 模型会自动出现。`grok-4.6` 始终固定在列表顶部。
+对话模型目录从磁盘上的 `models.dev` 缓存实时获取；缓存刷新后，新的 xAI 模型会自动出现。`grok-5-beta` 固定在列表顶部（封闭测试：按团队白名单开放，xAI 授予权限前调用返回 404），`grok-4.6` 为可用默认模型。
 
 ## 环境变量
 
