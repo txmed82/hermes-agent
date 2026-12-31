@@ -303,31 +303,33 @@ def _owner_ready(conn, grant):
         return False
 
 
-def _consume(conn, grant, ready):
+def _consume(conn, grant, ready) -> bool:
+    """Transition the grant; True when its state changed, False while still pending."""
     rid = grant["run_id"]
     try:
         remaining = grant["expires"] - _now()
         if remaining <= 0:
             conn.execute("UPDATE stop_reviews SET state='expired' WHERE run_id=? AND state='armed'", (rid,))
-            return
+            return True
         if remaining > _LIFETIME:
             # A deadline beyond the armed lifetime can only come from a backward clock jump or an
             # altered row: the grant is unusable, not merely timed out.
             conn.execute("UPDATE stop_reviews SET state='invalid' WHERE run_id=? AND state='armed'", (rid,))
-            return
+            return True
         if not ready:
             raise ValueError("invalid owner")
         pointer = _evidence(conn, grant)
         matched, prior = _verify(pointer, grant["expected"])
     except _Pending:
-        return
+        return False
     except _INVALID:
         conn.execute("UPDATE stop_reviews SET state='invalid' WHERE run_id=? AND state='armed'", (rid,))
-        return
+        return True
     now = _now()
     conn.execute("UPDATE stop_reviews SET state='verified', status=?, matched=?, prior_match=?, checked_at=? "
                  "WHERE run_id=? AND state='armed' AND stop_id=? AND expires>?",
                  (pointer.status, matched, prior, int(now), rid, pointer.stop_id, now))
+    return True
 
 
 def reconcile(conn, board, profile_filter, cap, running):
@@ -375,8 +377,7 @@ def reconcile(conn, board, profile_filter, cap, running):
                 current = conn.execute("SELECT *" + pending + " AND run_id=?",
                                        (board, *allowed_owners, _now(), grant["run_id"])).fetchone()
                 if current == grant:
-                    _consume(conn, grant, ready)
-                    consumed = True
+                    consumed = _consume(conn, grant, ready)
             if consumed:
                 budget -= 1
                 if budget == 0:

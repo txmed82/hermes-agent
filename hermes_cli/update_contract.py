@@ -8,6 +8,7 @@ use <command>" instead of a silent non-update), and exits 2 on CLI surfaces.
 from __future__ import annotations
 
 import logging
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
@@ -94,6 +95,8 @@ def managed_branch_refusal(project_root: Path) -> Optional[UpdateRefusal]:
 
     On such a branch, or detached while the repository has such a branch (an update already moved it
     off), the update would leave the local commits behind."""
+    if os.environ.get("HERMES_ALLOW_MANAGED_BRANCH_UPDATE", "").strip().lower() in ("1", "true", "yes", "on"):
+        return None  # one-run escape hatch for an operator who accepts the branch switch
     prefixes = _managed_branch_prefixes()
     git_dir = _git_dir(project_root) if prefixes else None
     if git_dir is None:

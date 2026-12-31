@@ -417,6 +417,36 @@ def test_foreign_armed_rows_are_filtered_before_row_selection(board, monkeypatch
         assert calls == ["default", "foreign"]
 
 
+def test_evidence_pending_does_not_consume_the_reconcile_budget(board, monkeypatch):
+    from hermes_cli import stop_review
+
+    with attempt(board) as (task, worker):
+        assert arm(task) == 0
+        stop(worker)
+        finish(worker)
+        board.execute(stop_review._TABLE)
+        for i in range(4):
+            board.execute(
+                "INSERT INTO stop_reviews(task_id,run_id,board,owner,purpose,expected,expires,fingerprint,stop_id) "
+                "VALUES (?,?,?,?,?,?,?,?,?)",
+                (f"pending-{i}", 9100 + i, "sample", "default", stop_review._PURPOSE, "0" * 64,
+                 stop_review._now() + 3600, "fp", 1))
+        original_owner, original_evidence = stop_review._owner_ready, stop_review._evidence
+
+        def owner_ready(conn, grant):
+            return True if grant["task_id"].startswith("pending-") else original_owner(conn, grant)
+
+        def evidence(conn, grant):
+            if grant["task_id"].startswith("pending-"):
+                raise stop_review._Pending
+            return original_evidence(conn, grant)
+
+        monkeypatch.setattr(stop_review, "_owner_ready", owner_ready)
+        monkeypatch.setattr(stop_review, "_evidence", evidence)
+        tick(board)
+        assert board.execute("SELECT state FROM stop_reviews WHERE task_id=?", (task.id,)).fetchone()[0] == "verified"
+
+
 @pytest.mark.parametrize("valid", [False, True])
 def test_launcher_published_after_stop(board, valid):
     with attempt(board) as (task, worker):

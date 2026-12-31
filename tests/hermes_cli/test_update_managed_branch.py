@@ -94,6 +94,16 @@ def test_no_git_checkout_is_not_refused(tmp_path):
     assert managed_branch_refusal(tmp_path) is None
 
 
+def test_one_run_environment_override(repo, monkeypatch):
+    _git(repo, "checkout", "-q", "-b", "colin/live-base-v1.1.2")
+    assert managed_branch_refusal(repo) is not None
+    monkeypatch.setenv("HERMES_ALLOW_MANAGED_BRANCH_UPDATE", "1")
+    assert managed_branch_refusal(repo) is None
+    assert evaluate_update_admission(repo) is None
+    monkeypatch.setenv("HERMES_ALLOW_MANAGED_BRANCH_UPDATE", "0")
+    assert managed_branch_refusal(repo) is not None
+
+
 def test_docker_heuristic_keeps_its_update_guidance_over_a_managed_branch(repo, monkeypatch):
     """A container install with a bind-mounted .git is still updated by pulling its image."""
     import hermes_cli.config as config
