@@ -1148,9 +1148,10 @@ async def get_session_messages(
         # Decide the passive-report promotion from the stored rows read above, before
         # any display projection, and hand back their page indexes so the projected
         # copies they correspond to are unambiguous. Only the first tail page
-        # promotes; a before_cursor page keeps older rows stable.
+        # promotes (no cursor and no offset); any other page keeps older rows stable.
         promote_reports = ()
-        if latest_page and parsed_cursor is None and not inline_images and not include_compacted:
+        if (latest_page and parsed_cursor is None and offset == 0
+                and not inline_images and not include_compacted):
             promote_reports = tuple(i for i, row in enumerate(rows) if _is_passive_cron_report(row))
         return (sid, _limit, latest_page, rows, page.has_more, page.next_cursor,
                 heal and (store.scope.profile_dir, heal), promote_reports)

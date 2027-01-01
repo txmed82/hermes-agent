@@ -160,6 +160,12 @@ async def test_passive_report_promotes_only_on_the_first_tail_page(chat, monkeyp
     assert report['display_kind'] == 'cron_report'
     assert report['role'] == 'system'
     assert 'stored_role' not in report
+    # An offset page is not the first tail page either.
+    offset_page = await sessions.get_session_messages(ref.session_id, None, 1, 1, 'latest', False, False)
+    report, = offset_page['messages']
+    assert report['display_kind'] == 'cron_report'
+    assert report['role'] == 'system'
+    assert 'stored_role' not in report
 
 
 @pytest.mark.asyncio
