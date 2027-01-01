@@ -143,6 +143,9 @@ def test_soft_interrupt_during_finalizer_cleanup_still_hands_back(tmp_path):
         agent = _agent(db)
 
         def call(_api_kwargs):
+            # The steer arrives as the response completes (busy=steer preemption is covered in
+            # test_steer_preemption.py); buffering it keeps this test on the finalizer hand-back path.
+            agent._model_request_active.clear()
             assert agent.steer("accepted steer") is True
             assert agent.steer("accepted steer", ticket="transfer-1") is True
             return _mock_response(content="finished")

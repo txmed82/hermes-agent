@@ -1427,6 +1427,7 @@ class AIAgent(
                         execute_tool_calls_segmented(self, *args, segments=segments)
         finally:
             self._executing_tools = False
+            self._preempt_requested = False
         # getattr: test stubs built without _set_defaults drive this method too
         if getattr(self, "_trim_after_tool_batch", False):
             # Only on normal completion: every executor frame that held a >=1 MB raw result has

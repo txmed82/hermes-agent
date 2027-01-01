@@ -155,6 +155,9 @@ def test_truncated_reply_counts_only_when_it_answered_the_dispatched_correction(
             return _mock_response(content=None, finish_reason="tool_calls", tool_calls=[call])
         if len(calls) == 2:
             if steer_during == "truncated_call":
+                # The steer races completion of the truncated response rather than preempting it
+                # (busy=steer preemption is covered in test_steer_preemption.py).
+                agent._model_request_active.clear()
                 agent.steer(TRANSFER, ticket="adm-1")
             return _mock_response(content=truncated, finish_reason="length")
         _watchdog_abort(agent, promises)  # the continuation stalls

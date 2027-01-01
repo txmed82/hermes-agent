@@ -123,12 +123,12 @@ async def test_queued_goal_correction_yields_without_losing_its_admission(tmp_pa
                 assert 'error' not in reply, reply
             if outcome != 'no_goal':
                 assert GoalState.from_json(authority.persistence.state_meta.get('goal:s')).status == 'paused'
-            if outcome in ('tools', 'between_requests', 'no_goal'):
+            if outcome in ('tools', 'between_requests'):
                 assert not agent._interrupt_requested
                 assert agent._drain_pending_steer() == 'follow-up'
             else:
                 assert agent._interrupt_requested and agent._has_pending_redirect()
-                if outcome == 'applied':
+                if outcome in ('applied', 'no_goal'):
                     assert agent._drain_pending_redirect() == 'follow-up'
                 if outcome in ('held', 'held_alone'):
                     if outcome == 'held':
