@@ -79,6 +79,8 @@ class CanonicalResumeParams(ProfileParams):
     # A renderer (the Ink TUI) asks for main's display projection of the same rows
     # (``tui_gateway.session_history._history_to_messages``) as ``display_messages``.
     display_projection: bool = False
+    # False: render image parts as "[image]" instead of their data URIs, matching SessionResumeParams (#116511).
+    inline_images: bool = True
 
 
 class CanonicalSessionHandle(Result):

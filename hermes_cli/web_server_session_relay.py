@@ -373,7 +373,7 @@ def _create_params(params: dict) -> dict:
         out["follow_profile_config"] = True
     if params.get("idempotency_key") and "request_id" not in out:
         out["request_id"] = params["idempotency_key"]
-    if out.get("source") == "desktop":
+    if out.get("source") in {"desktop", "mobile", "webui"}:
         out["source"] = "gui"
     return out
 

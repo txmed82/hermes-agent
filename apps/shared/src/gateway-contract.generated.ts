@@ -6034,6 +6034,7 @@ export interface CanonicalResumeParams {
   omit_messages?: boolean
   cols?: number | null
   display_projection?: boolean
+  inline_images?: boolean
 }
 export interface CanonicalListParams {
   profile?: string | null

@@ -1075,17 +1075,27 @@ class AuthorityConnection:
         from gateway.session_connections import pending_connection
         from gateway.session_queue_hold import queue_held
         from gateway.session_server_requests import open_requests
+        inline_images = params.get('inline_images', True) is not False
         history, display = list(snapshot.history), {}
         if params.get('display_projection'):
             # A micro-compaction merge stays in ``messages`` (an undo target); its originals are what shows.
             display['display_messages'] = display_projection(
-                [row for row in history if not model_only(row)], self.authority.profile_id)
+                [row for row in history if not model_only(row)], self.authority.profile_id, image_urls=inline_images)
         transcript = await _resume_transcript(self.authority, ref, snapshot, history, omit)
-        if params.get('source') == 'desktop' and not omit:
-            # Desktop paints ``messages`` as it paints a REST history page, so they get that page's display
-            # fields (``display_content``, ``display_kind``); ``content`` stays the stored text.
-            from hermes_cli.web_routers.sessions import _project_for_display
-            transcript['messages'] = await to_thread(_project_for_display, history, home=self.authority.profile_id)
+        if not omit:
+            if params.get('source') == 'desktop':
+                # Desktop paints ``messages`` as it paints a REST history page, so they get that page's display
+                # fields (``display_content``, ``display_kind``); ``content`` stays the stored text.
+                from hermes_cli.web_routers.sessions import _project_for_display
+                transcript['messages'] = await to_thread(
+                    _project_for_display, history, home=self.authority.profile_id, inline_images=inline_images)
+            elif not inline_images:
+                from tui_gateway.session_history import _coerce_message_text
+                transcript['messages'] = [
+                    {**m, 'content': _coerce_message_text(m['content'], image_urls=False)}
+                    if isinstance(m, dict) and m.get('content') is not None else m
+                    for m in transcript['messages']
+                ]
         return {'session_id': ref.session_id, 'stored_session_id': ref.session_id, **transcript, **display,
                 'running': snapshot.handle.execution_state == 'running',
                 'turn_started_at': snapshot.turn_started_at,

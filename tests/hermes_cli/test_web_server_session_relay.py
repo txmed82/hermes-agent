@@ -543,6 +543,8 @@ class TestOldShapes:
             "service_tier": "ultrafast"}
         assert self._fix("session.create", {"room_plumbing": True, "idempotency_key": "k"})["params"] == {
             "follow_profile_config": True, "request_id": "k"}
+        for alias in ("desktop", "mobile", "webui"):
+            assert self._fix("session.create", {"source": alias, "cols": 60})["params"] == {"source": "gui"}
 
     def test_a_legacy_activate_is_a_resume(self):
         fixed = self._fix("session.activate", {"session_id": "s", "profile": "default", "cols": 96})
