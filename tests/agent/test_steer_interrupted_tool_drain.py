@@ -233,7 +233,7 @@ def test_abort_turn_on_interrupt_restores_undispatched_staged_steer_before_persi
 def test_non_interrupt_exit_and_redirect_drain_restore_undispatched_corrections(tmp_path):
     """Non-interrupt turn exits (budget/preflight/normal) and undispatched redirect drains must
     also take back staged corrections so none stay falsely marked sent."""
-    from agent.conversation_loop import _apply_active_turn_redirect
+    from agent.turn_iteration_prep import _apply_active_turn_redirect
     from agent.interrupt_control import take_back_undispatched_steers
     from agent.turn_finalizer import _restore_unsubmitted_corrections
     from agent.voice_turn_route import spoken_steer_row

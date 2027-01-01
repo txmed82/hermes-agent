@@ -67,7 +67,7 @@ async def test_steer_before_adoption_reaches_the_rebuilt_agent_not_the_stale_cac
 async def test_accepted_correction_is_stored_under_the_id_it_was_acknowledged_with(tmp_path, monkeypatch, verb):
     """The Desktop drops its own bubble by this id. Two equal messages joined in one row keep both ids."""
     import threading
-    from agent.conversation_loop import _apply_active_turn_redirect
+    from agent.turn_iteration_prep import _apply_active_turn_redirect
     from agent.voice_turn_route import spoken_steer_row
     from gateway import session_finite
 
