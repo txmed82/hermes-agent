@@ -1213,9 +1213,26 @@ class AuthorityConnection:
         # The interactive WS is the one surface a restart's after-turn wait admits (#139041). The
         # person's new input resumes the queue their Stop held (``session_queue_hold``).
         # A session closed and restored during those waits is a new ``LiveSession`` with its own Stop count.
+        idle_before = False
+        if live is not None:
+            try:
+                idle_before = (await asyncio.to_thread(self.authority._handle, ref)).execution_state != 'running'
+            except AuthorityRefusal:
+                pass
         receipt = await self.authority.submit(
             self.actor, submission, queue_while_restarting=self._operator is True, resumes_hold=True,
             stops=stops if self.authority.sessions.get(ref.session_id) is live else None)
+        # An idle session's admission is claimed by the drain right after this commit. Wait a beat
+        # for that claim so `status` says started (as legacy prompt.submit did); clients like
+        # Pantheon otherwise read the commit-time "queued" as a queue notice on a quiet chat.
+        if idle_before and receipt.status == 'queued':
+            deadline = asyncio.get_running_loop().time() + 1.5
+            while receipt.status == 'queued' and asyncio.get_running_loop().time() < deadline:
+                await asyncio.sleep(0.02)
+                try:
+                    receipt = await self.authority.receipt(self.actor, ref, receipt.admission_id)
+                except AuthorityRefusal:
+                    break
         if explicit_attachments:
             self.staged_images.pop(ref.session_id, None)
         elif records_staged:
