@@ -1040,6 +1040,19 @@ def _project_for_display(messages: list, *, home=None, inline_images: bool = Tru
     return project_history_commentary(projected_messages, home=home)
 
 
+def _is_passive_cron_report(row: dict) -> bool:
+    """A parked scheduled report: a raw stored row (``compacted`` and not ``active``)
+    with ``role == "system"`` and ``display_kind == "cron_report"``.
+
+    Decided from the pre-projection stored rows, never from display-projected dicts,
+    so a projection that drops or renames those keys cannot silently hide the report.
+    """
+    if not isinstance(row, dict):
+        return False
+    return (row.get("role") == "system" and row.get("display_kind") == "cron_report"
+            and bool(row.get("compacted")) and not row.get("active"))
+
+
 def _parse_before_cursor(
     before_cursor: Optional[str],
     *,
@@ -1132,7 +1145,15 @@ async def get_session_messages(
             before_cursor=parsed_cursor, include_lineage=True,
             tool_preview_chars=tool_preview_chars, include_reports=True))
         rows = [row.as_wire_row() for row in page.rows]
-        return sid, _limit, latest_page, rows, page.has_more, page.next_cursor, heal and (store.scope.profile_dir, heal)
+        # Decide the passive-report promotion from the stored rows read above, before
+        # any display projection, and hand back their page indexes so the projected
+        # copies they correspond to are unambiguous. Only the first tail page
+        # promotes; a before_cursor page keeps older rows stable.
+        promote_reports = ()
+        if latest_page and parsed_cursor is None and not inline_images and not include_compacted:
+            promote_reports = tuple(i for i, row in enumerate(rows) if _is_passive_cron_report(row))
+        return (sid, _limit, latest_page, rows, page.has_more, page.next_cursor,
+                heal and (store.scope.profile_dir, heal), promote_reports)
 
     try:
         result = await _on_transcript_pool(_with_db, profile, _read, read_only=True)
@@ -1140,7 +1161,7 @@ async def get_session_messages(
         raise HTTPException(status_code=400, detail=str(exc)) from None
     if result is None:
         raise HTTPException(status_code=404, detail=_NOT_FOUND)
-    sid, _limit, latest_page, messages, has_more, next_cursor, heal = result
+    sid, _limit, latest_page, messages, has_more, next_cursor, heal, promote_reports = result
     if heal:
         _queue_display_index_heal(request, profile, *heal)
     projected_messages = await _on_transcript_pool(
@@ -1149,11 +1170,9 @@ async def get_session_messages(
     # Lightweight chat clients discard system rows. Give a passive scheduled report
     # a visible bubble only on their text-only tail pages. Never change storage,
     # model history, or the archive used to count branchable conversation turns.
-    if latest_page and not inline_images and not include_compacted:
-        for message in projected_messages:
-            if (message.get("role") == "system" and message.get("display_kind") == "cron_report"
-                    and message.get("compacted") and not message.get("active")):
-                message.update(stored_role="system", role="assistant")
+    # The match came from the stored rows read above, not from projected fields.
+    for index in promote_reports:
+        projected_messages[index].update(stored_role="system", role="assistant")
     pagination = {
         "limit": _limit,
         "offset": offset,
