@@ -155,6 +155,9 @@ def test_truncated_reply_counts_only_when_it_answered_the_dispatched_correction(
             return _mock_response(content=None, finish_reason="tool_calls", tool_calls=[call])
         if len(calls) == 2:
             if steer_during == "truncated_call":
+                # The steer races completion of the truncated response rather than preempting it
+                # (busy=steer preemption is covered in test_steer_preemption.py).
+                agent._model_request_active.clear()
                 agent.steer(TRANSFER, ticket="adm-1")
             return _mock_response(content=truncated, finish_reason="length")
         _watchdog_abort(agent, promises)  # the continuation stalls
@@ -230,7 +233,7 @@ def test_abort_turn_on_interrupt_restores_undispatched_staged_steer_before_persi
 def test_non_interrupt_exit_and_redirect_drain_restore_undispatched_corrections(tmp_path):
     """Non-interrupt turn exits (budget/preflight/normal) and undispatched redirect drains must
     also take back staged corrections so none stay falsely marked sent."""
-    from agent.conversation_loop import _apply_active_turn_redirect
+    from agent.turn_iteration_prep import _apply_active_turn_redirect
     from agent.interrupt_control import take_back_undispatched_steers
     from agent.turn_finalizer import _restore_unsubmitted_corrections
     from agent.voice_turn_route import spoken_steer_row

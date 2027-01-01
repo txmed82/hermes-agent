@@ -15,7 +15,6 @@ import time
 from dataclasses import dataclass, field, fields
 from typing import Any, Dict, List, Optional
 
-from agent.agent_runtime_helpers_placeholders import hidden_interrupt_placeholder_row
 from agent.codex_responses_adapter import _summarize_user_message_for_log, extract_developer_prompt
 from agent.fast_mode import begin_turn as begin_fast_mode_turn
 from agent.iteration_budget import allows_another_model_call
@@ -31,7 +30,6 @@ from agent.prompt_caching import (
     strip_anthropic_cache_control,
     strip_anthropic_tool_cache_control,
 )
-from agent.repetition_guard import REPETITION_LOOP_INTERRUPTED, is_runaway_repetition
 from agent.runtime_cwd import resolve_agent_cwd
 from agent.surface_switch import (
     identity_line_value, note_inert_pinned_tools, runtime_host_value, stage_surface_switch_note,
@@ -51,7 +49,9 @@ from agent.compaction.turn.preflight_flow import TurnCompactionGuard
 from agent.turn_failure_copy import failed_turn_notice, site_copy
 from agent.turn_final_response import finish_text_response
 from agent.turn_finalizer import finalize_turn
-from agent.turn_iteration_prep import announce_api_call, apply_retry_restarts, begin_iteration, prepare_iteration
+from agent.turn_iteration_prep import (
+    announce_api_call, apply_retry_restarts, begin_iteration, prepare_iteration,
+)
 from agent.turn_loop_errors import handle_outer_loop_error
 from agent.compaction.turn.preflight_flow import run_preflight_gate
 from agent.turn_preload import preload_turn_completion_modules
@@ -81,9 +81,6 @@ logger = logging.getLogger(__name__)
 # Must mirror _STALE_TOOL_CALL_MARKER_RE in hermes_state.py; kept local so importing
 # hermes_state (module-level DEFAULT_DB_PATH) is not forced at load time.
 _STALE_MARKER_RE = re.compile(r"^\[[A-Za-z_][A-Za-z0-9_.-]*\]$")
-
-# Shared by _apply_active_turn_redirect and the api_messages ghost-row filter so both sites cannot drift.
-_INTERRUPT_SCAFFOLD_MARKER = "[This response was interrupted by a user correction.]"
 
 
 # One-time wrap-up notice appended when a wall-clock run budget (--run-budget) crosses 80%.
@@ -316,53 +313,6 @@ def _moa_reference_metrics_for_hook(agent: Any) -> list[dict[str, object]] | Non
         return metrics if isinstance(metrics, list) and all(isinstance(row, dict) for row in metrics) else None
     except Exception:
         return None
-
-
-def _apply_active_turn_redirect(agent: Any, messages: list[dict[str, Any]], text: str) -> None:
-    """Append a provider-safe checkpoint and correction to the live turn so role alternation
-    holds and cached messages stay byte-identical. INVARIANTS: raw chain-of-thought never enters
-    replayable content (inlined CoT reads as a prefill jailbreak and bricks the session with
-    empty-response storms); the interruption scaffold is replay text carried only in the user
-    correction's ``api_content``; an on-screen-empty placeholder is ``display_kind=hidden``."""
-    visible = agent._strip_think_blocks(getattr(agent, "_current_streamed_assistant_text", "") or "").strip()
-
-    checkpoint_parts = [_INTERRUPT_SCAFFOLD_MARKER]
-    if is_runaway_repetition(visible):
-        # Runaway shape only (a correct batch-style partial stays replayable): the looped bytes must
-        # reach neither the replayed correction nor the placeholder below (empty ``visible`` takes
-        # the hidden shape).
-        checkpoint_parts.append(REPETITION_LOOP_INTERRUPTED)
-        visible = ""
-    elif visible:
-        checkpoint_parts += ["Visible response before the interruption:", visible]
-    checkpoint = "\n\n".join(checkpoint_parts)
-    correction = f"[Context from the interrupted assistant response]\n{checkpoint}\n\n{text}"
-
-    # The live tail is normally user or tool, so an assistant placeholder + correction
-    # keeps strict alternation; if the tail is already assistant, the checkpoint is folded
-    # into the user correction instead of creating assistant→assistant. The placeholder
-    # preserves alternation only — scaffold bytes must never land in it, since api_content
-    # is substituted back into content on replay (#81841).
-    if not (messages and messages[-1].get("role") == "assistant"):
-        # Hidden row with a neutral api_content (#88955). Never _INTERRUPT_SCAFFOLD_MARKER:
-        # as assistant text the model echoes it (#81841).
-        append_message(messages, {"role": "assistant", "content": visible} if visible else hidden_interrupt_placeholder_row())
-    # Transcript shows the user's own words; the provider replays the scaffolded form.
-    row = {"role": "user", "content": text, "api_content": correction}
-    from agent.interrupt_control import stage_redirect_row
-    from agent.voice_turn_route import flag_spoken_redirect
-    staged_row = flag_spoken_redirect(agent, row)
-    append_message(messages, staged_row)
-    stage_redirect_row(agent, text, staged_row)
-
-    # Stateful scrubber for <memory-context> spans split across stream deltas (#5719).  sanitize_context()
-    # alone can't survive chunk boundaries because the block regex needs both tags in one string.
-    # Stateful scrubber for reasoning/thinking tags in streamed deltas (#17924). Replaces the per-delta
-    # _strip_think_blocks regex that destroyed downstream state (e.g. MiniMax-M2.7 streaming '<think>' as
-    # delta1 and 'Let me check' as delta2 — the regex erased delta1, so downstream state machines never
-    # learned a block was open and leaked delta2 as content).
-    agent._current_streamed_assistant_text = ""
-    agent._stream_needs_break = True
 
 
 def _credential_refresh_profile(agent: Any) -> Any:
