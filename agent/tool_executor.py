@@ -1502,8 +1502,8 @@ class _ConcurrentBatch:
                 )
             else:
                 _conc_elapsed = int(time.time() - _conc_start)
-                # Heartbeat every ~30s (poll intervals)
-                if _conc_elapsed > 0 and _conc_elapsed % 30 < 1:
+                # Heartbeat every ~30s (poll intervals, two-second window tolerates a delayed poll)
+                if _conc_elapsed > 0 and _conc_elapsed % 30 < 2:
                     _still_running = self._running_names(not_done, future_to_index)
                     agent._touch_activity(
                         f"concurrent tools running ({_conc_elapsed}s, "
@@ -1578,11 +1578,19 @@ def _unfinished_tool_result(agent, ref: _ToolCallRef, *, timed_out: bool, timeou
         outcome = dict(status="cancelled", **cancellation_metadata(agent, started=started))
         tool_duration, effect_disposition = 0.0, "unknown" if started else "none"
     elif preempted:
-        function_result = _preempted_tool_message(ref.name, ref.args)
+        if started:
+            function_result = _preempted_tool_message(ref.name, ref.args)
+            error_message = "Tool execution cancelled: a new user message arrived"
+            effect_disposition = "unknown"
+        else:
+            function_result = (f"[Tool execution skipped — {ref.name} was not started. "
+                               f"A new user message arrived; respond to it first.]")
+            error_message = "Tool execution skipped: a new user message arrived"
+            effect_disposition = "none"
         outcome = dict(status="cancelled", error_type="tool_preempted",
-                       error_message="Tool execution cancelled: a new user message arrived",
+                       error_message=error_message,
                        cancellation=cancellation_cause(agent, started=started))
-        tool_duration, effect_disposition = 0.0, None
+        tool_duration = 0.0
     elif refused and not started:
         function_result = f"[Tool execution cancelled — {ref.name} was skipped because a tool result could not be saved.]"
         outcome = dict(status="cancelled", error_type="tool_interrupted", error_message=function_result,

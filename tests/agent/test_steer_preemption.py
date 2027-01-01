@@ -172,6 +172,7 @@ def _bare_preempt_agent():
     agent._preempt_requested = False
     agent._execution_thread_id = None
     agent._interrupt_requested = False
+    agent._hard_interrupt_requested = threading.Event()
     agent._interrupt_thread_signal_pending = False
     agent._turn_user_intervened = False
     agent._turn_user_steered = False
@@ -180,6 +181,7 @@ def _bare_preempt_agent():
     agent._active_children = []
     agent._active_children_lock = threading.Lock()
     agent.api_mode = "chat_completions"
+    agent.quiet_mode = True
     return agent
 
 
@@ -384,6 +386,9 @@ def test_steer_keeps_current_behavior_while_an_approval_prompt_is_pending():
 
 
 def test_preempting_model_request_settles_the_transferred_steer_ticket():
+    from agent.interrupt_control import reconcile_steer_tickets
+    from agent.turn_iteration_prep import _apply_active_turn_redirect
+
     agent = _bare_preempt_agent()
     agent._model_request_active.set()
     assert agent.steer("change of plan", ticket="adm-1", voice="push_to_talk", submission="sub-1") is True
@@ -395,15 +400,56 @@ def test_preempting_model_request_settles_the_transferred_steer_ticket():
     assert agent._pending_redirect_parts[0].ticket == "adm-1"
     assert agent._pending_redirect_parts[0].voice == "push_to_talk"
     assert agent._pending_redirect_parts[0].submission == "sub-1"
-    # Draining for append marks the ticket sent; a Stop dropping it before append leaves it withdrawable.
-    assert agent._drain_pending_redirect_bundle() == ("change of plan", True)
+    text, priority, tickets = agent._drain_pending_redirect_bundle()
+    assert (text, priority, tickets) == ("change of plan", True, ["adm-1"])
+    # Drained but not appended yet: the ticket still reads pending, so a Stop/failure before the
+    # actual append leaves it reclaimable.
+    assert agent.steer_evidence("adm-1") is None
+    assert reconcile_steer_tickets(agent) == {"adm-1": "pending"}
+    messages = [{"role": "user", "content": "original"}]
+    _apply_active_turn_redirect(agent, messages, text, priority=priority)
+    agent._settle_transferred_steer_tickets(tickets, True)
+    assert agent.steer_evidence("adm-1") == "needs_confirmation"
     assert agent.withdraw_steer("adm-1") is False
 
+    # Dropped by a Stop before drain, or drained and never appended, the ticket reads undelivered.
     agent2 = _bare_preempt_agent()
     agent2._model_request_active.set()
     agent2.steer("dropped before append", ticket="adm-2")
     agent2.clear_interrupt()
     assert agent2.withdraw_steer("adm-2") is True
+
+    agent3 = _bare_preempt_agent()
+    agent3._model_request_active.set()
+    agent3.steer("drained then aborted", ticket="adm-3")
+    agent3._drain_pending_redirect_bundle()
+    assert agent3.withdraw_steer("adm-3") is True
+
+
+def test_hard_stop_drops_a_pending_preempt_correction_without_rebuffering():
+    agent = _bare_preempt_agent()
+    agent._model_request_active.set()
+    assert agent.steer("stop means drop this", ticket="adm-stop") is True
+    assert agent._pending_redirect == "stop means drop this"
+    agent.hard_interrupt()
+    assert agent._pending_redirect is None
+    assert agent._pending_steer is None, "a hard user Stop must not hand the dropped steer back"
+    assert agent.withdraw_steer("adm-stop") is True
+
+
+def test_unfinished_preempt_result_distinguishes_never_started_from_in_flight():
+    from agent.tool_executor import _unfinished_tool_result
+
+    agent = _bare_preempt_agent()
+    emitted = []
+    ref = SimpleNamespace(name="probe", args={"x": 1}, emit_post=lambda *a, **kw: emitted.append((a[1], kw)))
+    text, _duration, disposition = _unfinished_tool_result(
+        agent, ref, timed_out=False, timeout_s=None, started=False, preempted=True)
+    assert "was not started" in text and disposition == "none"
+    assert emitted[-1][1]["error_type"] == "tool_preempted"
+    text, _duration, disposition = _unfinished_tool_result(
+        agent, ref, timed_out=False, timeout_s=None, started=True, preempted=True)
+    assert "was cut off because the user sent a new message" in text and disposition == "unknown"
 
 
 def test_steer_preemption_does_not_interrupt_running_children():

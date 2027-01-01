@@ -474,15 +474,21 @@ def begin_iteration(
 
     _bundle = getattr(agent, "_drain_pending_redirect_bundle", None)
     if callable(_bundle):
-        _redirect_text, _priority_redirect = _bundle()
+        _redirect_text, _priority_redirect, _redirect_tickets = _bundle()
     else:
         _redirect_text = agent._drain_pending_redirect()
         _priority_redirect = False
+        _redirect_tickets = []
     if _redirect_text:
         # A steer accepted while a tool result is still the tail lands there first; once the
         # correction rows follow, the tail is no longer a tool result and an insert would bury it.
         _deliver_pending_steer_at_tool_tail(agent, messages)
         _apply_active_turn_redirect(agent, messages, _redirect_text, priority=_priority_redirect)
+        # Transferred steer tickets settle against the actual append: a failure before here leaves
+        # them undelivered so their owner can reclaim them.
+        _settle_tickets = getattr(agent, "_settle_transferred_steer_tickets", None)
+        if callable(_settle_tickets):
+            _settle_tickets(_redirect_tickets, True)
         if isinstance(original_user_message, str):
             original_user_message = (
                 f"{original_user_message}\n\n" f"User correction during the turn: {_redirect_text}"
