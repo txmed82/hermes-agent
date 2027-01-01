@@ -161,9 +161,15 @@ def _preempt_deferred_for_human_prompt(agent) -> bool:
     try:
         if callable(waits) and waits():
             agent._preempt_requested = False
+            from approval.human_wait import human_prompt_waiting_thread_ids
             from tools.context import consume_yield
-            for tid in _ic_worker_tids(agent):
-                consume_yield(tid)  # drop the yield asked for a preempt that was deferred
+            waiting = set(human_prompt_waiting_thread_ids())
+            tids = set(_ic_worker_tids(agent))
+            execution_tid = getattr(agent, "_execution_thread_id", None)
+            if execution_tid is not None:
+                tids.add(execution_tid)
+            for tid in tids & waiting:
+                consume_yield(tid)  # only parked threads: leave other workers' yield handoff intact
             return True
     except Exception:
         logger.debug("human-prompt preempt check failed", exc_info=True)

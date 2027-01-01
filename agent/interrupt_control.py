@@ -780,8 +780,9 @@ class InterruptControlMixin:
             earlier = vars(self).get("_pending_redirect_parts") or ([SteerPart(None, existing)] if existing else [])
             self._pending_redirect_parts = [*earlier, *moved_parts]
             self._pending_redirect = _redirect_text(self._pending_redirect_parts)
-            if not existing:
-                self._pending_redirect_from_steer = True
+            # Any batch carrying a preempted steer gets the priority note, even when a plain
+            # redirect was already pending ahead of it.
+            self._pending_redirect_from_steer = True
             preempt_tickets = vars(self).setdefault("_preempt_redirect_tickets", set())
             for part in moved_parts:
                 if part.ticket is not None:
@@ -907,6 +908,11 @@ class InterruptControlMixin:
             for ticket in tickets:
                 if fates.get(ticket) is False:
                     fates[ticket] = _SENT if consumed else False
+            pending = vars(self).get("_preempt_redirect_tickets")
+            if isinstance(pending, set):
+                pending.difference_update(tickets)
+                if not pending:
+                    vars(self).pop("_preempt_redirect_tickets", None)
 
     def _drain_pending_redirect_internal(
         self, *, unapplied: bool, defer_preempt_tickets: bool,
@@ -914,7 +920,7 @@ class InterruptControlMixin:
         with _ic_lock(self, "_pending_redirect_lock"):
             text = _ic_slot(self, "_pending_redirect_lock", "_pending_redirect")
             priority = bool(getattr(self, "_pending_redirect_from_steer", False))
-            preempt_tickets = vars(self).pop("_preempt_redirect_tickets", None) or set()
+            preempt_tickets = set(vars(self).get("_preempt_redirect_tickets") or ())
             self._pending_redirect = None
             self._pending_redirect_from_steer = False
             parts = vars(self).pop("_pending_redirect_parts", []) if text else []
@@ -924,13 +930,20 @@ class InterruptControlMixin:
                 text = _redirect_text(parts)
             elif parts:
                 with _ic_lock(self, "_pending_steer_lock"):
+                    fates = _steer_fates(self)
                     for part in parts:
                         if part.ticket is not None:
                             if defer_preempt_tickets and part.ticket in preempt_tickets:
                                 deferred.append(part.ticket)
                             else:
-                                _steer_fates(self)[part.ticket] = _SENT
+                                fates[part.ticket] = _SENT
                     self._redirect_last_drain = (text, parts)
+            if deferred:
+                # Keep only the deferred tickets marked until settlement; every other preempt ticket
+                # from this batch stays in its withdrawable undelivered state.
+                vars(self)["_preempt_redirect_tickets"] = set(deferred)
+            else:
+                vars(self).pop("_preempt_redirect_tickets", None)
             self._redirect_last_drain_voices = [part.voice for part in parts]
         return text, priority, deferred
 

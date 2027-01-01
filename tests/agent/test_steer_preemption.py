@@ -452,6 +452,68 @@ def test_unfinished_preempt_result_distinguishes_never_started_from_in_flight():
     assert "was cut off because the user sent a new message" in text and disposition == "unknown"
 
 
+def test_steer_preemption_after_an_existing_redirect_keeps_the_priority_note():
+    from agent.turn_iteration_prep import _apply_active_turn_redirect
+
+    agent = _bare_preempt_agent()
+    agent._model_request_active.set()
+    assert agent.redirect("first correction") is True
+    assert agent._pending_redirect_from_steer is False
+    assert agent.steer("urgent new message") is True
+    assert agent._pending_redirect_from_steer is True
+    text, priority, tickets = agent._drain_pending_redirect_bundle()
+    assert priority is True and tickets == []
+    assert "first correction" in text and "urgent new message" in text
+    messages = [{"role": "user", "content": "original"}]
+    _apply_active_turn_redirect(agent, messages, text, priority=priority)
+    assert "Answer their new message FIRST" in messages[-1]["api_content"]
+
+
+def test_unapplied_preempt_redirect_leaves_ticket_withdrawable():
+    agent = _bare_preempt_agent()
+    agent._model_request_active.set()
+    agent.steer("never applied", ticket="adm-unapplied")
+    text, _priority, tickets = agent._drain_pending_redirect_bundle(unapplied=True)
+    assert text is None and tickets == []
+    assert "_preempt_redirect_tickets" not in vars(agent)
+    assert agent.withdraw_steer("adm-unapplied") is True
+
+
+def test_preempt_deferral_consumes_yields_only_for_prompt_waiting_worker():
+    from agent.tool_executor_deadline import _preempt_deferred_for_human_prompt
+    from approval.human_wait import human_wait_window
+    from tools.context import consume_yield, request_yield
+
+    agent = _bare_preempt_agent()
+    agent._preempt_requested = True
+    entered, release = threading.Event(), threading.Event()
+    parked = []
+
+    def park():
+        parked.append(threading.current_thread().ident)
+        with human_wait_window("preempt-defer-yield-test"):
+            entered.set()
+            release.wait(5)
+
+    thread = threading.Thread(target=park, daemon=True)
+    thread.start()
+    assert entered.wait(5)
+    other_tid = threading.current_thread().ident
+    agent._tool_worker_threads = {parked[0], other_tid}
+    request_yield(parked[0])
+    request_yield(other_tid)
+    try:
+        assert _preempt_deferred_for_human_prompt(agent) is True
+        assert agent._preempt_requested is False
+        assert consume_yield(parked[0]) is False, "the parked worker's yield is consumed"
+        assert consume_yield(other_tid) is True, "an unrelated worker keeps its yield handoff"
+    finally:
+        release.set()
+        thread.join(5)
+        consume_yield(parked[0])
+        consume_yield(other_tid)
+
+
 def test_steer_preemption_does_not_interrupt_running_children():
     agent = _bare_preempt_agent()
     child_interrupted = []
