@@ -71,11 +71,15 @@ async def test_session_resume_accepts_inline_images(owner):
     try:
         resumed = await connection.dispatch({
             'id': 1, 'method': 'session.resume',
-            'params': {'session_id': 's', 'inline_images': False},
+            'params': {'session_id': 's', 'inline_images': False, 'display_projection': True},
         })
         assert 'error' not in resumed, resumed
         contents = [m.get('content') for m in resumed['result']['messages']]
         assert any('[image]' in c and 'data:image/png' not in c for c in contents if isinstance(c, str)), contents
+        display_contents = [m.get('text') for m in resumed['result']['display_messages']]
+        assert any(
+            '[image]' in c and 'data:image/png' not in c for c in display_contents if isinstance(c, str)
+        ), resumed['result']['display_messages']
 
         omitted = await connection.dispatch({
             'id': 2, 'method': 'session.resume',
