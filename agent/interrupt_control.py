@@ -749,9 +749,6 @@ class InterruptControlMixin:
             return False
         if getattr(self, "_executing_tools", False):
             self._preempt_requested = True
-            if not getattr(self, "_executing_tools", False):  # batch ended before the flag landed
-                self._preempt_requested = False
-                return False
             for tid in _ic_worker_tids(self):
                 _request_yield(tid)
             return True

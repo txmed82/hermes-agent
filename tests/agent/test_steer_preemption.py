@@ -429,6 +429,15 @@ def test_preempting_model_request_settles_the_transferred_steer_ticket():
     agent3.clear_interrupt()  # abort before append releases the in-flight marker
     assert agent3.withdraw_steer("adm-3") is True
 
+    # An append failure releases the in-flight marker through the unconsumed settlement path.
+    agent4 = _bare_preempt_agent()
+    agent4._model_request_active.set()
+    agent4.steer("append raised", ticket="adm-4")
+    _text, _priority, tickets4 = agent4._drain_pending_redirect_bundle()
+    assert agent4.withdraw_steer("adm-4") is False
+    agent4._settle_transferred_steer_tickets(tickets4, False)
+    assert agent4.withdraw_steer("adm-4") is True
+
 
 def test_hard_stop_drops_a_pending_preempt_correction_without_rebuffering():
     agent = _bare_preempt_agent()

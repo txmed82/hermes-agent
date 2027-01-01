@@ -483,7 +483,14 @@ def begin_iteration(
         # A steer accepted while a tool result is still the tail lands there first; once the
         # correction rows follow, the tail is no longer a tool result and an insert would bury it.
         _deliver_pending_steer_at_tool_tail(agent, messages)
-        _apply_active_turn_redirect(agent, messages, _redirect_text, priority=_priority_redirect)
+        try:
+            _apply_active_turn_redirect(agent, messages, _redirect_text, priority=_priority_redirect)
+        except BaseException:
+            # The append failed: release the in-flight ticket marker so the transfer stays withdrawable.
+            _release_tickets = getattr(agent, "_settle_transferred_steer_tickets", None)
+            if callable(_release_tickets):
+                _release_tickets(_redirect_tickets, False)
+            raise
         # Transferred steer tickets settle against the actual append: a failure before here leaves
         # them undelivered so their owner can reclaim them.
         _settle_tickets = getattr(agent, "_settle_transferred_steer_tickets", None)
