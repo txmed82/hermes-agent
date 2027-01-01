@@ -11679,6 +11679,11 @@
             "default": false,
             "title": "Display Projection",
             "type": "boolean"
+          },
+          "inline_images": {
+            "default": true,
+            "title": "Inline Images",
+            "type": "boolean"
           }
         },
         "title": "CanonicalResumeParams",

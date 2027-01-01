@@ -69,3 +69,14 @@ async def test_finite_oneshot_sessions_stay_out_of_every_owner_picker(tmp_path, 
     assert profiles['result']['profiles'][0]['last_session']['id'] == chat
     await conn.close()
     close_stores_under(authority.persistence.scope.profile_dir)
+
+
+@pytest.mark.asyncio
+async def test_source_mobile_aliases_to_gui_and_appears_in_pickers(tmp_path, monkeypatch):
+    authority, store = await _authority(tmp_path, monkeypatch)
+    conn = AuthorityConnection(authority, SimpleNamespace(write=lambda frame: None), {'user_id': 'owner'})
+    chat = await _create(conn, authority, store, 'mobile', 'mobile-chat')
+    listed = await conn.dispatch({'id': 9, 'method': 'session.list', 'params': {}})
+    assert [row['id'] for row in listed['result']['sessions']] == [chat]
+    await conn.close()
+    close_stores_under(authority.persistence.scope.profile_dir)

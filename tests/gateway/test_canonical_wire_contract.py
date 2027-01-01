@@ -7,7 +7,7 @@ from gateway.session_authority import LiveSession, SessionAuthority
 from gateway.session_controls import AuthorityConnection
 from gateway.session_group_controls import GROUP_METHODS
 from persistence_assembly import open_persistence, profile_scope
-from tests.fixtures.storage_seed import seed_session
+from tests.fixtures.storage_seed import seed_messages, seed_session
 from tui_gateway.contracts.registry import CANONICAL_METHODS, METHODS
 
 
@@ -52,5 +52,36 @@ async def test_declared_params_gate_canonical_verbs_before_their_handlers(owner)
         applied = await connection.dispatch({'id': 2, 'method': 'session.mutate', 'params': mutate})
         CANONICAL_METHODS['session.mutate'].result.model_validate(applied['result'])
         assert db.sessions.get('s').title == 'Declared'
+    finally:
+        await connection.close()
+
+
+@pytest.mark.asyncio
+async def test_session_resume_accepts_inline_images(owner):
+    """Remote clients (Pantheon) send ``inline_images=false`` on ``session.resume``; the canonical
+    gateway accepts it and renders image parts as ``[image]`` instead of inline data URIs."""
+    connection, db = owner
+    seed_messages(db, 's', {
+        'role': 'user',
+        'content': [
+            {'type': 'text', 'text': 'look'},
+            {'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,AAAA'}},
+        ],
+    })
+    try:
+        resumed = await connection.dispatch({
+            'id': 1, 'method': 'session.resume',
+            'params': {'session_id': 's', 'inline_images': False},
+        })
+        assert 'error' not in resumed, resumed
+        contents = [m.get('content') for m in resumed['result']['messages']]
+        assert any('[image]' in c and 'data:image/png' not in c for c in contents if isinstance(c, str)), contents
+
+        omitted = await connection.dispatch({
+            'id': 2, 'method': 'session.resume',
+            'params': {'session_id': 's', 'omit_messages': True, 'inline_images': False},
+        })
+        assert 'error' not in omitted, omitted
+        assert omitted['result']['messages'] == []
     finally:
         await connection.close()
