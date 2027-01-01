@@ -102,8 +102,9 @@ _READ_ARGUMENTS = {
 # applied for this session's profile (`/memory` and `/skills` approve|reject their staged queues;
 # `approval` updates their config.yaml switch, as main's CLI wrote it).
 _CONTROL_ARGUMENTS = {
-    # `/model --runtime` is a setting (the codex runtime); every other /model form stays the client's picker.
-    'model': lambda arg: _first_word(arg) == '--runtime',
+    # `/model <model>` is a setting (Pantheon's model picker sends it through slash.exec); only a
+    # bare `/model` stays the client's picker.
+    'model': lambda arg: bool(arg.strip()),
     'skills': lambda arg: _first_word(arg) in {'approve', 'apply', 'reject', 'deny', 'drop', 'approval', 'mode'},
     'memory': lambda arg: _first_word(arg) in {'approve', 'apply', 'reject', 'deny', 'drop', 'approval', 'mode'},
 }

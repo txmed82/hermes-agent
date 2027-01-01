@@ -116,9 +116,9 @@ _TURN_ROW_PICK: ContextVar = ContextVar('follow_row_pick', default=None)  # (pol
 SURFACES = {'cli': 'cli', 'tui': 'tui', 'gui': 'desktop', 'acp': 'acp', 'tool': 'cli', 'oneshot': 'cli'}
 # Other names wire clients send on ``session.create`` for the ``gui`` surface: ``desktop`` is its platform
 # name (SURFACE_GROUPS), ``webui`` the dashboard chat's label that shipped mobile clients send (#143653),
-# and ``mobile`` the label Pantheon sends.
+# ``mobile`` the label Pantheon sends, and ``local`` the label its stored default still sends.
 # All are created as ``gui``, so they grant nothing ``gui`` does not; any other label is still refused.
-CREATE_SOURCE_ALIASES = {'desktop': 'gui', 'webui': 'gui', 'mobile': 'gui'}
+CREATE_SOURCE_ALIASES = {'desktop': 'gui', 'webui': 'gui', 'mobile': 'gui', 'local': 'gui'}
 # ``tool`` and ``oneshot`` stay stored under their own labels so pickers can hide them.
 # Creation labels of the owner's own chats: the only LOCAL routes that carry OpenAI Daybreak (agent.daybreak),
 # the approved account's own access (no third-party or downstream use). Not ``tool`` (third-party
