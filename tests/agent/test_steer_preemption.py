@@ -406,6 +406,8 @@ def test_preempting_model_request_settles_the_transferred_steer_ticket():
     # actual append leaves it reclaimable.
     assert agent.steer_evidence("adm-1") is None
     assert reconcile_steer_tickets(agent) == {"adm-1": "pending"}
+    # In flight between drain and append: already in the turn text, so not withdrawable.
+    assert agent.withdraw_steer("adm-1") is False
     messages = [{"role": "user", "content": "original"}]
     _apply_active_turn_redirect(agent, messages, text, priority=priority)
     agent._settle_transferred_steer_tickets(tickets, True)
@@ -423,6 +425,8 @@ def test_preempting_model_request_settles_the_transferred_steer_ticket():
     agent3._model_request_active.set()
     agent3.steer("drained then aborted", ticket="adm-3")
     agent3._drain_pending_redirect_bundle()
+    assert agent3.withdraw_steer("adm-3") is False, "in flight to append: not yet reclaimable"
+    agent3.clear_interrupt()  # abort before append releases the in-flight marker
     assert agent3.withdraw_steer("adm-3") is True
 
 

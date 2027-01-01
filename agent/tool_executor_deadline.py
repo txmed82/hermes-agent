@@ -11,7 +11,7 @@ import threading
 from typing import Any
 
 from agent.display import redact_tool_args_for_display as _redact_tool_args_for_display
-from agent.interrupt_control import _ic_worker_tids
+from agent.interrupt_control import _ic_worker_tids, cancellation_cause
 
 logger = logging.getLogger(__name__)
 
@@ -197,3 +197,20 @@ def _preempted_tool_message(function_name: str, function_args: Any) -> str:
         f"The call was still in progress ({detail}); its result is not included. "
         f"Answer the user's new message first; resume or retry this work only if it still makes sense.]"
     )
+
+
+def _preempted_unfinished_result(agent, ref, started: bool) -> tuple[str, dict, str]:
+    """Cancelled result for a preempted batch slot: skipped wording for a never-started call,
+    the cut-off in-progress wording and unknown effects for one that had started."""
+    if started:
+        function_result = _preempted_tool_message(ref.name, ref.args)
+        error_message = "Tool execution cancelled: a new user message arrived"
+        effect_disposition = "unknown"
+    else:
+        function_result = (f"[Tool execution skipped — {ref.name} was not started. "
+                           f"A new user message arrived; respond to it first.]")
+        error_message = "Tool execution skipped: a new user message arrived"
+        effect_disposition = "none"
+    outcome = dict(status="cancelled", error_type="tool_preempted", error_message=error_message,
+                   cancellation=cancellation_cause(agent, started=started))
+    return function_result, outcome, effect_disposition

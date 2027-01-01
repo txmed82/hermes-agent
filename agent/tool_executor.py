@@ -34,6 +34,7 @@ from agent.display import (
 )
 from agent.tool_executor_deadline import (
     _ConcurrentToolAuthorizationGate, _preempt_deferred_for_human_prompt, _preempted_tool_message,
+    _preempted_unfinished_result,
 )
 from agent.interrupt_control import (
     _REASON_USER_INTERRUPT, _ic_worker_tids, cancellation_cause, cancellation_metadata, interrupt_skip_wording,
@@ -1578,18 +1579,7 @@ def _unfinished_tool_result(agent, ref: _ToolCallRef, *, timed_out: bool, timeou
         outcome = dict(status="cancelled", **cancellation_metadata(agent, started=started))
         tool_duration, effect_disposition = 0.0, "unknown" if started else "none"
     elif preempted:
-        if started:
-            function_result = _preempted_tool_message(ref.name, ref.args)
-            error_message = "Tool execution cancelled: a new user message arrived"
-            effect_disposition = "unknown"
-        else:
-            function_result = (f"[Tool execution skipped — {ref.name} was not started. "
-                               f"A new user message arrived; respond to it first.]")
-            error_message = "Tool execution skipped: a new user message arrived"
-            effect_disposition = "none"
-        outcome = dict(status="cancelled", error_type="tool_preempted",
-                       error_message=error_message,
-                       cancellation=cancellation_cause(agent, started=started))
+        function_result, outcome, effect_disposition = _preempted_unfinished_result(agent, ref, started)
         tool_duration = 0.0
     elif refused and not started:
         function_result = f"[Tool execution cancelled — {ref.name} was skipped because a tool result could not be saved.]"

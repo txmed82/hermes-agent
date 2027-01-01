@@ -990,6 +990,8 @@ class InterruptControlMixin:
         # An abandoned claim may never have run its finalizer. Do not leave a withdrawn
         # correction on the cached agent, or remove an identical correction with another ticket.
         with _ic_lock(self, "_pending_redirect_lock"):
+            if ticket in (vars(self).get("_preempt_redirect_tickets") or ()):
+                return False  # drained into the turn and in flight to append: not withdrawable
             redirects = vars(self).get("_pending_redirect_parts") or []
             if any(part.ticket == ticket for part in redirects):
                 self._pending_redirect_parts = [part for part in redirects if part.ticket != ticket]
