@@ -167,7 +167,15 @@ function throttled(key: string, now: number, ttlMs = THROTTLE_MS): boolean {
     }
   }
 
-  return lastFiredAt.has(key)
+  const entry = lastFiredAt.get(key)
+
+  if (entry === undefined) {
+    return false
+  }
+
+  // Honor both windows: a caller asking for a shorter coalesce TTL is not held
+  // for the longer window of an earlier dispatch under the same key.
+  return now - entry.at < Math.min(entry.ttl, ttlMs)
 }
 
 // "Backgrounded" = the user isn't on Hermes. `document.hidden` only flips when

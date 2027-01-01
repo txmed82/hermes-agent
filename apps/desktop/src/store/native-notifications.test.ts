@@ -7,8 +7,8 @@ import { $gateway } from './gateway'
 import { setHapticsMuted } from './haptics'
 import {
   $nativeNotifyPrefs,
-  addReplyFilter,
   __resetTrackedDesktopChatSessionsForTests,
+  addReplyFilter,
   clearPluginNotifyHandlers,
   dismissNativeNotifications,
   dispatchNativeNotification,
@@ -469,6 +469,46 @@ describe('coalesced notifications', () => {
     expect(notify).toHaveBeenCalledWith(
       expect.objectContaining({ coalesceKey, coalesceTtlMs: 30_000, kind: 'turnError' })
     )
+  })
+
+  it('honors a shorter custom coalesce TTL on a later dispatch for the same key', () => {
+    vi.useFakeTimers()
+
+    try {
+      setActiveSessionId('on-screen')
+      setWindowState({ focused: false, hidden: false })
+      const coalesceKey = 'disk-full:custom-ttl'
+      const sessionId = freshSession()
+      noteDesktopChatSession(sessionId)
+      const fire = (coalesceTtlMs: number) =>
+        dispatchNativeNotification({
+          coalesceKey,
+          coalesceTtlMs,
+          kind: 'turnError',
+          sessionId,
+          title: 'Turn failed'
+        })
+
+      fire(30_000)
+      expect(notify).toHaveBeenCalledTimes(1)
+
+      // 10s after the first dispatch the earlier 30s window still has 20s to run,
+      // but this caller asked for a 5s coalesce window and it has elapsed.
+      vi.advanceTimersByTime(10_000)
+      fire(5_000)
+      expect(notify).toHaveBeenCalledTimes(2)
+
+      // The new 5s window still collapses an immediate duplicate, then expires.
+      vi.advanceTimersByTime(4_000)
+      fire(5_000)
+      expect(notify).toHaveBeenCalledTimes(2)
+
+      vi.advanceTimersByTime(1_000)
+      fire(5_000)
+      expect(notify).toHaveBeenCalledTimes(3)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })
 

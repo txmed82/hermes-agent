@@ -99,6 +99,75 @@ async def test_final_reaches_latest_and_display_but_not_model(chat, monkeypatch)
     assert not history.model and len(history.display) == 1
     assert not db.messages.read_conversation(ref.session_id)
 
+async def _delivered_report(chat, monkeypatch, text='Clear skies'):
+    authority, ref, schedule, _ = chat
+    authority.sessions[ref.session_id].subscribers['watching'] = 'viewer'
+    job = await _fire(authority, monkeypatch, text)
+    key = job['execution_id']
+    monkeypatch.setattr(SessionAuthority, '_schedule', schedule)
+    _queue(job, text)
+    await asyncio.to_thread(scheduler.drain_delivery_queue, {}, asyncio.get_running_loop())
+    status = delivery_queue.get_status(key)
+    assert status is not None
+    assert status['status'] == 'delivered', status['error']
+    return authority.persistence, ref, key
+
+
+@pytest.mark.asyncio
+async def test_passive_report_promotion_reads_the_stored_row_not_projected_fields(chat, monkeypatch):
+    from hermes_cli.web_routers import sessions
+    db, ref, _ = await _delivered_report(chat, monkeypatch)
+    monkeypatch.setattr(sessions, '_with_db', lambda profile, fn, **kw: fn(db))
+
+    real_project = sessions._project_for_display
+
+    def renamed(messages, **kwargs):
+        projected = real_project(messages, **kwargs)
+        for message in projected:
+            if 'display_kind' in message:
+                message['projected_display_kind'] = message.pop('display_kind')
+            message.pop('compacted', None)
+            message.pop('active', None)
+        return projected
+
+    # A display projection that renames or drops those keys must not hide the report.
+    monkeypatch.setattr(sessions, '_project_for_display', renamed)
+    page = await sessions.get_session_messages(ref.session_id, None, 50, 0, 'latest', False, False)
+    note, = page['messages']
+    assert note['projected_display_kind'] == 'cron_report'
+    assert 'display_kind' not in note and 'compacted' not in note and 'active' not in note
+    assert note['role'] == 'assistant'
+    assert note['stored_role'] == 'system'
+
+
+@pytest.mark.asyncio
+async def test_passive_report_promotes_only_on_the_first_tail_page(chat, monkeypatch):
+    from hermes_cli.web_routers import sessions
+    from persistence.conversation.messages import NewMessage
+    db, ref, _ = await _delivered_report(chat, monkeypatch)
+    db.messages.append_batch(ref.session_id, [NewMessage.from_live(
+        {'role': 'user', 'content': 'follow-up question'})])
+    monkeypatch.setattr(sessions, '_with_db', lambda profile, fn, **kw: fn(db))
+
+    tail = await sessions.get_session_messages(ref.session_id, None, 1, 0, 'latest', False, False)
+    assert [m['role'] for m in tail['messages']] == ['user']
+    cursor = tail['pagination']['next_cursor']
+    assert cursor
+    # A before_cursor page is not the tail page: the parked report keeps its stored role.
+    older = await sessions.get_session_messages(
+        ref.session_id, None, 1, 0, 'latest', False, False, before_cursor=cursor)
+    report, = older['messages']
+    assert report['display_kind'] == 'cron_report'
+    assert report['role'] == 'system'
+    assert 'stored_role' not in report
+    # An offset page is not the first tail page either.
+    offset_page = await sessions.get_session_messages(ref.session_id, None, 1, 1, 'latest', False, False)
+    report, = offset_page['messages']
+    assert report['display_kind'] == 'cron_report'
+    assert report['role'] == 'system'
+    assert 'stored_role' not in report
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize('text', ['', '  ', '[SILENT]', 'no_reply', 'NO REPLY', 'Skip\n[SILENT]'])
 async def test_no_send_for_silence(chat, monkeypatch, text):
