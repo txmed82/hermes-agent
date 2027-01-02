@@ -567,6 +567,19 @@ class AuthorityConnection:
             # unknown keys; every other handler validates ``profile`` itself.
             if method in _PROFILE_IMPLICIT:
                 params = {key: value for key, value in params.items() if key != 'profile'}
+        elif (isinstance(params.get('session_id'), str) and params['session_id']
+              and params['session_id'] not in self.subscriptions and self._siblings):
+            # A host-scoped client (Pantheon) attaches a sibling profile's session with ``profile`` on
+            # session.resume/create, then names only ``session_id`` on later verbs (prompt.submit,
+            # slash.exec, ...). Those would land on this home's connection, which never subscribed
+            # it, and be refused as "resume required". Route them to the sibling connection on this
+            # same socket that holds the subscription: it is already authorized for that session.
+            sid = params['session_id']
+            owner = next((connection for connection in self._siblings.values()
+                          if sid in connection.subscriptions
+                          and not getattr(connection.authority, 'retired', False)), None)
+            if owner is not None:
+                return await owner.dispatch(request)
         if getattr(self.authority, 'retired', False):
             # Retirement closed this authority's store reference: refuse so the client re-attaches.
             exc = AuthorityRefusal('runtime_retired')
